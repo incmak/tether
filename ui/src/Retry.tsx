@@ -45,7 +45,8 @@ export function RetryButton({ onRetry, busy, label = 'Try again', className = 'l
     if (rest > 0) await new Promise(done => setTimeout(done, rest))
     if (!alive.current) return
     setRunning(false)
-    if (busy === undefined) setFailedAt(Date.now())
+    // A hidden page stops its requests: that try did not fail.
+    if (busy === undefined && !document.hidden) setFailedAt(Date.now())
   }
   return <span className="retry">
     <button type="button" className={`retry-button ${className}`} disabled={shown} aria-busy={shown} onClick={() => void run()}>

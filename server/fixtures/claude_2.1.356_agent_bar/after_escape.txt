@@ -1,0 +1,39 @@
+● Agent(Stop canary agent)
+  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)
+
+  Ran 1 shell command
+
+● Monitor(Stop canary monitor)
+  ⎿  Monitor started · task bvweqwc02 · timeout 10m
+
+● All three background tasks are running for the Stop test:
+
+  1. Agent "Stop canary agent" (general-purpose, haiku): given your prompt verbatim. I left out run_in_background
+     because the Agent tool has no such parameter. Subagents already run in the background, so it's still async.
+  2. Bash sleep 600: background shell, timeout 600000.
+  3. Monitor "Stop canary monitor": command sleep 599, timeout_ms 600000.
+
+  I haven't waited on any of them. You'll get a notification as each one finishes.
+
+✻ Waiting for 1 background agent to finish
+
+● Agent "Stop canary agent" is waiting on its own background work · 8s
+
+● The "Stop canary agent" finished, but without the "done" reply you asked for. It stopped while its own background
+  sleep 601 (task b38unsz98) was still running. Its attempt to wait on that sleep in the foreground was denied by the
+  permission mode ("don't ask"). It's reporting an interim result and may send another notification when the sleep ends.
+
+  I didn't retry the denied wait. The Bash sleep 600 and the Monitor (sleep 599) are still running, and I haven't
+  received their completion notifications yet.
+
+  If you want the agent to finish its wait, approve Bash for this session or tell me how you'd like to proceed.
+
+✻ Cogitated for 13s · done 12:24 AM · 1 shell, 1 monitor still running
+                                                                                                                /buddy
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ don't ask on · 1 shell, 1 monitor · ↓ to resume subagent
+
+  ● main
+  ◯ general-purpose  Stop canary agent                                                  stopped · 13s · ↓ 12.3k tokens

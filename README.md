@@ -67,7 +67,7 @@ See the [Claude Code marketplace docs](https://code.claude.com/docs/en/plugin-ma
 The setup skills install the latest stable release by default. To prepare a release without a checkout:
 
 ```sh
-curl -fL https://raw.githubusercontent.com/incmak/tether/v0.2.0/integrations/claude/tether/skills/setup/bootstrap.py -o tether-bootstrap.py
+curl -fL https://raw.githubusercontent.com/incmak/tether/v0.3.0/integrations/claude/tether/skills/setup/bootstrap.py -o tether-bootstrap.py
 python3 tether-bootstrap.py
 python3 ~/.local/share/tether/current/install.py --plan --json --no-build-ui
 python3 ~/.local/share/tether/current/install.py --apply --json --no-build-ui
@@ -273,7 +273,9 @@ Set `MOBILE_TMUX_DEV_PREVIEW_PORTS` to change the pool (`7700-7704`), or to `off
 Install the Git commit gate from the worktree with `python3 server/commit_gate.py install-hook`. It checks the final
 `Verified:` line for Claude, Codex and terminal commits, using the mode in Settings › Commit & merge. If you already have your
 own `commit-msg` hook, the installer gives you a line to add before the hook exits with status 0. Add
-`--uninstall` to remove the Tether hook. Both forms let the commit through if the gate takes more than 10 seconds.
+`--uninstall` to remove the Tether hooks. Both forms let the commit through if the gate takes more than 10 seconds.
+The installer also adds `post-commit` and `post-merge` hooks. They record each landed commit, so a review can
+still find it after `git gc` rewrites the reflog.
 For the line in your own hook, the helper uses `python3` unless you set `TETHER_PYTHON`.
 
 ## Review gate
@@ -286,6 +288,8 @@ pushes pass. Any lookup error refuses. Add `--uninstall` to remove the block.
 All agents run as one OS user, so `git push --no-verify` still bypasses the gate: it guards against mistakes and races.
 
 The leak check blocks pushes with secrets, private text, or an unexpected author or committer email.
+It also reads the lines that a merge resolution adds. It refuses a merge of three or more commits, which the secret
+scan cannot read. The check needs Git 2.36 or newer.
 Install it from the main checkout with `python3 server/leak_gate.py install-hook`.
 Set `tether.pushEmail` in local Git config to the one allowed email address.
 Add one `tether.leakPattern` value for each private regular expression.
@@ -496,7 +500,9 @@ The server log names both paths.
 
 `TETHER_FRIDAY_PORT`, `TETHER_LLM_URL`, and `TETHER_FRIDAY_MODELS` override the worker defaults.
 `TETHER_FRIDAY_URL` sets the server's signaling proxy destination.
-Set `TETHER_FRIDAY_BRAIN=gemini` for Vertex AI; `local` is the default. STT, VAD, Smart Turn, and TTS stay local.
+Set `TETHER_FRIDAY_BRAIN=claude` for Claude through the Anthropic API, or `gemini` for Vertex AI; `local` is the default. STT, VAD, Smart Turn, and TTS stay local.
+The Claude brain needs the `anthropic` package in the venv (`uv pip install --python ~/.local/share/tether/friday-venv/bin/python anthropic`) and `ANTHROPIC_API_KEY` in `~/.config/tether/friday.env` (mode 600).
+It drives both in-app Friday and urgent calls. `TETHER_FRIDAY_CLAUDE_MODEL` defaults to `claude-haiku-5-5`; `TETHER_FRIDAY_CLAUDE_EFFORT` is `low` (default), `medium`, or `high`.
 `TETHER_FRIDAY_GCP_PROJECT` uses the ADC project if unset; `TETHER_FRIDAY_GEMINI_MODEL` defaults to `google/gemini-3.5-flash-lite`.
 `TETHER_FRIDAY_GEMINI_EFFORT` defaults to `low`; `default` omits it. `TETHER_FRIDAY_VAD_STOP` defaults to 0.5 seconds with Smart Turn.
 Use [`gcloud auth application-default login`](https://docs.cloud.google.com/sdk/gcloud/reference/auth/application-default/login) for credentials. The service reads optional settings from `~/.config/tether/friday.env`.

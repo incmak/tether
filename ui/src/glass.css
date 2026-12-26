@@ -111,6 +111,7 @@
 .app-shell[data-surface="glass"]:is([data-grid], :not([data-grid])) { --radius-xs: 5px; --radius-sm: 8px; --radius: 10px; --radius-lg: 14px; --radius-xl: 18px; }
 /* The notice stack tucks under a flat composer; the glass composer floats, so the stack is its own card. */
 .app-shell[data-surface="glass"] .notice-stack { margin-bottom: 6px; border-bottom: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--g-fill-strong); }
+.app-shell[data-surface="glass"] .notice-stack > .notice-card:last-child { padding-bottom: 3px; }
 
 /* Phone: no rail and no panel margins. The chat takes the fill from edge to edge. */
 .app-shell[data-surface="glass"]:not(.with-rail) .chat-panel { background: var(--g-fill); -webkit-backdrop-filter: blur(var(--g-blur, 24px)) saturate(170%); backdrop-filter: blur(var(--g-blur, 24px)) saturate(170%); }
@@ -120,10 +121,27 @@
 
 /* No blur, or the system asks for less transparency: solid panels. */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .app-shell[data-surface="glass"] > :is(.sidebar, .workspace, .inbox, .l-panel), .app-shell[data-surface="glass"]:not(.with-rail) .chat-panel { background: var(--g-solid); }
+  .app-shell[data-surface="glass"]:is([data-fill], :not([data-fill])) > :is(.sidebar, .workspace, .inbox, .l-panel),
+  .app-shell[data-surface="glass"]:is([data-fill], :not([data-fill])):not(.with-rail) .chat-panel,
+  .app-shell[data-surface="glass"] .home-group-head { background: var(--g-solid); }
 }
 @media (prefers-reduced-transparency: reduce) {
-  .app-shell[data-surface="glass"] > :is(.sidebar, .workspace, .inbox, .l-panel), .app-shell[data-surface="glass"]:not(.with-rail) .chat-panel, .app-shell[data-surface="glass"] .sheet { background: var(--g-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
+  :root:is([data-theme], :not([data-theme])) .app-shell[data-surface="glass"]:is([data-backdrop], :not([data-backdrop])) {
+    --g-fill: var(--g-solid);
+    --g-fill-strong: var(--g-solid);
+    --g-panel: var(--g-solid);
+  }
+  .app-shell[data-surface="glass"]:is([data-fill], :not([data-fill])) > :is(.sidebar, .workspace, .inbox, .l-panel),
+  .app-shell[data-surface="glass"]:is([data-fill], :not([data-fill])):not(.with-rail) .chat-panel,
+  .app-shell[data-surface="glass"] :is(.sidebar-search, .composer, .home-group-head, .sheet) {
+    background: var(--g-solid);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .app-shell[data-surface="glass"] :is(.agent-pop, .attach-menu, .keys-menu, .phone-more-menu, .browser-menu, .sm-panel, .live-popover, .suggest, .selection-backlog, .jump-button, .update-banner, .resume-notice, .fx-uploads, .look-trial) {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
 }
 
 /* Installed app, title bar hidden: Chrome paints one solid box behind its window controls, in the theme-color, and a
@@ -141,3 +159,32 @@
 }
 .app-shell[data-surface="glass"] [data-wco*="l"]:not(.panel-handles, .slot, .panel-column)::before { left: 0; width: var(--wco-l); }
 .app-shell[data-surface="glass"] [data-wco*="r"]:not(.panel-handles, .slot, .panel-column)::after { right: 0; width: var(--wco-r); }
+
+/* High-contrast / forced-colors: drop decorative arcs, gradients and blur; keep clear structural borders. */
+@media (forced-colors: active) {
+  .app-shell[data-surface="glass"]:is([data-tint], :not([data-tint])):is([data-backdrop], :not([data-backdrop])) {
+    background: Canvas;
+    box-shadow: none;
+  }
+  .app-shell[data-surface="glass"]::before,
+  .app-shell[data-surface="glass"]::after,
+  .app-shell[data-surface="glass"] [data-wco*="l"]:not(.panel-handles, .slot, .panel-column)::before,
+  .app-shell[data-surface="glass"] [data-wco*="r"]:not(.panel-handles, .slot, .panel-column)::after { display: none; }
+  .app-shell[data-surface="glass"]:is([data-fill], :not([data-fill])) > :is(.sidebar, .workspace, .inbox, .l-panel),
+  .app-shell[data-surface="glass"]:is([data-fill], :not([data-fill])):not(.with-rail) .chat-panel,
+  .app-shell[data-surface="glass"] :is(.sidebar-search, .composer, .home-group-head, .sheet, .agent-pop, .attach-menu, .keys-menu, .phone-more-menu, .browser-menu, .sm-panel, .live-popover, .suggest, .selection-backlog, .jump-button, .update-banner, .resume-notice, .fx-uploads, .look-trial) {
+    background: Canvas;
+    border-color: CanvasText;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .app-shell[data-surface="glass"] .home-card.needs { border-color: Highlight; box-shadow: none; }
+  .app-shell[data-surface="glass"] :where(.chat-panel) :is(.pane-tab-pill, .pane-tabs button.active):not(:focus-visible),
+  .app-shell[data-surface="glass"] :is(.view-switch, .layout-switch) button[aria-pressed="true"]:not(:focus-visible),
+  .app-shell[data-surface="glass"]:where(:not([data-activity])) .app-rail-button[aria-current="page"]:not(:focus-visible) {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+    box-shadow: none;
+  }
+}

@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import agent_tab_cli
 import audit
@@ -44,7 +44,7 @@ class WatchTests(unittest.TestCase):
     def test_closes_after_the_reply_ends_and_stays_quiet(self):
         result, close, clock = self.watch(['Working'] * 5)
         self.assertEqual(result, 'closed')
-        close.assert_called_once_with('%12', 'run')
+        close.assert_called_once_with('%12', 'run', guard=ANY)
         self.assertGreaterEqual(clock.t, 5 + self_close.STEADY)
 
     def test_a_short_quiet_gap_between_tool_calls_does_not_close(self):
@@ -63,13 +63,13 @@ class WatchTests(unittest.TestCase):
         close.assert_not_called()
 
     def test_a_pane_that_ended_first_is_left_alone(self):
-        result, close, _ = self.watch(['Working', 'Unavailable'])
+        result, close, _ = self.watch(['Working', 'Unavailable', 'Unavailable'])
         self.assertEqual(result, 'gone')
         close.assert_not_called()
 
     def test_a_message_sent_just_before_the_close_keeps_the_tab(self):
         fresh = iter([{'state': 'Working'}, {'state': 'Idle'}])
-        result, close, clock = self.watch(['Working'], fresh=lambda entry: next(fresh))
+        result, close, clock = self.watch(['Working'], fresh=lambda entry: next(fresh, {'state': 'Idle'}))
         self.assertEqual(result, 'closed')
         self.assertGreaterEqual(clock.t, 1 + 2 * self_close.STEADY)  # the quiet time started again
 
@@ -137,7 +137,7 @@ class DurableCloseTests(unittest.TestCase):
             job, = self.jobs
             self.assertEqual(audit.query()['entries'], [])
             self.assertEqual(job(), 'closed')
-            self.close.assert_called_once_with('%12', 'run')
+            self.close.assert_called_once_with('%12', 'run', guard=ANY)
             tab_name.assert_called_once_with('%12')
             entry, = audit.query()['entries']
             self.assertEqual((entry['kind'], entry['summary']), ('tab.close', 'Closed tab Audit Log'))
@@ -163,7 +163,7 @@ class DurableCloseTests(unittest.TestCase):
         job, = self.jobs
         with patch.object(audit, 'record') as record:
             self.assertEqual(job(), 'closed')
-        self.close.assert_called_once_with('%12', run)
+        self.close.assert_called_once_with('%12', run, guard=ANY)
         self.assertTrue(all(call.args[0] is live for call in status.call_args_list))
         record.assert_called_once_with('tab.close', 'Closed tab Live name', actor=actor, pane='%12')
         self.assertEqual(self.records(), {})
@@ -179,7 +179,7 @@ class DurableCloseTests(unittest.TestCase):
             self.close.assert_not_called()
         job, = self.jobs
         self.assertEqual(job(), 'closed')
-        self.close.assert_called_once_with('%12', run)
+        self.close.assert_called_once_with('%12', run, guard=ANY)
         self.assertEqual(self.records(), {})
 
     def test_changed_thread_after_restart_is_gone(self):
@@ -211,7 +211,7 @@ class DurableCloseTests(unittest.TestCase):
         job, = self.jobs
         self.assertEqual(job(), 'closed')
         self.assertGreaterEqual(self.clock.t, 6 + self_close.STEADY)
-        self.close.assert_called_once_with('%12', run)
+        self.close.assert_called_once_with('%12', run, guard=ANY)
         self.assertEqual(self.records(), {})
 
     def test_a_discovery_error_at_start_keeps_the_close(self):
@@ -227,7 +227,7 @@ class DurableCloseTests(unittest.TestCase):
         run = self.restart(sessions=sessions)
         job, = self.jobs
         self.assertEqual(job(), 'closed')
-        self.close.assert_called_once_with('%12', run)
+        self.close.assert_called_once_with('%12', run, guard=ANY)
         self.assertEqual(self.records(), {})
 
     def test_invalid_store_starts_nothing(self):
@@ -311,7 +311,7 @@ class DurableCloseTests(unittest.TestCase):
         run = self.restart(sessions=lambda: next(entries, [self.entry]))
         job, = self.jobs
         self.assertEqual(job(), 'closed')
-        self.close.assert_called_once_with('%12', run)
+        self.close.assert_called_once_with('%12', run, guard=ANY)
 
     def test_a_placeholder_at_the_request_binds_to_the_same_process(self):
         self.process(dict(self.entry, agent='codex', thread='pending-77-500', pending_conversation=True))

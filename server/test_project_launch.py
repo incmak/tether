@@ -1,4 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import errno
 import json
 import os
 import shlex
@@ -501,7 +502,8 @@ class UnitTests(unittest.TestCase):
                 folders = ['--add-dir', str(backlog.folder()), '--add-dir', str(paths.items()),
                            '--add-dir', str(paths.reminders())]
                 self.assertIn(folders, [argv[i:i+len(folders)] for i in range(len(argv))])
-                self.assertIn('shell_environment_policy.set.TETHER_CDP_URL="ws://127.0.0.1:1/cdp/x"', argv)
+                self.assertFalse(any('ws://127.0.0.1:1/cdp/x' in arg for arg in argv))
+                self.assertFalse(any('shell_environment_policy.' in arg for arg in argv))
 
     def instruction_repo(self, name='repo'):
         repo = self.temp / name
@@ -955,8 +957,8 @@ class UnitTests(unittest.TestCase):
             self.assertEqual(out.returncode, 0, out.stderr)
             ctx = json.loads(out.stdout)['hookSpecificOutput']['additionalContext']
             self.assertEqual('## Shared lessons and wins' in ctx, expect_shared, source)
-        # Delivery matches exposure 1:1; duplicate startup for same session_id counts once.
-        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 1)
+        # Delivery matches exposure 1:1: each startup render that shows the text counts (B1475).
+        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 2)
 
         # Codex resume/fork omits the shared section and logs no exposure.
         for argv in (['resume', '--last'], ['fork', '--last']):
@@ -966,11 +968,21 @@ class UnitTests(unittest.TestCase):
         callbacks = []
         args = project_launch.codex_args(PID, [], on_shared=callbacks.append)
         self.assertIn('## Shared lessons and wins', tomllib.loads(args[1])['developer_instructions'])
-        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 1)
+        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 2)
         self.assertEqual(len(callbacks), 1)
         # Firing the deferred callback right before exec records the exposure.
         callbacks[0]()
-        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 2)
+        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 3)
+
+        # B1475: when exec fails, Codex never saw the text, so launch() removes the row it logged.
+        with mock.patch.object(project_launch.shutil, 'which', return_value='/bin/codex-missing'), \
+                mock.patch.object(project_launch, 'current_project', return_value=PID), \
+                mock.patch.object(project_launch, 'current_group', return_value=None), \
+                mock.patch.object(project_launch.os, 'execv', side_effect=OSError(8, 'Exec format error')), \
+                mock.patch.dict(os.environ, {project_launch.GUARD: ''}):
+            with self.assertRaises(OSError):
+                project_launch.launch('codex', [])
+        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 3)
 
     def test_codex_browser_note_with_and_without_project(self):
         for pid in (None, PID):
@@ -997,19 +1009,223 @@ class UnitTests(unittest.TestCase):
         (paths.CODEX / 'config.toml').write_text(
             '[shell_environment_policy]\ninherit = "core"\n'
             '[shell_environment_policy.set]\nKEEP = "user value"\n')
-        values = {'TETHER_CDP_URL': 'ws://127.0.0.1:1/cdp/test',
-                  'PLAYWRIGHT_MCP_CDP_ENDPOINT': 'ws://127.0.0.1:1/cdp?token=test',
+        token = 'synthetic_b1447_token_value_1234567890'
+        values = {'TETHER_CDP_URL': f'ws://127.0.0.1:1/cdp/{token}',
+                  'PLAYWRIGHT_MCP_CDP_ENDPOINT': f'ws://127.0.0.1:1/cdp?token={token}',
                   'TMUX': '/tmp/test-tmux,1,0', 'TMUX_PANE': '%42'}
         with mock.patch.dict(os.environ, values):
             args = project_launch.codex_args(None, ['resume', '--last'])
-        overrides = {}
+        for secret in (token, values['TETHER_CDP_URL'], values['PLAYWRIGHT_MCP_CDP_ENDPOINT'], values['TMUX'], values['TMUX_PANE']):
+            self.assertFalse(any(secret in arg for arg in args), f'Value leaked in argv: {secret!r}')
+        policy = {}
         for flag, value in zip(args[::2], args[1::2]):
             if flag == '-c':
                 parsed = tomllib.loads(value)
-                overrides.update(parsed.get('shell_environment_policy', {}).get('set', {}))
-        self.assertEqual(overrides, values)
-        self.assertFalse(any('shell_environment_policy.inherit=' in arg for arg in args))
-        self.assertFalse(any('shell_environment_policy.set=' in arg for arg in args))
+                policy.update(parsed.get('shell_environment_policy', {}))
+        self.assertEqual(policy.get('inherit'), 'all')
+        self.assertNotIn('set', policy)
+        self.assertIn('KEEP', policy['include_only'])
+        for name in ('HOME', 'PATH', 'TETHER_CDP_URL', 'PLAYWRIGHT_MCP_CDP_ENDPOINT', 'TMUX', 'TMUX_PANE'):
+            self.assertIn(name, policy['include_only'])
+
+    def test_codex_browser_env_never_puts_token_in_argv_across_policies(self):
+        token = 'synthetic_policy_token_0123456789abcdef'
+        values = {
+            'TETHER_CDP_URL': f'ws://127.0.0.1:29123/cdp/{token}',
+            'PLAYWRIGHT_MCP_CDP_ENDPOINT': f'ws://127.0.0.1:29123/cdp?token={token}',
+            'TMUX': '/tmp/tmux-fake,1,0',
+            'TMUX_PANE': '%99',
+        }
+        cases = [
+            ('default-no-config', None, [], None, None),
+            ('inherit-all-default', '[shell_environment_policy]\ninherit = "all"\n', [], None, None),
+            ('inherit-all-exclude-only-filters',
+             '[shell_environment_policy]\ninherit = "all"\n[shell_environment_policy.filters]\nSECRET = "exclude"\n',
+             [], None, None),
+            ('inherit-none-with-set',
+             '[shell_environment_policy]\ninherit = "none"\n[shell_environment_policy.set]\nKEEP = "1"\n',
+             [], 'all', {'include_only': ['KEEP', 'TETHER_CDP_URL', 'PLAYWRIGHT_MCP_CDP_ENDPOINT', 'TMUX', 'TMUX_PANE']}),
+            ('inherit-all-with-include-only',
+             '[shell_environment_policy]\ninherit = "all"\ninclude_only = ["HOME", "PATH"]\n',
+             [], None, {'include_only': ['HOME', 'PATH', 'TETHER_CDP_URL', 'PLAYWRIGHT_MCP_CDP_ENDPOINT', 'TMUX', 'TMUX_PANE']}),
+            ('inherit-core-with-include-only-drops-non-core',
+             '[shell_environment_policy]\ninherit = "core"\ninclude_only = ["PATH", "NON_CORE"]\n',
+             [], 'all', {'include_only': ['PATH', 'TETHER_CDP_URL', 'PLAYWRIGHT_MCP_CDP_ENDPOINT', 'TMUX', 'TMUX_PANE']}),
+            ('inherit-core-with-filters-exclude',
+             '[shell_environment_policy]\ninherit = "core"\n[shell_environment_policy.filters]\nLANG = "exclude"\n'
+             '[shell_environment_policy.set]\nKEEP = "1"\n',
+             [], 'all', {'filters_include': {'HOME', 'PATH', 'KEEP', 'TETHER_CDP_URL', 'PLAYWRIGHT_MCP_CDP_ENDPOINT', 'TMUX', 'TMUX_PANE'},
+                         'filters_absent': {'LANG'}}),
+            ('inherit-all-with-filters-include',
+             '[shell_environment_policy]\ninherit = "all"\n[shell_environment_policy.filters]\nHOME = "include"\n',
+             [], None, {'filters_include': {'TETHER_CDP_URL', 'PLAYWRIGHT_MCP_CDP_ENDPOINT', 'TMUX', 'TMUX_PANE'}}),
+            ('inherit-core-plus-cli-set',
+             '[shell_environment_policy]\ninherit = "core"\n',
+             ['-c', 'shell_environment_policy.set.EXTRA="1"'],
+             'all', {'include_only_contains': {'HOME', 'PATH', 'EXTRA', 'TETHER_CDP_URL', 'PLAYWRIGHT_MCP_CDP_ENDPOINT', 'TMUX', 'TMUX_PANE'}}),
+        ]
+        for label, config_text, extra_args, expected_inherit, expected in cases:
+            with self.subTest(label=label):
+                cfg = paths.CODEX / 'config.toml'
+                if config_text is None:
+                    cfg.unlink(missing_ok=True)
+                else:
+                    paths.CODEX.mkdir(exist_ok=True)
+                    cfg.write_text(config_text)
+                with mock.patch.dict(os.environ, values):
+                    args = project_launch.codex_args(None, extra_args)
+                # Never leak token or raw handoff values in argv
+                self.assertFalse(any(token in arg for arg in args))
+                self.assertFalse(any('shell_environment_policy.set.TETHER_CDP_URL' in arg for arg in args))
+                self.assertFalse(any('shell_environment_policy.set.PLAYWRIGHT_MCP_CDP_ENDPOINT' in arg for arg in args))
+                # Parse all -c overrides in order (matching Codex's last-write-wins evaluation)
+                policy = {}
+                for i, arg in enumerate(args):
+                    if arg == '--':
+                        break
+                    if arg == '-c' and i + 1 < len(args):
+                        parsed = tomllib.loads(args[i + 1])
+                        sep = parsed.get('shell_environment_policy')
+                        if isinstance(sep, dict):
+                            for k, v in sep.items():
+                                if isinstance(v, dict) and isinstance(policy.get(k), dict):
+                                    policy[k].update(v)
+                                else:
+                                    policy[k] = v
+                if expected is None:
+                    self.assertEqual(policy, {})
+                else:
+                    self.assertEqual(policy.get('inherit'), expected_inherit)
+                    if 'include_only' in expected:
+                        self.assertEqual(policy.get('include_only'), expected['include_only'])
+                    if 'include_only_contains' in expected:
+                        self.assertTrue(expected['include_only_contains'].issubset(set(policy.get('include_only', []))))
+                    if 'filters_include' in expected:
+                        self.assertNotIn('include_only', policy)
+                        filters = policy.get('filters', {})
+                        for name in expected['filters_include']:
+                            self.assertEqual(filters.get(name), 'include')
+                        for name in expected.get('filters_absent', ()):
+                            self.assertNotIn(name, filters)
+
+    def test_codex_browser_args_override_user_cli_inherit_and_stay_before_separator(self):
+        # B1447 r1 A2: user -c shell_environment_policy.inherit="core" must not override Tether's allowlist,
+        # user -c flags must still reach Codex, and browser_args must stay before `--`.
+        token = 'synthetic_a2_token_0123456789abcdefghij'
+        values = {
+            'TETHER_CDP_URL': f'ws://127.0.0.1:29123/cdp/{token}',
+            'PLAYWRIGHT_MCP_CDP_ENDPOINT': f'ws://127.0.0.1:29123/cdp?token={token}',
+            'TMUX': '/tmp/tmux-a2,1,0',
+            'TMUX_PANE': '%77',
+        }
+        user_args = ['-c', 'shell_environment_policy.inherit="core"',
+                     '-c', 'shell_environment_policy.set.EXTRA="ok"',
+                     '--', 'fix the bug']
+        with mock.patch.dict(os.environ, values):
+            argv = project_launch.codex_args(None, user_args)
+        self.assertFalse(any(token in arg for arg in argv))
+        sep_idx = argv.index('--')
+        self.assertEqual(argv[sep_idx:], ['--', 'fix the bug'])
+        before_sep = argv[:sep_idx]
+        self.assertIn('shell_environment_policy.set.EXTRA="ok"', before_sep)
+        user_inherit_idx = before_sep.index('shell_environment_policy.inherit="core"')
+        tether_inherit_idx = before_sep.index('shell_environment_policy.inherit="all"')
+        self.assertGreater(tether_inherit_idx, user_inherit_idx)
+
+    @unittest.skipUnless(shutil.which('codex'), 'needs codex')
+    def test_real_codex_cli_inherit_core_keeps_browser_env_and_drops_unrelated(self):
+        # B1447 r1 A2 live check against installed Codex: user `-c shell_environment_policy.inherit="core"`
+        # still forwards all four browser vars and user `set` vars while dropping unrelated env vars.
+        token = 'synthetic_real_codex_token_0123456789ab'
+        values = {
+            'CODEX_HOME': str(paths.CODEX),
+            'TETHER_CDP_URL': f'ws://127.0.0.1:29999/cdp/{token}',
+            'PLAYWRIGHT_MCP_CDP_ENDPOINT': f'ws://127.0.0.1:29999/cdp?token={token}',
+            'TMUX': '/tmp/tmux-a2-live,1,0',
+            'TMUX_PANE': '%88',
+            'UNRELATED_A2_SECRET': 'must-not-leak',
+        }
+        paths.CODEX.mkdir(exist_ok=True)
+        (paths.CODEX / 'config.toml').write_text('')
+        user_args = ['-c', 'shell_environment_policy.inherit="core"',
+                     '-c', 'shell_environment_policy.set.EXTRA="ok"']
+        with mock.patch.dict(os.environ, values):
+            argv = project_launch.codex_args(None, user_args)
+        self.assertFalse(any(token in arg for arg in argv))
+        env = {**os.environ, **values}
+        proc = subprocess.Popen(
+            ['codex', *argv, 'app-server', '--listen', 'stdio://'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env=env,
+        )
+        try:
+            def send(obj):
+                proc.stdin.write(json.dumps(obj) + '\n')
+                proc.stdin.flush()
+
+            def recv(want_id):
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        return None
+                    msg = json.loads(line)
+                    if msg.get('id') == want_id:
+                        return msg
+
+            send({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
+                  'params': {'clientInfo': {'name': 'b1447-a2', 'version': '1'}}})
+            r1 = recv(1)
+            self.assertIsNotNone(r1)
+            self.assertIn('result', r1)
+            send({'jsonrpc': '2.0', 'method': 'initialized', 'params': {}})
+            send({'jsonrpc': '2.0', 'id': 2, 'method': 'command/exec', 'params': {
+                'command': ['/usr/bin/env'],
+                'cwd': str(self.temp),
+                'sandboxPolicy': {'type': 'dangerFullAccess'},
+            }})
+            r2 = recv(2)
+            self.assertIsNotNone(r2)
+            self.assertEqual(r2.get('result', {}).get('exitCode'), 0)
+            kv = dict(line.split('=', 1) for line in r2['result']['stdout'].splitlines() if '=' in line)
+            self.assertEqual(kv.get('TETHER_CDP_URL'), values['TETHER_CDP_URL'])
+            self.assertEqual(kv.get('PLAYWRIGHT_MCP_CDP_ENDPOINT'), values['PLAYWRIGHT_MCP_CDP_ENDPOINT'])
+            self.assertEqual(kv.get('TMUX'), values['TMUX'])
+            self.assertEqual(kv.get('TMUX_PANE'), values['TMUX_PANE'])
+            self.assertEqual(kv.get('EXTRA'), 'ok')
+            self.assertNotIn('UNRELATED_A2_SECRET', kv)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+
+    def test_codex_browser_env_reads_profile_policy(self):
+        token = 'synthetic_profile_token_0123456789abcde'
+        paths.CODEX.mkdir()
+        (paths.CODEX / 'config.toml').write_text('')
+        (paths.CODEX / 'foundry.config.toml').write_text(
+            '[shell_environment_policy]\ninherit = "core"\n'
+            '[shell_environment_policy.set]\nCLAUDE_CODE_API_KEY_HELPER_TTL_MS = "3600000"\n')
+        values = {'TETHER_CDP_URL': f'ws://127.0.0.1:29123/cdp/{token}',
+                  'PLAYWRIGHT_MCP_CDP_ENDPOINT': f'ws://127.0.0.1:29123/cdp?token={token}'}
+        with mock.patch.dict(os.environ, values):
+            args = project_launch.codex_args(None, ['-p', 'foundry'])
+        self.assertFalse(any(token in arg for arg in args))
+        policy = {}
+        for i, arg in enumerate(args):
+            if arg == '-c' and i + 1 < len(args):
+                sep = tomllib.loads(args[i + 1]).get('shell_environment_policy')
+                if isinstance(sep, dict):
+                    policy.update(sep)
+        self.assertEqual(policy.get('inherit'), 'all')
+        self.assertIn('CLAUDE_CODE_API_KEY_HELPER_TTL_MS', policy.get('include_only', []))
+        self.assertIn('TETHER_CDP_URL', policy.get('include_only', []))
+        self.assertIn('PLAYWRIGHT_MCP_CDP_ENDPOINT', policy.get('include_only', []))
 
     def test_codex_browser_env_preserves_configured_names(self):
         paths.CODEX.mkdir()
@@ -1079,6 +1295,36 @@ args = ["@playwright/mcp"]
             execute.assert_called_with('/fake/codex', ['codex', 'resume'])
 
 
+class UpdateWaitTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.object(project_launch, 'UPDATE_POLL', 0))
+        self.enterContext(mock.patch.object(project_launch.sys, 'stderr'))
+
+    def exec_with(self, *effects, wait=60):
+        with mock.patch.object(project_launch.os, 'execv', side_effect=effects) as execute, \
+                mock.patch.object(project_launch.shutil, 'which', return_value='/new/claude'):
+            project_launch.exec_agent('claude', '/old/claude', ['hi'], time.monotonic() + wait)
+        return execute
+
+    def test_binary_goes_away_between_lookup_and_exec(self):
+        for error in (errno.ENOENT, errno.ETXTBSY):
+            with self.subTest(error=error):
+                execute = self.exec_with(OSError(error, 'x'), None)
+                self.assertEqual(execute.call_args.args, ('/new/claude', ['claude', 'hi']))
+
+    def test_other_errors_and_a_passed_deadline_raise(self):
+        with self.assertRaises(OSError):
+            self.exec_with(OSError(errno.ENOEXEC, 'x'), None)
+        with self.assertRaises(OSError):
+            self.exec_with(OSError(errno.ENOENT, 'x'), None, wait=-1)
+
+    def test_agent_that_stays_missing(self):
+        with mock.patch.object(project_launch.shutil, 'which', return_value=None), \
+                mock.patch.object(project_launch, 'UPDATE_WAIT', 0.05), \
+                self.assertRaisesRegex(SystemExit, 'claude is not on PATH'):
+            project_launch.launch('claude', [])
+
+
 @unittest.skipUnless(shutil.which('tmux'), 'needs tmux')
 class WrapperTests(unittest.TestCase):
     """The real launcher in an isolated tmux server, with fake claude and codex that write their argv to a file."""
@@ -1125,6 +1371,41 @@ class WrapperTests(unittest.TestCase):
                 return [json.loads(line) for line in target.read_text().splitlines()][-1]
             time.sleep(0.1)
         self.fail(f'no run for {command}: {self.tmux("capture-pane", "-p", "-t", "proj").stdout}')
+
+    def test_agent_missing_during_its_update(self):
+        launcher = f'{sys.executable} {HERE / "project_launch.py"}'
+        real, away = self.temp / 'bin/claude', self.temp / 'claude-away'
+        # The update ends: the launcher sees the binary again and starts it. No other claude may be on PATH.
+        real.rename(away)
+        path = f'{self.temp / "bin"}:/usr/bin:/bin'
+        self.assertIsNone(shutil.which('claude', path='/usr/bin:/bin'))
+        restore = f'(sleep 1; mv {away} {real}) & PATH={path} {launcher} claude "fix it"'
+        self.assertEqual(self.run_in_pane(restore)[-2:], ['fix it', '1'])
+        self.assertIn('Waiting up to', self.tmux('capture-pane', '-p', '-J', '-t', 'proj').stdout)
+
+    def test_running_agent_reads_the_process_tree(self):
+        import agents
+        import procinfo
+        pane = self.tmux('display-message', '-p', '-t', 'proj', '#{pane_id}').stdout.strip()
+
+        def until(check):
+            for _ in range(100):
+                if check(agents.running_agent(pane, self.private.run)):
+                    return
+                time.sleep(0.1)
+            self.fail(self.tmux('capture-pane', '-p', '-t', 'proj').stdout)
+
+        self.assertIsNone(agents.running_agent(pane, self.private.run))
+        for agent in ('claude', 'codex', 'agy'):
+            with self.subTest(agent=agent):
+                fake = self.temp / 'bin' / agent
+                fake.unlink(missing_ok=True)
+                shutil.copy(shutil.which('sleep'), fake)
+                self.tmux('send-keys', '-t', 'proj', f'{fake} 60', 'Enter')
+                until(lambda pid: pid and procinfo.table()[pid][1] == agent)
+                self.tmux('send-keys', '-t', 'proj', 'C-c')
+                until(lambda pid: pid is None)
+        self.assertIsNone(agents.running_agent('%999', self.private.run))
 
     def project(self):
         return self.tmux('show-options', '-t', 'proj', '-v', '@project').stdout.strip()

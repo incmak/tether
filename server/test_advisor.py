@@ -208,12 +208,14 @@ class Rules(Base):
             self.assertEqual('ask the advisor (' in text, level >= 3)
             self.assertEqual('never use it for searches' in text, level >= 3)
             self.assertEqual(autonomy.PRODUCT in text, level >= 4)
+            self.assertIn(autonomy.NOT_CHECKED, text)  # B1546: every level
             if level >= 3:
                 needles = [autonomy.RULES[level], autonomy.EVIDENCE, 'ask the advisor (', ask_rule]
                 if level >= 4:
                     needles.append(autonomy.PRODUCT)
                 needles.append(autonomy.SAFETY)
                 needles.append(autonomy.URGENT)
+                needles.append(autonomy.NOT_CHECKED)
                 needles.append(autonomy.LAST)
                 positions = [text.index(needle) for needle in needles]
                 self.assertEqual(positions, sorted(positions))

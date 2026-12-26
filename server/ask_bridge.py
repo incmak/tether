@@ -19,11 +19,13 @@ import unicodedata
 
 import auth
 import claude_hooks
+import file_cache
 import paths
 import procinfo
 
 HOOK_PATH = '/mobile/api/ask-hook'
 ANSWER_PATH = '/mobile/api/ask-answer'
+DIRECT_ENV = 'TETHER_CLAUDE_DIRECT'  # Claude in a direct tab: the tab's host asks the user, so this hook must not hold it
 HOOK_TIMEOUT = 43200
 MAX_WAIT = HOOK_TIMEOUT - 60
 # A held hook can ride out a server stall (10.5 s observed in B546). Stay well under auth.HOOK_WINDOW (30 s).
@@ -50,12 +52,16 @@ TOKEN = re.compile(r'[a-zA-Z0-9_-]{20,100}')
 LOG = logging.getLogger(__name__)
 
 
+def _install_file(path):
+    return json.loads(path.read_text())
+
+
 def install_settings():
     target = Path(os.environ.get('TETHER_INSTALL_STATE') or paths.HOME / '.config/tether/install.json')
     try:
-        saved = json.loads(target.read_text())
+        saved = file_cache.read(target, _install_file)
         options = saved.get('options') if isinstance(saved, dict) else None
-        return options if isinstance(options, dict) else {}
+        return dict(options) if isinstance(options, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -113,10 +119,16 @@ def verify_entry(entry):
     """
     from agents import process_start
     pid = entry['owner_pid']
-    if (not entry['process_start'] or process_start(pid) != entry['process_start'] or procinfo.comm(pid) != 'claude'
-            or entry.get('pending_conversation')):
+    if not entry['process_start'] or process_start(pid) != entry['process_start'] or procinfo.comm(pid) != 'claude':
         raise Conflict()
-    registry = json.loads(Path(entry['registry']).read_text())
+    if entry.get('registry_unreadable'):
+        raise LookupFailed()  # Claude rewrites its registry file in place, so discovery can meet half of it.
+    if entry.get('pending_conversation'):
+        raise Conflict()
+    try:
+        registry = json.loads(Path(entry['registry']).read_text())
+    except ValueError as exc:
+        raise LookupFailed() from exc
     if registry.get('pid') != pid or registry.get('sessionId') != entry['thread']:
         raise Conflict()
     result = subprocess.run([paths.TMUX, 'display-message', '-p', '-t', entry['id'],
@@ -440,6 +452,10 @@ class Conflict(Exception):
     """A stale, consumed, disconnected, or expired invocation."""
 
 
+class LookupFailed(Exception):
+    """The server could not check the invocation now. The request can still be open."""
+
+
 class HoldConflict(RuntimeError):
     def response(self):
         return {'error': str(self), 'hold': True}
@@ -555,6 +571,11 @@ class Pending:
             if not required and not self.hold_counts.get(pane) and 'holdEpoch' not in body:
                 return
         raise HoldEpochChanged(missing=required and 'holdEpoch' not in body)
+
+    def main_holds(self, pane):
+        """States of the main agent's live holds on this pane. The caller holds the record lock."""
+        return [item['state'] for item in self.records.values()
+                if item['state'] != 'retired' and item['identity'][0] == pane and item['agent'] is None]
 
     def advance_hold(self, item):
         # Use the same main-agent rule as screen_reply. The caller holds the record lock.
@@ -688,7 +709,12 @@ class Pending:
             raise Conflict()
         return item
 
-    def resolve(self, entry, lifecycle, *, spinner=None, screen_at=None):
+    def resolve(self, entry, lifecycle, *, spinner=None, dialog=False, screen_at=None):
+        """Close the requests that were answered outside Tether.
+
+        A spinner proves an answer only after the dialog was on screen. Claude 2.1.358 shows the same spinner while a
+        safety check waits for this hook and has drawn no dialog yet; the card is then the only prompt (B1678).
+        """
         active = [item for item in self.records.values() if item['identity'] == identity(entry)
                   and item['state'] in ('pending', 'answered')]
         if not active:
@@ -703,18 +729,40 @@ class Pending:
                     and (item['kind'] != 'permission' or event['digest'] == item['input_digest']) for event in resolved)):
                 self.close(item)
                 continue
-            if agent is not None or screen_at is None or screen_at < item['registered_mono'] + 2:
+            if agent is not None or screen_at is None:
+                continue
+            if dialog and len(active) == 1 and screen_at >= item['registered_mono']:
+                item['dialog'] = True  # With two open requests, the dialog can belong to the other one.
+            if screen_at < item['registered_mono'] + 2:
                 continue
             first, last = item.get('spinner', (None, -1))
             if screen_at <= last:
                 continue  # a concurrent status read can finish out of order
-            if spinner is True and first is not None and screen_at >= first + 1:
+            if spinner is True and item.get('dialog') and first is not None and screen_at >= first + 1:
                 self.close(item)
             else:
                 item['spinner'] = ((screen_at if first is None else first) if spinner is True else None, screen_at)
 
+    def evidence(self, entry):
+        """Add the calls that ended in the transcript to the hook evidence. Read files only while a request is open."""
+        resolved, turn_at, seen = self.lifecycle(entry)
+        with self.lock:
+            agents = {item['agent']['id'] if item['agent'] else None for item in self.records.values()
+                      if item['identity'] == identity(entry) and item['state'] in ('pending', 'answered')}
+        if agents and entry.get('transcript'):
+            main = Path(entry['transcript'])
+            for agent in agents:
+                if agent is None:
+                    path = main
+                elif re.fullmatch(r'[\w-]+', agent):
+                    path = main.with_suffix('') / 'subagents' / f'agent-{agent}.jsonl'
+                else:
+                    continue
+                resolved = [*resolved, *claude_hooks.finished_calls(path, agent)]
+        return resolved, turn_at, seen
+
     def poll(self, entry, body):
-        dead, lifecycle = self.dead_processes(entry), self.lifecycle(entry)
+        dead, lifecycle = self.dead_processes(entry), self.evidence(entry)
         with self.lock:
             self.prune(dead)
             item = self.lookup(entry, body)
@@ -727,7 +775,7 @@ class Pending:
             return {'state': 'retired' if state == 'closing' else state}
 
     def retire(self, entry, body):
-        dead, lifecycle = self.dead_processes(entry), self.lifecycle(entry)
+        dead, lifecycle = self.dead_processes(entry), self.evidence(entry)
         with self.lock:
             self.prune(dead)
             item = self.lookup(entry, body)
@@ -746,7 +794,7 @@ class Pending:
         if not body.keys() <= {'session', 'thread', 'id', 'nonce', 'requestId', 'choice', 'answers', 'message'}:
             raise ValueError('Unexpected answer fields.')
         digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
-        dead, lifecycle = self.dead_processes(entry), self.lifecycle(entry)
+        dead, lifecycle = self.dead_processes(entry), self.evidence(entry)
         with self.lock:
             self.prune(dead)
             item = self.lookup(entry, body)
@@ -770,16 +818,16 @@ class Pending:
                 self.advance_hold(item)
             return result
 
-    def attention(self, entry, *, spinner=None, screen_at=None):
-        return self.screen_attention(entry, spinner=spinner, screen_at=screen_at)[0]
+    def attention(self, entry, *, spinner=None, dialog=False, screen_at=None):
+        return self.screen_attention(entry, spinner=spinner, dialog=dialog, screen_at=screen_at)[0]
 
-    def screen_attention(self, entry, *, spinner=None, screen_at=None, bridge_on=True):
+    def screen_attention(self, entry, *, spinner=None, dialog=False, screen_at=None, bridge_on=True):
         dead = self.dead_processes(entry)
-        lifecycle = self.lifecycle(entry) if bridge_on else None
+        lifecycle = self.evidence(entry) if bridge_on else None
         with self.lock:
             self.prune(dead)
             if bridge_on:
-                self.resolve(entry, lifecycle, spinner=spinner, screen_at=screen_at)
+                self.resolve(entry, lifecycle, spinner=spinner, dialog=dialog, screen_at=screen_at)
             else:
                 for item in self.records.values():
                     if item['state'] in ('pending', 'answered'):
@@ -823,8 +871,10 @@ class Pending:
         if not self.lock.acquire(blocking=False):
             raise RuntimeError('Tether could not check the pending prompt. Try again.')
         try:
-            now = self.clock()
-            return any(item['identity'] == identity(entry) and item['state'] == 'pending' and item['expires'] > now
+            now = self.monotonic()  # the clock of 'expires'
+            # 'restored': a prompt that was open when the backend restarted.
+            return any(item['identity'] == identity(entry) and item['state'] in ('pending', 'restored')
+                       and item['expires'] > now
                        for item in self.records.values())
         finally:
             self.lock.release()
@@ -834,6 +884,25 @@ class Pending:
 # imports this module keeps an empty store in memory and never reads or writes the file.
 pending = Pending()
 _reserved_panes = ContextVar('ask_bridge_reserved_panes', default=frozenset())
+
+
+def wait_applied(entry, ready, timeout=2.0, sleep=time.sleep, clock=time.monotonic):
+    """Hold a message while Claude applies a card answer (B1739). The send still makes its own check."""
+    if entry.get('agent') != 'claude':
+        return
+    store, deadline, applying = pending, clock() + timeout, False
+    while True:  # read the holds only: a reservation here would refuse another write to this pane
+        dead = store.dead_processes(entry)
+        with store.lock:
+            store.prune(dead)
+            holds = store.main_holds(entry['id'])
+        if 'pending' in holds or clock() >= deadline:
+            return
+        # The hold ends before Claude redraws, so after one the screen must show the input box too.
+        if not holds and (not applying or ready(entry)):
+            return
+        applying = applying or bool(holds)
+        sleep(.1)
 
 
 @contextmanager
@@ -851,8 +920,7 @@ def screen_reply(entry, *, possible_claude=False):
     dead = store.dead_processes(entry)
     with store.lock:
         store.prune(dead)
-        holds = [item['state'] for item in store.records.values()
-                 if item['state'] != 'retired' and item['identity'][0] == pane and item['agent'] is None]
+        holds = store.main_holds(pane)
         if pane in store.screen_actions or holds:
             # With no card left to answer, wait for the hook to finish and the screen to settle.
             raise ScreenReplyBlocked(applying=bool(holds) and 'pending' not in holds)
@@ -891,7 +959,9 @@ def overlay(entry, status, *, spinner=None, screen_at=None):
         screen_at = sample[1]
         spinner = (status['state'] == 'Working' and not status.get('attention')
                    and claude_screen_working(sample[2]) is True)
-    ask, answering = pending.screen_attention(entry, spinner=spinner, screen_at=screen_at, bridge_on=enabled())
+    dialog = status['state'] == 'Approval' and bool(status.get('approval'))
+    ask, answering = pending.screen_attention(entry, spinner=spinner, dialog=dialog, screen_at=screen_at,
+                                              bridge_on=enabled())
     if not ask:
         if not answering:
             return status
@@ -942,12 +1012,17 @@ def serve(handler, body, choose, *, reply_key=None):
         handler.respond(200, result)
     except (ValueError, TypeError, RecursionError):
         handler.respond(400, {'error': 'Invalid ask request.'})
-    except (Conflict, RuntimeError, OSError, KeyError, subprocess.SubprocessError):
+    except (Conflict, RuntimeError, KeyError, FileNotFoundError, ProcessLookupError):
+        # A missing process or registry file means that this Claude ended.
         handler.respond(409, {'error': 'The ask is no longer available.'})
+    except (LookupFailed, OSError, subprocess.SubprocessError) as exc:
+        # A timeout or a failed read on a busy server says nothing about the request (B1682). The hook asks again.
+        LOG.warning('Ask bridge could not check a request: %s', type(exc).__name__)
+        handler.respond(503, {'error': 'Tether could not check this request. Try again.'})
 
 
 class Transient(Exception):
-    """The transport failed before the peer or reply could be verified."""
+    """The transport or the server's lookup failed before the request could be checked."""
 
 
 def hook_request(settings, wall_clock=time.time):
@@ -976,6 +1051,8 @@ def hook_request(settings, wall_clock=time.time):
                 'X-Tether-Hook-Mac': hmac.digest(request_key, payload, 'sha256').hex(),
             })
             response = connection.getresponse()
+            if response.status == 503:
+                raise Transient()  # Needs no MAC: a relay that forges it can already drop the reply.
             if response.status != 200:
                 raise ValueError('Hook request refused.')
             length = response.getheader('Content-Length')
@@ -1008,12 +1085,20 @@ def hook_request(settings, wall_clock=time.time):
     return request
 
 
-def final_request(request, body, action):
+def final_request(request, body, action, until, wait, clock):
+    """Repeat a lost request once at once, then at the poll interval until the given time."""
     payload = dict(body, action=action)
     try:
         return request(payload)
     except Transient:
-        return request(payload)
+        pass
+    while True:
+        try:
+            return request(payload)
+        except Transient:
+            if clock() + POLL_INTERVAL >= until:
+                raise
+        wait(POLL_INTERVAL)
 
 
 def hook_decision(decision, kind, tool, data, suggestions, agent_id=None):
@@ -1053,7 +1138,7 @@ def hook_decision(decision, kind, tool, data, suggestions, agent_id=None):
 def hook(data, request=None, wait=time.sleep, clock=time.monotonic):
     """Return a validated decision only after the server confirms retirement."""
     try:
-        if not isinstance(data, dict) or data.get('hook_event_name') != 'PermissionRequest':
+        if os.environ.get(DIRECT_ENV) or not isinstance(data, dict) or data.get('hook_event_name') != 'PermissionRequest':
             return None
         tool, original = data.get('tool_name'), data.get('tool_input')
         if not bounded_text(tool, 300) or not isinstance(original, dict):
@@ -1084,7 +1169,7 @@ def hook(data, request=None, wait=time.sleep, clock=time.monotonic):
         if not isinstance(identifier, str) or not TOKEN.fullmatch(identifier):
             return None
         body = dict(session=body['session'], nonce=nonce, id=identifier)
-        decision = None
+        decision, retire_until = None, 0
         try:
             if registered == {'id': identifier, 'nonce': nonce}:
                 poll_deadline = min(deadline, clock() + POLL_RETRY_SECONDS)
@@ -1099,6 +1184,7 @@ def hook(data, request=None, wait=time.sleep, clock=time.monotonic):
                             break
                         if result.get('state') == 'answered' and set(result) == {'state', 'decision'}:
                             decision = hook_decision(result['decision'], kind, tool, original, suggestions, data.get('agent_id'))
+                            retire_until = min(deadline, now + POLL_RETRY_SECONDS)  # The user's answer depends on it.
                             break
                         if result != {'state': 'pending'}:
                             break
@@ -1107,7 +1193,7 @@ def hook(data, request=None, wait=time.sleep, clock=time.monotonic):
                     if delay > 0:
                         wait(delay)
         finally:
-            retired = final_request(request, body, 'retire')
+            retired = final_request(request, body, 'retire', retire_until, wait, clock)
         if decision is not None and retired == {'state': 'retired'} and clock() < deadline:
             return {'hookSpecificOutput': {'hookEventName': 'PermissionRequest', 'decision': decision}}
     except (Exception, KeyboardInterrupt):

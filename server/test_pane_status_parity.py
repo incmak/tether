@@ -55,22 +55,72 @@ def fingerprints():
                                                    # B895's Codex 0.172.0 captures: test_terminal_input, test_footer
                                                    # and test_choice_state check them.
                                                    'codex_0.172.0_model',
+                                                   # agy 1.6.1 (B1539) and later trust prompt captures: test_tab_tidy checks them.
+                                                   'antigravity_1.6.1_trust', 'antigravity_1.6.2_trust',
+                                                   'antigravity_1.6.3_trust', 'antigravity_1.6.4_trust',
                                                    # B1180's Codex 0.170.0 review pointer captures: test_terminal_input
                                                    # checks them.
                                                    'codex_0.170.0_review_pointer',
                                                    # B1214's Codex 0.172.0 rate-limit nudge: test_choice_state,
                                                    # test_tab_tidy and test_terminal_input check them.
                                                    'codex_0.172.0_rate_nudge',
+                                                   # B1613's session paused capture: test_native_ask checks it.
+                                                   'claude_2.1.357_session_paused',
+                                                   # B1407's "Teach auto mode" captures: test_claude_teach_auto_mode
+                                                   # checks them.
+                                                   'claude_2.1.346_teach_auto_mode', 'claude_2.1.358_teach_auto_mode',
+                                                   # B1072's question card captures: test_task_tree_answer checks them.
+                                                   'claude_2.1.358_answer',
+                                                   # B1701's notices under the mode row: test_footer checks them.
+                                                   'claude_2.1.358_mode_notices',
+                                                   # B1732's restored-draft footers: test_session_controls checks them.
+                                                   # B1771's covered and wrapped footers: test_session_controls checks that no stash reads as gone
+                                                   # on them.
+                                                   'claude_2.1.358_stash_refused',
+                                                   'claude_2.1.358_stash_restored',
+                                                   # B1729's tall-command captures: test_codex_tall_command checks them.
+                                                   'codex_0.177.3_tall_command', 'codex_0.180.0_tall_command',
+                                                   # B1727's agent count row and B1730's Stop screens: test_footer and test_subagent_stop check them.
+                                                   'claude_2.1.358_more_agents',
+                                                   # B1707's background tasks footers: test_footer checks them.
+                                                   'claude_2.1.358_background_tasks',
+                                                   # B1678's permission hook captures: test_claude_working checks them.
+                                                   'claude_2.1.358_permission_hook',
+                                                   # B1629's picture-only drafts: test_claude_21357_picture_draft
+                                                   # checks them.
+                                                   'claude_2.1.357_picture_draft',
+                                                   # B1631's picture-only drafts: test_codex_01773_picture_draft
+                                                   # checks them.
+                                                   'codex_0.177.3_picture_draft',
                                                    # B1323's Codex 0.177.3 ruled composer, approval and trust captures:
                                                    # test_codex_0177_frame checks them.
                                                    'codex_0.177.3_composer', 'codex_0.177.3_approval',
                                                    'codex_0.177.3_trust',
+                                                   # B1668's Codex model names with a space:
+                                                   # test_codex_spaced_model checks them.
+                                                   'codex_0.180.0_spaced_model',
                                                    # B1337/B1329's Codex 0.177.3 model list, effort and max-settle
                                                    # captures: test_codex_0177_model checks them.
                                                    'codex_0.177.3_model',
                                                    # B1358's Codex 0.177.3 wrapped drafts: test_codex_0177_draft
                                                    # checks them.
                                                    'codex_0.177.3_draft',
+                                                   # B1181's Codex 0.180.0 wrapped drafts: test_codex_unchecked_draft
+                                                   # checks them.
+                                                   'codex_0.180.0_draft',
+                                                   # B1669's drafts with no hint row: test_codex_no_hint checks them.
+                                                   'codex_0.177.3_no_hint', 'codex_0.180.0_no_hint',
+                                                   # B1692's screens with an empty status line: test_codex_empty_status checks them.
+                                                   'codex_0.177.3_empty_status', 'codex_0.180.0_empty_status',
+                                                   # B1364's captures of a message held during startup:
+                                                   # test_codex_startup and
+                                                   # test_codex_01773_picture_draft check them.
+                                                   'codex_0.177.3_startup', 'codex_0.180.0_startup',
+                                                   # B1680's captures of a long message that Codex holds:
+                                                   # test_codex_held_long checks them.
+                                                   'codex_0.177.3_held_long', 'codex_0.180.0_held_long',
+                                                   # B1699's Plan mode captures: test_codex_plan_mode checks them.
+                                                   'codex_0.177.3_plan_mode', 'codex_0.180.0_plan_mode',
                                                    # B1170's Codex 0.144.1 trust card (synthesised from its snapshot):
                                                    # test_codex_trust_card checks it.
                                                    'codex_0.144.1_trust',
@@ -78,6 +128,7 @@ def fingerprints():
                                                    # test_claude_shell_mode checks them.
                                                    'claude_2.1.340_shell_mode',
                                                    'claude_2.1.337_shell_mode',
+                                                   'claude_2.1.358_shell_mode',
                                                    # B1204's Claude 2.1.339 full-row wrap captures: test_wrapped_draft
                                                    # checks them.
                                                    'claude_2.1.339_full_row_wrap',
@@ -87,6 +138,12 @@ def fingerprints():
                                                    # B1423's Claude 2.1.346 long/multi-paragraph draft captures:
                                                    # test_claude_21346_long_draft checks them.
                                                    'claude_2.1.346_long_draft',
+                                                   # B1049's Claude 2.1.358 input boxes with an old review request:
+                                                   # test_unsent_request checks them.
+                                                   'claude_2.1.358_stale_request',
+                                                   # B1389's Claude 2.1.358 drafts that end with blanks:
+                                                   # test_claude_21346_long_draft checks them.
+                                                   'claude_2.1.358_trailing_space',
                                                    # B577's Sleep captures: test_sleep_tabs checks them. origin/main
                                                    # f7a6ebf2 and B577 parse them to the same digests.
                                                    'claude_2.1.332_idle', 'claude_2.1.337_idle', 'idle_tabs',
@@ -131,9 +188,29 @@ def fingerprints():
                                                    # B1360's agy 1.5.30 MCP tool choosers: test_agy_mcp_approval
                                                    # checks them, for Claude and Codex too.
                                                    'antigravity_1.5.30_mcp',
+                                                   # B1532's agy 1.5.32 URL choosers: test_agy_url_approval checks them.
+                                                   'antigravity_1.5.32_url',
+                                                   # B1560's agy 1.6.3 Orchestrator footers: test_agy_orchestrator checks
+                                                   # them.
+                                                   'antigravity_1.6.3_orchestrator',
+                                                   # B1642's agy 1.6.4 picker on Orchestrator: test_agy_orchestrator
+                                                   # checks them.
+                                                   'antigravity_1.6.4_orchestrator_picker',
+                                                   # B1226's agy 1.6.3 drafts and queue rows: test_agy_prompt_draft checks them.
+                                                   'antigravity_1.6.3_drafts',
                                                    # B1415's agy 1.5.30 composer wrap captures: test_agy_chooser_keys
                                                    # checks them.
-                                                   'antigravity_1.5.30_wrap'))
+                                                   'antigravity_1.5.30_wrap',
+                                                   # B1382's agy 1.6.4 command choosers: test_agy_command_request checks
+                                                   # them.
+                                                   'antigravity_1.6.4_command',
+                                                   # B159's usage-limit menus: test_usage_limit_menu checks them.
+                                                   'claude_2.1.358_usage_limit',
+                                                   # B1334's /permissions menu: test_codex_key_binding checks it.
+                                                   'codex_0.177.3_permissions',
+                                                   # B1566's linked worktree trust cards: test_claude_screen_parsers
+                                                   # checks them.
+                                                   'claude_2.1.358_trust'))
     for path in fixtures:
         # B1175's composer capture postdates the baseline. test_wrapped_draft checks its cursor.
         if path.relative_to(FIXTURES).as_posix() == 'claude_2.1.337_input_draft/task-stop.ansi':
@@ -167,6 +244,8 @@ def fingerprints():
                 uuid4=lambda: SimpleNamespace(hex='fixture'))))
             stack.enter_context(patch.object(prompt_actions, 'ledger', prompt_actions.Ledger(clock=clock)))
             entry = {'id': '%818', 'owner_pid': 1, 'process_start': 1, 'writable': True}
+            # B1566: the fake pane has no folder. test_claude_screen_parsers checks the trust card's folder.
+            stack.enter_context(patch.object(terminal_input, 'trust_folder_ok', lambda entry, card: True))
             observed = {
                 # B1214 names the dialog that numbered_prompt read. The baseline compares the rest with origin/main.
                 'choice': {agent: [choice_state.parse(frame, agent), _without_dialog(choice_state.numbered_prompt(frame, agent)),
@@ -193,6 +272,14 @@ def fingerprints():
                     if card := status.get('approval'):
                         card.pop('answers', None)
                     if agent == 'claude':
+                        # B1499: whether the /permissions body is one Claude draws. test_permissions_dialog checks it.
+                        if dialog := (status.get('attention') or {}).get('permissions'):
+                            dialog.pop('verified', None)
+                        for card in (status.get('approval'), status.get('attention')):
+                            if card:
+                                card.pop('screenPrompt', None)
+                                card.pop('screenKeys', None)
+                    if agent == 'codex':  # B1334: test_codex_key_binding checks the screen binding.
                         for card in (status.get('approval'), status.get('attention')):
                             if card:
                                 card.pop('screenPrompt', None)

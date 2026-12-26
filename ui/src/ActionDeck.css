@@ -1,11 +1,11 @@
 /* The action deck (ActionDeck.tsx): one waiting ask per card. */
-.action-deck { display: flex; flex-direction: column; gap: 14px; }
+.action-deck { display: flex; flex-direction: column; gap: 14px; overscroll-behavior: contain; }
 .action-deck:not([open]) { display: none; }
 .action-deck .deck-head h2 { margin: 0; font-size: 22px; }
 .deck-count { margin-left: 6px; font-family: system-ui, sans-serif; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .deck-card { display: grid; gap: 8px; padding: 16px; border: 1px solid var(--line); border-radius: var(--radius-lg, 14px); background: var(--bg); }
 .action-deck.urgent .deck-card { border-color: var(--error); box-shadow: inset 3px 0 0 var(--error); }
-.deck-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; color: var(--muted); font-size: 12px; }
+.deck-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .deck-urgent { display: inline-flex; align-items: center; gap: 4px; color: var(--error); font-weight: 600; }
 .deck-tab { margin: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
 .deck-question { margin: 0; font-size: 15px; line-height: 1.5; overflow-wrap: anywhere; }
@@ -27,4 +27,6 @@
 .action-deck .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @media (max-width: 599.98px) { .deck-actions button { flex: 1 1 auto; justify-content: center; } }
 .waiting-deck-button { margin-left: auto; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; background: transparent; color: var(--muted); font-size: 12px; font-weight: 500; }
-.waiting-deck-button:hover { color: var(--text); background: var(--hover); }
+@media (hover: hover) {
+  .waiting-deck-button:hover { color: var(--text); background: var(--hover); }
+}

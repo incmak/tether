@@ -9,21 +9,24 @@ import type { PanelBodyProps } from './panels'
 import { agentNames, paneTitle } from './Sidebar'
 import { fmtTime, useTetherZone } from './zone'
 import { useTaskStop } from './taskStop'
+import { ageText } from './usage'
+import { useNow } from './attention'
 
 /** The focused pane's background shells and monitors (Claude only), with Stop for a running shell or monitor. */
 export function TasksPanel({ api, pane }: PanelBodyProps) {
   useTetherZone()
+  const now = useNow()
   const claude = pane.agent === 'claude'
   const fetcher = useCallback((signal: AbortSignal): Promise<LiveState> => claude ? api<LiveState>(`live?session=${encodeURIComponent(pane.id)}`, undefined, signal) : Promise.resolve({ goal: null, tasks: [] }), [api, pane.id, claude])
-  const { data, error, refresh } = usePolling(fetcher, 5000)
+  const { data, error, asOf, refresh } = usePolling(fetcher, 5000)
   const { stopped, button: stopButton, messages: stopMessages } = useTaskStop(api, pane, data, refresh)
   const tasks = data ? [...data.tasks.filter(task => task.state === 'running').reverse(), ...data.tasks.filter(task => task.state !== 'running').reverse().slice(0, 5)] : []
   return <div className="panel-scroll">
     <p className="panel-for">For {paneTitle(pane)}</p>
     {stopMessages}
+    {data && error && <p className="live-meta" role="status">Could not refresh: {error}{asOf ? ` Last read ${ageText((now - asOf / 1000))}.` : ''}</p>}
     {!claude ? <p className="live-empty">Background tasks show for Claude chats. This pane runs {agentNames[pane.agent]}.</p>
-      : error ? <p className="live-empty" role="alert">Could not load: {error}</p>
-      : !data ? <Loading className="live-empty" />
+      : !data ? error ? <p className="live-empty" role="alert">Could not load: {error}</p> : <Loading className="live-empty" />
       : !tasks.length ? <p className="live-empty">No background tasks in this conversation.</p>
       : <ul className="live-tasks">{tasks.map(task => <li key={task.id}>
           <p className="live-task-title">{task.kind === 'monitor' ? <Gauge size={15} /> : <Terminal size={15} />}<strong>{task.title || task.command}</strong></p>

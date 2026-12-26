@@ -4,13 +4,53 @@ import { ApiError, errorText } from './api'
 import type { Api, Approval, Choice } from './api'
 import type { InboxItem } from './needs'
 
-export async function sendAnswer(api: Api, item: InboxItem, option: Choice) {
+export interface CapturedAnswer {
+  requestKey: string
+  paneId: string
+  thread: string | null
+  holdEpoch?: string
+  kind: InboxItem['kind']
+  approvalId?: string
+  revision?: string
+  askId?: string
+}
+
+export function answerRequestKey(item: InboxItem): string {
+  const { pane } = item
+  if (item.kind === 'browser') return `browser:${item.ask ?? ''}`
+  const approval = pane.approval as Approval | null
+  if (item.kind === 'approval' && approval?.id) {
+    return `approval:${pane.thread ?? ''}:${pane.holdEpoch ?? ''}:${approval.id}`
+  }
+  const revision = pane.attention?.menu_verified
+  if (item.kind === 'question' && typeof revision === 'string' && revision && !pane.attention?.trust) {
+    return `menu:${pane.thread ?? ''}:${pane.holdEpoch ?? ''}:${revision}`
+  }
+  return item.kind
+}
+
+export function captureAnswer(item: InboxItem): CapturedAnswer {
   const { pane } = item
   const approval = pane.approval as Approval | null
-  if (item.kind === 'approval' && approval?.id) await api('approval', { session: pane.id, thread: pane.thread, holdEpoch: pane.holdEpoch, approval: approval.id, choice: option.id })
-  else {
-    const revision = pane.attention?.menu_verified
-    if (revision && !pane.attention?.trust) await api('menu', { session: pane.id, thread: pane.thread, holdEpoch: pane.holdEpoch, choice: option.id, label: option.text, revision })
+  const revision = pane.attention?.menu_verified
+  return {
+    requestKey: answerRequestKey(item),
+    paneId: pane.id,
+    thread: pane.thread,
+    holdEpoch: pane.holdEpoch,
+    kind: item.kind,
+    approvalId: item.kind === 'approval' && approval?.id ? approval.id : undefined,
+    revision: item.kind === 'question' && typeof revision === 'string' && revision && !pane.attention?.trust ? revision : undefined,
+    askId: item.kind === 'browser' ? item.ask : undefined,
+  }
+}
+
+export async function sendAnswer(api: Api, item: InboxItem, option: Choice, captured?: CapturedAnswer) {
+  const target = captured ?? captureAnswer(item)
+  if (target.kind === 'approval' && target.approvalId) {
+    await api('approval', { session: target.paneId, thread: target.thread, holdEpoch: target.holdEpoch, approval: target.approvalId, choice: option.id })
+  } else if (target.revision) {
+    await api('menu', { session: target.paneId, thread: target.thread, holdEpoch: target.holdEpoch, choice: option.id, label: option.text, revision: target.revision })
   }
 }
 
@@ -55,19 +95,19 @@ export function useAnswers({ api, items, active, onUpdate, focusRow }: UseAnswer
     setErrors(current => ({ ...current, [paneId]: errorText(error) }))
   }
 
-  const answer = async (item: InboxItem, option: Choice) => {
-    const { pane } = item
+  const answer = async (item: InboxItem, option: Choice, captured?: CapturedAnswer) => {
+    const target = captured ?? captureAnswer(item)
     if (busy) return
     const at = items.indexOf(item)
     refocus.current = (items[at + 1] ?? items[at - 1])?.pane.id ?? null
-    setBusy(pane.id)
-    setErrors(current => Object.fromEntries(Object.entries(current).filter(([id]) => id !== pane.id)))
+    setBusy(target.paneId)
+    setErrors(current => Object.fromEntries(Object.entries(current).filter(([id]) => id !== target.paneId)))
     try {
-      await sendAnswer(api, item, option)
+      await sendAnswer(api, item, option, target)
       onUpdate()
     } catch (error) {
       refocus.current = null
-      setErrors(current => ({ ...current, [pane.id]: answerError(error) }))
+      setErrors(current => ({ ...current, [target.paneId]: answerError(error) }))
       onUpdate()
     } finally { setBusy(null) }
   }
@@ -77,7 +117,8 @@ export function useAnswers({ api, items, active, onUpdate, focusRow }: UseAnswer
     const option = optionForKey(event.code, item)
     // Keep the key out of the message box even when this row has no such answer.
     if (isAnswerKey(event.code)) { event.preventDefault(); event.stopPropagation() }
-    if (option) void answer(item, option)
+    if (event.repeat) return
+    if (option) void answer(item, option, captureAnswer(item))
   }
   return { busy, errors, answer, fail, onAnswerKey }
 }

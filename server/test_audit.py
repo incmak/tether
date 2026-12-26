@@ -767,6 +767,22 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(audit.query(actor=actor)['entries'], [settings], actor)
         self.assertEqual(audit.query(since=AT + 1, until=AT + 2)['entries'], [backlog])
 
+    def test_since_does_not_read_the_days_before_it(self):
+        midnight = (AT // 86400 + 1) * 86400
+        entries = []
+        for at in (midnight - 86400, midnight - .5, midnight, midnight + 86400):
+            self.clock.return_value = at
+            entries.append(audit.record('backlog.add', 'Added an item'))
+        old, last, first, newest = entries
+        read = []
+        real = audit._newest_entries
+        with mock.patch.object(audit, '_newest_entries', lambda path, *rest: read.append(path.stem) or real(path, *rest)):
+            self.assertEqual(audit.query(since=midnight)['entries'], [newest, first])
+            self.assertEqual(read, [str(audit._utc_day(at)) for at in (midnight + 86400, midnight)])
+            self.assertEqual(audit.query(since=midnight - .5)['entries'], [newest, first, last])
+            self.assertEqual(audit.query(since=float('-inf'))['entries'], [newest, first, last, old])
+            self.assertEqual(audit.query(since=float('inf'))['entries'], [])
+
     def test_cursor_pages_on_two_days_with_millisecond_ties(self):
         with mock.patch.object(audit.secrets, 'token_hex', side_effect=('111111', 'ffffff', 'aaaaaa', '000000', '222222')):
             oldest = audit.record('lesson.add', 'First')

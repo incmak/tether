@@ -14,6 +14,7 @@ import time
 
 import audit
 import backlog_release
+import damaged_file
 import helper_close
 import paths
 
@@ -45,7 +46,7 @@ def _read():
     except FileNotFoundError:
         return {}
     except (ValueError, OverflowError, RecursionError) as exc:
-        print(f'self close: could not read saved closes: {exc!r}', file=sys.stderr)
+        damaged_file.keep(FILE, exc)  # the next write replaces the file
         return {}
 
 
@@ -190,12 +191,13 @@ def same_tab(entry, sessions, identity=None):
     return current, _match(identity or _identity(entry), current)
 
 
-def _kill_guard(pane, run, identity, expired):
-    """The close callback for undo.close_tab: the last check runs after Undo saves its checkpoint, just before the kill."""
+def _kill_guard(pane, run, identity, expired, still_quiet=lambda: True):
+    """The close callback for undo.close_tab: runs after Undo saves its checkpoint and again inside close_pane
+    immediately before kill-pane, so work that starts during bookkeeping keeps the tab open (B1372)."""
     import helper_tabs  # here: helper_tabs imports modules that import this one
     import procinfo
 
-    def close():
+    def check():
         if expired():
             raise helper_tabs.Stale('The wait for this tab to finish ended.')
         owner = identity.get('owner_pid')
@@ -206,7 +208,12 @@ def _kill_guard(pane, run, identity, expired):
                 alive = False
             if not alive:
                 raise helper_tabs.Stale('The agent in this tab has ended.')
-        helper_close.close_pane(pane, run)
+        if not still_quiet():
+            raise helper_tabs.Stale('The tab started work again.')
+
+    def close():
+        check()
+        helper_close.close_pane(pane, run, guard=check)
     return close
 
 
@@ -244,15 +251,21 @@ def watch(entry, run, status, *, sessions, lock, fresh, sleep=time.sleep, now=ti
         limit = now() + max(0.0, deadline - wall())
         expired = lambda: wall() >= deadline or now() >= limit
         quiet_since = None
+        unavailable = False
         while not expired():
             sleep(POLL)
-            state = status(entry).get('state')
+            info = status(entry)
+            state = info.get('state')
             if expired():
                 break
             if state == 'Unavailable':
-                outcome = 'gone'
-                break
-            if state not in helper_close.QUIET:
+                if unavailable:
+                    outcome = 'gone'
+                    break
+                unavailable, quiet_since = True, None  # one bad read is not the end of the tab: look once more
+                continue
+            unavailable = False
+            if not helper_close.is_quiet(info, entry):
                 quiet_since = None
                 continue
             quiet_since = now() if quiet_since is None else quiet_since
@@ -266,20 +279,35 @@ def watch(entry, run, status, *, sessions, lock, fresh, sleep=time.sleep, now=ti
                 if match == 'changed':
                     outcome = 'gone'
                     break
-                if match == 'unsure' or fresh(current).get('state') not in helper_close.QUIET:
+                if match == 'unsure' or not helper_close.is_quiet(fresh(current), current):
                     quiet_since = None
                     continue
                 import undo  # here: undo.py imports helper_close, which this module imports
                 import undo_store
                 name = current.get('pane_name') or current.get('agent_name') or current.get('label') or ''
+                busy_again = False
+
+                def still_quiet():
+                    nonlocal busy_again
+                    live, live_match = same_tab(entry, sessions, identity)
+                    if live_match == 'changed':
+                        return False
+                    if live_match == 'unsure' or not helper_close.is_quiet(fresh(live), live):
+                        busy_again = True
+                        return False
+                    return True
+
                 with undo_store.acting('agent', name), backlog_release.budget():
                     closed = undo.capture_safe(pane, run, [current])
                     try:
                         undo.close_tab(pane, run, closed, name or pane,
-                                       close=_kill_guard(pane, run, identity, expired))
+                                       close=_kill_guard(pane, run, identity, expired, still_quiet))
                     except undo.CloseInterrupted as exc:
                         if not exc.stale:
                             raise
+                        if busy_again and not expired():
+                            quiet_since = None
+                            continue
                         outcome = 'timeout' if expired() else 'gone'
                         break
                     audit.record('tab.close', f"Closed tab {(closed or {}).get('name') or name or pane}",

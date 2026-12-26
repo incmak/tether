@@ -95,7 +95,7 @@ class MatchingPaneTests(unittest.TestCase):
                     journal.kill(pane, run, close, Mock(), Mock(), checkpoint=Mock())
                     self.assertEqual((journal.closed, kills), ([pane], [pane]))
                     forget.assert_called_once_with(pane, run=run)
-                    release.assert_called_once_with(pane)
+                    release.assert_called_once_with(pane, idle=False)
                 else:
                     with self.assertRaisesRegex(helper_tabs.Stale, helper_close.CLOSE_CHANGED):
                         journal.kill(pane, run, close, Mock(), Mock(), checkpoint=Mock())
@@ -215,7 +215,7 @@ class CloserTests(unittest.TestCase):
         tmux = LostAcknowledgement({'%2': ('reviewer', record(owner='%9'))})
         self.links = {'%9': ['%2']}
         self.rows = [dict(worker='%9', reviewer='%2', held=True)]
-        helper_close.review_links.close.side_effect = lambda pane: self.rows.clear()
+        helper_close.review_links.close.side_effect = lambda pane, *, idle: self.rows.clear()
         tab = {'pane': '%2', 'name': 'Reviewer', 'server': '10:20', 'options': {}, 'session_options': {}}
         with tempfile.TemporaryDirectory() as folder, \
                 patch.object(undo_store, '_ENABLED', True), \
@@ -277,7 +277,7 @@ class CloserTests(unittest.TestCase):
                      '%3': ('reviewer', record(owner='%9'))})
         self.links = {'%9': ['%2', '%3']}
         self.rows = [dict(worker='%9', reviewer='%2', held=True), dict(worker='%9', reviewer='%3')]
-        def remove_review(pane):
+        def remove_review(pane, *, idle):
             self.rows = [row for row in self.rows if row['reviewer'] != pane]
 
         helper_close.review_links.close.side_effect = remove_review
@@ -484,7 +484,7 @@ class CloserTests(unittest.TestCase):
         self.assertEqual(self.sweep(tmux, after=helper_close.IDLE - 1), [])
         closed = self.sweep(tmux, after=helper_close.SWEEP)
         self.assertEqual(closed, [('%2', 'the review has been idle for 3 hours')])
-        helper_close.review_links.close.assert_called_once_with('%2')
+        helper_close.review_links.close.assert_called_once_with('%2', idle=True)
         # A legacy record with no kind or tmux role: the live link names it a reviewer.
         self.audit.assert_called_once_with('tab.close', 'Closed helper tab %2: the review has been idle for 3 hours',
                                                actor={'source': 'server'}, pane='%2', condition='idle',
@@ -781,7 +781,7 @@ class CloserTests(unittest.TestCase):
         self.links = {'%3': ['%2']}
         self.rows = [dict(worker='%3', reviewer='%2', held=True)]
 
-        def drop(pane):  # closing the worker first drops its held link
+        def drop(pane, *, idle):  # closing the worker first drops its held link
             self.rows = [row for row in self.rows if pane not in (row['worker'], row['reviewer'])]
             self.links = {worker: [r for r in reviewers if r != pane] for worker, reviewers in self.links.items()
                           if worker != pane}
@@ -867,7 +867,7 @@ class CloserTests(unittest.TestCase):
         tmux = Tmux({'%2': ('reviewer', record())})
         helper_close.close_pane('%2', tmux)
         self.assertEqual(tmux.killed, ['%2'])
-        helper_close.review_links.close.assert_called_once_with('%2')
+        helper_close.review_links.close.assert_called_once_with('%2', idle=False)
 
     def test_fresh_status_under_the_lock_sees_a_composer_prompt(self):
         tmux = Tmux({'%1': ('', ''), '%2': ('advisor', record())})
@@ -962,6 +962,242 @@ class ApprovalTurnCloseTests(ApprovalTurnTimingFixture):
         self.scope = scope
         closer.observe(entries, idle, panes, lock=send_lock, fresh=idle)
         self.assertEqual(panes.closed, [])
+
+
+class IdleCloseNoticeTests(unittest.TestCase):
+    """B1567: the real closer and review store. Only tmux, Git and the transcripts are replaced."""
+    BASE, NEXT = 'a' * 40, 'b' * 40
+
+    def setUp(self):
+        self.links = helper_close.review_links
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for patcher in (patch.object(self.links, 'FILE', folder / 'review-links.json'),
+                        patch.object(self.links, '_feedback_in_flight', {}),
+                        patch.object(self.links, '_last_sent', {}),
+                        patch.object(self.links, '_last_quiet_probe', {}),
+                        patch.object(self.links.time, 'time', side_effect=lambda: self.clock),
+                        patch.object(helper_close.auto_resume, 'forget_pane'),
+                        patch.object(helper_close.audit, 'record_soon'),
+                        patch.object(self.links.audit, 'record')):
+            self.enterContext(patcher)
+        self.clock = 1_000_000.0
+        self.states = {}
+        self.transcript = folder / 'worker.jsonl'
+        self.write_transcript()
+        self.live = {'commit': self.BASE, 'dirty': False}
+        self.turn = ('user', self.clock - 20, self.clock - 10)
+        self.reply = 'Which one?\n\nNeeds you: yes'
+        self.send = Mock()
+        self.tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record())})
+        self.closer = helper_close.Closer(now=lambda: self.clock, scope=lambda entry: dict(self.live))
+
+    def link(self, **fields):
+        self.links.add(**{**dict(worker='%1', reviewer='%2', name='Fix', agent='claude', worker_thread=OWNER_THREAD,
+                                 reviewer_thread=OTHER_THREAD, reset=True),
+                          **{key: value for key, value in fields.items() if key in ('done_base', 'reset')}})
+        rows = self.links._read()
+        next(row for row in rows if row.get('reviewer') == '%2').update(
+            {key: value for key, value in fields.items() if key in ('findings_open', 'last_review_request')})
+        self.links._write(rows)
+
+    def entries(self):
+        threads = {'%1': OWNER_THREAD, '%2': OTHER_THREAD}
+        return [{'id': pane, 'agent': 'claude', 'thread': threads[pane], 'transcript': str(self.transcript)}
+                for pane in self.tmux.panes]
+
+    def write_transcript(self):
+        with self.transcript.open('a') as stream:
+            stream.write('{}\n')
+        os.utime(self.transcript, (self.clock, self.clock))
+
+    def status(self, entry):
+        return {'state': self.states.get(entry['id'], 'Idle')}
+
+    def watch(self, ticks=3):
+        for _ in range(ticks):
+            self.clock += 2
+            self.links.observe(self.entries(), self.status, self.send, lambda entry: self.reply,
+                               turn_source=lambda entry: self.turn, turn_reply=lambda entry: self.reply,
+                               scope=lambda entry: dict(self.live))
+
+    def idle_close(self):
+        self.closer.observe(self.entries(), self.status, self.tmux, log=lambda text: None)
+        self.clock += helper_close.IDLE + 1
+        closed = self.closer.observe(self.entries(), self.status, self.tmux, log=lambda text: None)
+        self.assertEqual(closed, [('%2', 'the review has been idle for 3 hours')])
+        self.assertEqual(self.links.reviewed_by(), {})
+        self.clock += self.links.GRACE + 1
+
+    def finish_turn(self, reply='Fixed.\n\nNeeds you: no', **live):
+        """A turn between two polls: the watcher never sees the worker at work."""
+        self.live.update(live)
+        self.reply, self.turn = reply, ('user', self.clock, self.clock + 1)
+        self.clock += 1
+        self.write_transcript()
+        self.watch()
+
+    def told(self):
+        return [call.args[1] for call in self.send.call_args_list if call.args[0]['id'] == '%1']
+
+    def test_idle_worker_is_not_woken_by_the_idle_close(self):
+        self.link()
+        self.idle_close()
+        self.watch()
+        self.assertEqual(self.told(), [])
+
+    def test_later_work_that_needs_a_review_tells_the_worker_once(self):
+        self.link()
+        self.idle_close()
+        self.watch()
+        self.states['%1'] = 'Working'
+        self.finish_turn(commit=self.NEXT)
+        self.assertEqual(self.told(), [])
+        self.states['%1'] = 'Idle'
+        self.watch()
+        text, = self.told()
+        self.assertIn('Reviewer tab %2 no longer reviews this tab: Tether closed the tab because it was idle.', text)
+        self.assertIn('do not push, deploy or merge', text)
+        self.finish_turn(commit='c' * 40)
+        self.assertEqual(len(self.told()), 1)
+
+    def test_turn_that_asks_for_no_review_keeps_the_notice_waiting(self):
+        self.link(done_base=self.BASE)
+        self.idle_close()
+        self.finish_turn()  # no new commit
+        self.finish_turn('Which one?\n\nNeeds you: yes', commit=self.NEXT)
+        self.finish_turn(dirty=True)
+        self.assertEqual(self.told(), [])
+        self.finish_turn(dirty=False)
+        self.assertEqual(len(self.told()), 1)
+
+    def test_answer_to_open_findings_needs_no_new_commit(self):
+        self.link(done_base=self.BASE, last_review_request='0123abcd', findings_open=True)
+        self.idle_close()
+        self.watch()
+        self.assertEqual(self.told(), [])
+        self.finish_turn('The finding is wrong.\n\nNeeds you: no')
+        self.assertEqual(len(self.told()), 1)
+
+    def test_wake_or_an_old_turn_is_not_later_work(self):
+        self.link()
+        old = self.turn
+        self.idle_close()
+        wake = next(iter(self.links.injected_prompts.WAKE_KINDS))
+        for turn in (old, (wake, self.clock, self.clock + 1, old)):
+            with self.subTest(turn=turn):
+                self.reply, self.turn = 'Checked.\n\nNeeds you: no', turn
+                self.write_transcript()
+                self.watch()
+                self.assertEqual(self.told(), [])
+
+    def test_turn_without_a_work_source_is_not_later_work(self):
+        self.link()
+        self.idle_close()
+        wake = next(iter(self.links.injected_prompts.WAKE_KINDS))
+        self.live['commit'] = self.NEXT
+        self.reply = 'Read.\n\nNeeds you: no'
+        for source in (self.links.injected_prompts.UNKNOWN_RECEIPT, *self.links.NON_WORK_REVIEW_SOURCES):
+            for wrapped in (False, True):
+                with self.subTest(source=source, wrapped=wrapped):
+                    turn = (source, self.clock, self.clock + 1)
+                    self.turn = (wake, self.clock + 1, self.clock + 2, turn) if wrapped else turn
+                    self.clock += 2
+                    self.write_transcript()
+                    self.watch()
+                    self.assertEqual(self.told(), [])
+        self.finish_turn()
+        self.assertEqual(len(self.told()), 1)
+
+    def test_running_turn_does_not_release_the_notice(self):
+        """The shared status can be older than the turn, and a turn can start during the check."""
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.links._last_sent.clear()
+                self.send.reset_mock()
+                self.tmux.panes['%2'] = ('reviewer', record())
+                self.states['%1'] = 'Idle'
+                self.link(findings_open=True, last_review_request='0123abcd')
+                self.idle_close()
+                self.reply, self.turn = None, ('user', self.clock, self.clock + 1)
+                self.clock += 1
+                self.write_transcript()
+                self.states['%1'] = 'Idle' if late else 'Working'
+
+                def scope(entry):
+                    self.states['%1'] = 'Working'
+                    return dict(self.live)
+
+                self.clock += 2
+                self.links.observe(self.entries(), lambda entry: {'state': 'Idle'}, self.send, lambda entry: self.reply,
+                                   turn_source=lambda entry: self.turn, turn_reply=lambda entry: self.reply,
+                                   scope=scope, fresh=self.status)
+                self.states['%1'] = 'Idle'
+                self.finish_turn('Which one?\n\nNeeds you: yes')
+                self.assertEqual(self.told(), [])
+
+    def test_notice_waits_for_a_readable_turn(self):
+        self.link()
+        self.idle_close()
+        self.turn = None
+        self.write_transcript()
+        self.watch()
+        self.assertEqual(self.told(), [])
+        self.reply, self.turn = 'Fixed.', ('user', self.clock - 1, self.clock)
+        self.watch()
+        self.assertEqual(len(self.told()), 1)
+
+    def test_unchanged_transcript_is_read_once(self):
+        self.link(done_base=self.BASE)
+        self.idle_close()
+        self.finish_turn()
+        with patch.object(self.links, '_quiet_lost_due') as due:
+            self.watch()
+        due.assert_not_called()
+
+    def test_notice_survives_a_weekend_and_a_new_reviewer_drops_it(self):
+        self.link()
+        self.idle_close()
+        self.clock += 3 * 24 * 3600
+        self.watch()
+        self.finish_turn(commit=self.NEXT)
+        self.assertEqual(len(self.told()), 1)
+        self.tmux.panes['%2'] = ('reviewer', record())
+        self.link()
+        self.idle_close()
+        self.link(reset=False)
+        self.assertNotIn('reviewer_lost', str(self.links._read()))
+
+    def test_close_by_mak_and_an_unanswered_request_still_tell_the_idle_worker(self):
+        for idle, fields in ((False, {}), (True, {'awaiting': True, 'request_id': '0123abcd'})):
+            with self.subTest(idle=idle):
+                self.send.reset_mock()
+                self.links._last_sent.clear()
+                self.link()
+                rows = self.links._read()
+                next(row for row in rows if row.get('reviewer') == '%2').update(fields)
+                self.links._write(rows)
+                helper_close.release_reviews('%2', idle=idle)
+                self.clock += self.links.GRACE + 1
+                self.watch()
+                self.assertEqual(len(self.told()), 1)
+
+    def test_idle_close_keeps_a_notice_that_is_already_due(self):
+        self.link()
+        self.links.add(worker='%1', reviewer='%3', name='Fix', agent='claude', worker_thread=OWNER_THREAD,
+                       reviewer_thread=OTHER_THREAD)
+        helper_close.release_reviews('%3')
+        helper_close.release_reviews('%2', idle=True)
+        lost, = [row['reviewer_lost'] for row in self.links._read() if 'reviewer_lost' in row]
+        self.assertEqual((lost['reviewer'], lost.get('quiet')), ('%3', None))
+
+    def test_second_idle_close_keeps_the_open_findings_of_the_first(self):
+        self.link(last_review_request='0123abcd', findings_open=True)
+        self.links.add(worker='%1', reviewer='%3', name='Fix', agent='claude', worker_thread=OWNER_THREAD,
+                       reviewer_thread=OTHER_THREAD, done_base=self.BASE)
+        for pane in ('%2', '%3'):
+            helper_close.release_reviews(pane, idle=True)
+        lost, = [row['reviewer_lost'] for row in self.links._read() if 'reviewer_lost' in row]
+        self.assertEqual((lost['reviewer'], lost['findings_open'], lost['quiet']), ('%3', True, True))
 
 
 if __name__ == '__main__':

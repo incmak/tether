@@ -426,7 +426,7 @@ async function testFlush(error, newer, expected, retries, warns) {
   if (retries) assert.equal(prefs.retryDelay(), 2000)
 }
 
-function prefsHarness(initial, get, post, localStorage = storage(), { reader = false, now, noIDB = false, noLocks = false, tabByte } = {}) {
+function prefsHarness(initial, get, post, localStorage = storage(), { reader = false, now, noIDB = false, noLocks = false, tabByte, session } = {}) {
   const lockTimers = new Set()
   const livenessRequests = []
   const warnings = []
@@ -459,7 +459,7 @@ function prefsHarness(initial, get, post, localStorage = storage(), { reader = f
     useLayoutEffect: effect => { layouts.push(effect) },
   }
   const globals = {
-    Object, Event, localStorage, AbortController, DOMException, TextEncoder,
+    Object, Event, localStorage, sessionStorage: session, AbortController, DOMException, TextEncoder,
     crypto: tabByte === undefined ? globalThis.crypto : {
       getRandomValues: bytes => bytes.fill(tabByte),
     },
@@ -1397,6 +1397,80 @@ test('tabs 6: theme follows another tab while the selected chat stays put', asyn
   const [current] = b.render()
   assert.equal(current.theme, 'dark')
   assert.equal(current.selected, '%2')
+})
+
+// One window's sessionStorage: it survives a reload and no other window sees it.
+const windowStore = () => {
+  const items = new Map()
+  return { getItem: key => items.get(key) ?? null, setItem: (key, value) => { items.set(key, String(value)) } }
+}
+
+test('windows: each keeps its own layout and chat through sync and a reload; a new window starts from the last layout', async () => {
+  const desk = (count, ...panes) => ({ active: '$1', desks: { $1: { count, panes } } })
+  const tabs = storage({ tabs: true }), server = sharedPrefs({ layout: desk(1, '%1') })
+  const session = windowStore()
+  const a = prefsHarness({ selected: '%1' }, server.get, server.post, tabs.tab(), { session: windowStore() })
+  const b = prefsHarness(undefined, server.get, server.post, tabs.tab(), { session })
+  const [, updateA] = await a.pull()
+  const [, updateB] = await b.pull()
+  updateA(() => ({ layout: desk(2, '%1', '%2'), selected: '%2', panelsClosed: { grid: ['tools'] }, theme: 'dark' }))
+  await a.flush()
+  let [seen] = await b.pull()
+  assert.equal(seen.theme, 'dark', 'settings still sync')
+  assert.deepEqual(plain(seen.layout), desk(1, '%1'), 'B did not change its layout, and keeps it')
+  assert.equal(seen.selected, '%1')
+  assert.deepEqual(plain(seen.panelsClosed), {})
+  updateB(() => ({ layout: desk(3, '%3', '%4', '%5'), selected: '%3' }))
+  await b.flush()
+  const [other] = await a.pull()
+  assert.deepEqual(plain(other.layout), desk(2, '%1', '%2'))
+  assert.equal(other.selected, '%2')
+
+  updateA(() => ({ layout: desk(4, '%6', '%7', '%8', '%9'), selected: '%6' }))
+  await a.flush()
+  b.close()
+  const reloaded = prefsHarness(undefined, server.get, server.post, tabs.tab(), { session })
+  assert.equal(reloaded.render()[0].layout.desks.$1.count, 3, 'the first paint after a reload is already this window’s own')
+  ;[seen] = await reloaded.pull()
+  assert.deepEqual(plain(seen.layout), desk(3, '%3', '%4', '%5'))
+  assert.equal(seen.selected, '%3')
+
+  const fresh = prefsHarness(undefined, server.get, server.post, tabs.tab(), { session: windowStore() })
+  ;[seen] = await fresh.pull()
+  assert.deepEqual(plain(seen.layout), desk(4, '%6', '%7', '%8', '%9'), 'a new window starts from the last layout')
+})
+
+for (const first of ['fails', 'is outdated']) test(`windows: a new window keeps its layout when its first load ${first}`, requiresIDB, async () => {
+  const desk = (count, ...panes) => ({ active: '$1', desks: { $1: { count, panes } } })
+  const tabs = storage({ tabs: true }), server = sharedPrefs({ layout: desk(1, '%1') })
+  const a = prefsHarness({ selected: '%1' }, server.get, server.post, tabs.tab(), { session: windowStore() })
+  const [, updateA] = await a.pull()
+  const get = async () => {
+    if (first === 'fails') offline()
+    const old = server.get()
+    updateA(() => ({ layout: desk(2, '%1', '%2') }))
+    await a.flush()
+    return old
+  }
+  const b = prefsHarness(undefined, get, server.post, tabs.tab(), { session: windowStore() })
+  const [opened] = await b.pull()
+  assert.equal(opened.layout.desks.$1.count, first === 'fails' ? 1 : 2)
+  updateA(() => ({ layout: desk(3, '%3', '%4', '%5'), panelsClosed: { grid: ['tools'] }, theme: 'dark' }))
+  await a.flush()
+  const [seen] = await b.pull()
+  assert.equal(seen.theme, 'dark', 'the change reached this window')
+  assert.deepEqual(plain(seen.layout), plain(opened.layout))
+  assert.deepEqual(plain(seen.panelsClosed), {})
+})
+
+test('windows: a damaged window record is ignored', async () => {
+  for (const text of ['{', 'null', '[]', '{"layout":[],"selected":4,"panelSizes":"x"}']) {
+    const session = windowStore()
+    session.setItem('tmux-chat.prefs.window', text)
+    const [current] = await prefsHarness({ selected: '%1' }, offline, offline, storage(), { session }).pull()
+    assert.equal(current.selected, '%1')
+    assert.deepEqual(plain(current.layout), {})
+  }
 })
 
 test('tabs 7: a newer theme cancels an unsent edit and lets an in-flight edit settle', requiresIDB, async () => {

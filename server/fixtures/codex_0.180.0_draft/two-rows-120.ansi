@@ -1,0 +1,40 @@
+
+  [38;5;75m>_ [1m[39mOpenAI Codex[0;2m (v0.180.0)[0m
+     [2m/tmp/wsample00[0m
+
+[38;5;255m[48;5;238m
+[1;2m› [0m[38;5;255m[48;5;238mprime
+
+[39m[49m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[2m◦[0m [2mReconnecting... waiting for network[0m [2m(1s • [0;1mesc[0;2m to interrupt)[0m
+[2m  └ Connection failed: error sending request[0m
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[1m[39m›[0m Reply with the single word OK. This sentence is only padding so that the message wraps in the composer. Do nothing
+  else, and do not run any command.
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;223mprobe-1 default[39m · [38;5;151m/tmp/wsample00[39m · [38;5;225mprime[39m
+  [1mtab[0m to queue message

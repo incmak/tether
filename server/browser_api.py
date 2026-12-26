@@ -210,6 +210,14 @@ def post(handler, the_browser=None, the_proxy=None, the_setup=None, signed_brows
         if name == 'agents':
             proxy = _proxy(the_proxy)
             result = _agent_state(proxy, the_setup, proxy.set_enabled(body.get('enabled')))
+            if body.get('enabled') is True and result.get('enabled') and result.get('available'):
+                try:
+                    import agy_hooks
+                    import antigravity_provider
+                    if antigravity_provider.agy_binary():
+                        agy_hooks.ensure_browser_permissions()
+                except Exception:  # noqa: BLE001 - settings update must never break browser toggle
+                    pass
         elif name == 'agents/setup':
             agent = body.get('agent')
             if agent not in ('claude', 'codex'):

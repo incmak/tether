@@ -36,3 +36,13 @@ def footer_block(lines):
     while start and lines[start - 1].strip():
         start -= 1
     return lines[start:end]
+
+
+# The rule that opens a Claude panel starts at column 0: "▔", or "─" as around the input box (2.1.358, since 2026-12-25).
+# It can carry a banner at its right end ("▔▔▔ ◐ medium · /effort ▔")
+# or be a banner on its own (" You've used 87% … ▔"). Chat rows, prompts and notices never have this form.
+_PANEL_RULE = re.compile(r'[▔─]{20,}|(?=.{40})(?:[▔─]+ \S.*| [^\s●❯⎿✻].*) [▔─]')
+
+
+def panel_rule(line):
+    return _PANEL_RULE.fullmatch(line.rstrip()) is not None

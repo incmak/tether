@@ -25,6 +25,20 @@ class PaneView(unittest.TestCase):
         self.assertEqual(len(pane_view.key_commands('%7', b'x' * 600)), 4)
         self.assertEqual(pane_view.key_commands('%7', b''), [])
 
+    def test_only_a_wheel_step_leaves_no_typed_stamp(self):
+        # A send refuses Enter after the stamp, so scrolling during a send must not set it (B1437).
+        def kinds(data):
+            names = {b'set-option': 'stamp', b'send-keys': 'keys', b'if-shell': 'mouse'}
+            return [names[command.split()[0]] for command in pane_view.input_commands('%7', data)]
+
+        wheel = b'\x1b[<64;5;3M'
+        self.assertEqual(kinds(wheel), ['mouse'])
+        self.assertEqual(kinds(b'\x1b[<65;5;3M' * 2), ['mouse', 'mouse'])
+        self.assertEqual(kinds(b'x' + wheel), ['stamp', 'keys', 'mouse'])
+        self.assertEqual(kinds(wheel + b'\r'), ['mouse', 'stamp', 'keys'])
+        for other in (b'\x1b[<0;5;3M', b'\x1b[<68;5;3M', b'\x1b[<66;5;3M', b'\x1b[<64;5;3m'):  # click, Shift+wheel
+            self.assertEqual(kinds(other), ['stamp', 'mouse'], other)
+
     def test_a_tall_pane_shows_its_bottom_rows_and_the_cursor(self):
         lines = ['row %d' % n for n in range(6)]
         drawn = pane_view.frame((2, 5, 1, 30, 6), lines, rows=4)
@@ -43,6 +57,11 @@ class PaneView(unittest.TestCase):
         self.assertEqual(pane_view.split_mouse(b'a\x1b[<64;1'), (b'a', 0, b'\x1b[<64;1'))  # finished on the next read
         self.assertEqual(pane_view.split_mouse(b'\x1b[A'), (b'\x1b[A', 0, b''))
 
+    def test_a_finger_drag_scrolls_one_line_for_each_row(self):
+        up, down = (b'\x1b[<%d;5;3M' % button for button in (pane_view.TOUCH_UP, pane_view.TOUCH_DOWN))
+        self.assertEqual(pane_view.split_mouse(up * 4 + down + b'x'), (b'x', 3, b''))
+        self.assertEqual(pane_view.split_mouse(up + down, True, top=30), (b'\x1b[<64;5;33M\x1b[<65;5;33M', 0, b''))
+
     def test_scrolled_back_shows_a_tag_and_hides_the_cursor(self):
         drawn = pane_view.frame((0, 1, 1, 20, 2), ['a', 'b'], rows=2, back=6, history=40)
         self.assertIn('[6/40]', drawn)
@@ -53,6 +72,20 @@ class PaneView(unittest.TestCase):
         self.assertEqual(pane_view.split_mouse(b'a' + report + b'\x1b[<0;2;2M\x1b[<64;1;1mb', True),
                          (b'a' + report + b'b', 0, b''))
         self.assertEqual(pane_view.split_mouse(b'\x1b[<65;1;', True), (b'', 0, b'\x1b[<65;1;'))
+
+    def test_a_cut_pane_gets_the_row_that_the_user_points_at(self):
+        self.assertEqual(pane_view.split_mouse(b'\x1b[<65;12;9M', True, top=30), (b'\x1b[<65;12;39M', 0, b''))
+
+    def test_back_to_live_undoes_any_scroll_and_never_reaches_the_pane(self):
+        live = b'\x1b[<%d;1;1M' % pane_view.LIVE_BUTTON
+        for app_mouse in (False, True):
+            keys, lines, rest = pane_view.split_mouse(b'\x1b[<0;1;1M' + live, app_mouse)
+            self.assertEqual((keys, max(0, min(5000, 5000 + lines)), rest), (b'', 0, b''))
+        self.assertEqual(pane_view.split_mouse(live[:5]), (b'', 0, live[:5]))
+
+    def test_the_title_says_how_far_the_view_is_scrolled_back(self):
+        self.assertIn('\x1b]2;tether-pane 20x2 back=6\x07', pane_view.frame((0, 1, 1, 20, 2), ['a', 'b'], 2, back=6, history=40))
+        self.assertIn('\x1b]2;tether-pane 20x2\x07', pane_view.frame((0, 1, 1, 20, 2), ['a', 'b'], 2))
 
     def test_echo_skips_unchanged_rows_without_erasing_the_rows_below(self):
         drawn = pane_view.frame((1, 1, 1, 30, 3), ['top', 'x', 'bottom'], 3, previous=['top', '', 'bottom'])

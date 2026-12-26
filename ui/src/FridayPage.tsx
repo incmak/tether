@@ -1,6 +1,6 @@
 // The Friday page (More › Friday): the thinking chat in full, the notes Friday holds, and earlier thinking chats.
 // Friday speaks a short form of each Claude reply; this page shows all of it (Mak, design Q8 and Q11).
-import { useEffect, useRef, useState, type ComponentProps } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { Phone, X } from 'lucide-react'
@@ -9,6 +9,7 @@ import { ASSISTANT } from './assistant'
 import { useHeldNotes } from './fridayNotes'
 import { busy, useThinkChats, withoutSpeak, type ThinkChat, type ThinkTurn } from './fridayThink'
 import { useModal } from './hooks'
+import { Link } from './MediaLink'
 import { RetryButton } from './Retry'
 import { agoLabel } from './tasks'
 import './FridayPage.css'
@@ -17,7 +18,6 @@ const STATE_LABEL: Record<ThinkChat['state'], string> = {
   starting: 'Starting Claude…', thinking: 'Claude is thinking…', ready: 'Your turn', failed: 'Stopped', closed: 'Closed',
 }
 const now = () => Date.now() / 1000
-const Link = ({ href, children }: ComponentProps<'a'>) => <a href={href} target="_blank" rel="noreferrer noopener">{children}</a>
 
 export function FridayPage({ api, calling, onCall, onClose }: { api: Api; calling: boolean; onCall: () => void; onClose: () => void }) {
   const modal = useModal(true, onClose, undefined, { view: 'friday' })

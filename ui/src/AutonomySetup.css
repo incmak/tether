@@ -7,7 +7,7 @@
 .setup-step .switch-row > .setup-buttons { display: flex; flex: 0 1 auto; }
 .setup-review { display: grid; gap: 10px; margin: 0 0 12px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); font-size: 13px; line-height: 1.45; }
 .setup-review p { margin: 0; overflow-wrap: anywhere; }
-.setup-review pre { margin: 0; max-height: 220px; overflow: auto; padding: 10px; border-radius: var(--radius-sm); background: var(--bg); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.setup-review pre { margin: 0; max-height: 220px; overflow: auto; overscroll-behavior: contain; padding: 10px; border-radius: var(--radius-sm); background: var(--bg); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .setup-review pre:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .setup-review .project-size-row { margin: 0; }
 .setup-review .project-size-row label { width: 72px; flex: none; }

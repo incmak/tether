@@ -1,0 +1,40 @@
+ [38;5;174m▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code [0m[38;5;248mv2.1.358[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀  [38;5;248mHaiku 5.5 · Claude Ultra[39m
+ [38;5;174m▝▝   ▝▝   [38;5;248m/workspace/probe-repo[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mWithout any tool, write about 900 words of plain prose on how tides work. No headings, no lists.[39m
+
+[38;5;231m[49m●[39m The tide is not simply the Moon pulling water toward it. The real driver is the difference in gravitational pull
+  across the Earth. The Moon's gravity is strongest on the side of the planet facing it and weakest on the far side, and
+  the solid Earth is pulled as a whole. Subtract that common pull from the force at each point and what remains is a
+  small stretch: water on the near side is drawn outward toward the Moon, and water on the far side lags behind the rest
+  of the planet. Both sides bulge outward, so the ocean forms two tidal bulges pointing roughly toward and away from
+  the Moon. Earth's rotation is what makes the tides come and go, because a fixed coastline passes through these two
+  bulges as the planet turns beneath them.
+
+
+[38;5;211m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[38;5;248m! [39mecho hi
+[38;5;211m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [38;5;248mHaiku 5.5 | ctx 8% (33k/1000k) | 7d 32% | b1290 | b1290-stop-text[39m
+  [38;5;211m! for shell mode[39m
+                  [38;5;248mtmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and reattach for focus tracking[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

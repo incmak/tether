@@ -2,7 +2,7 @@
 // with a bottom sheet on a phone), the Handled, Remind me tomorrow and Later chips under the last reply, the "Handled for
 // you" log with Later and Undo (B335), and the daily summary and stale ask settings.
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import { ArchiveRestore, ArrowDownWideNarrow, ArrowUpNarrowWide, BellRing, Check, Clock, GalleryVerticalEnd, Hand, ListChecks, MoonStar, RotateCw, Sparkles, Undo2, X } from 'lucide-react'
+import { ArchiveRestore, ArrowDownWideNarrow, ArrowUpNarrowWide, BellRing, Check, Clock, GalleryVerticalEnd, Hand, ListChecks, MoonStar, RotateCw, Undo2, X } from 'lucide-react'
 import type { WaitOrder } from './prefs'
 import type { Api, Ask, Pane } from './api'
 import { ApiError, errorText } from './api'
@@ -223,7 +223,7 @@ export function HandledButton({ api, later, sessions, refreshKey, onOpen, onUpda
   return <>
     {count !== null && <button type="button" className="ghost home-handled" aria-haspopup="dialog" onClick={() => setOpen(true)}
       aria-label={`Handled for you today: ${count}. ${later.length} in Later. Show the log`}>
-      <Sparkles size={15} aria-hidden="true" />Handled for you<b className="home-handled-count">{count}</b>
+      <ListChecks size={15} aria-hidden="true" />Handled for you<b className="home-handled-count">{count}</b>
     </button>}
     {open && <HandledSheet api={api} later={later} sessions={sessions} onOpen={pane => { setOpen(false); onOpen(pane) }}
       onChanged={() => { void load(); onUpdate() }} onClose={() => setOpen(false)} />}

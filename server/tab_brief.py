@@ -29,6 +29,7 @@ import threading
 import time
 import unicodedata
 
+import damaged_file
 import paths
 
 TURNS = 2
@@ -267,21 +268,31 @@ class Store:
     def _file(self):
         return self.path or (paths.TETHER / 'tab-briefs.json')
 
-    def load(self):
+    def _read(self):
+        """The saved records. OSError when the file is there but cannot be read: then nothing may replace it."""
         file = self._file()
         try:
             stat = file.stat()
-        except OSError:
+        except FileNotFoundError:
             return {}
         key = (stat.st_mtime_ns, stat.st_size)
         if self._cache[0] != key:
             try:
                 data = json.loads(file.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                data = {}
-            threads = data.get('threads') if isinstance(data, dict) else None
-            self._cache = (key, threads if isinstance(threads, dict) else {})
+                threads = data.get('threads') if isinstance(data, dict) else None
+                if not isinstance(threads, dict):
+                    raise ValueError('no threads')
+            except (ValueError, RecursionError) as error:
+                damaged_file.keep(file, error)  # the next write replaces the file
+                threads = {}
+            self._cache = (key, threads)
         return self._cache[1]
+
+    def load(self):
+        try:
+            return self._read()
+        except OSError:
+            return {}
 
     def get(self, thread):
         record = self.load().get(thread) if isinstance(thread, str) else None
@@ -292,7 +303,7 @@ class Store:
         if not isinstance(thread, str) or not CHAT_ID.fullmatch(thread):
             raise ValueError('This tab has no conversation yet.')
         with self.lock:
-            threads = dict(self.load())
+            threads = dict(self._read())
             record = dict(threads.get(thread) or {})
             if merge:
                 fields = {**fields, **merge(record)}

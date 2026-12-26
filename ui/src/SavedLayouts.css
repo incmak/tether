@@ -26,7 +26,7 @@
   flex: 1; min-width: 0; min-height: 44px; display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 0; border-radius: var(--radius);
   background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer;
 }
-.saved-layout-open:hover:not(:disabled) { background: var(--hover); }
+@media (hover: hover) { .saved-layout-open:hover:not(:disabled) { background: var(--hover); } }
 .saved-layout-open:disabled { cursor: default; }
 .saved-layout-open:disabled .saved-layout-name { color: var(--muted); }
 .saved-layout-open > svg { flex: none; color: var(--muted); }

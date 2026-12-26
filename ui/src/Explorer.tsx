@@ -1,8 +1,9 @@
 import { RetryButton } from './Retry'
 import { Loading, SkeletonRows } from './Skeleton'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
-import { ArrowDown, ArrowUp, AtSign, BookMarked, ChevronLeft, ChevronRight, Copy, CopyPlus, Download, File, Folder, FolderInput, FolderOpen, FolderPlus, Image as ImageIcon, LayoutGrid, List, Lock, MessageCircle, MoreHorizontal, Package, Pencil, Plus, Search, SquareTerminal, Trash2, Upload, X } from 'lucide-react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
+import { flushSync } from 'react-dom'
+import { ArrowDown, ArrowDownUp, ArrowUp, AtSign, BookMarked, ChevronLeft, ChevronRight, ClipboardPaste, Columns2, Copy, CopyPlus, Download, Eye, Folder, FolderInput, FolderOpen, FolderPlus, FolderSearch, Home, LayoutGrid, List, Lock, MessageCircle, Pencil, Pin, PinOff, Plus, RefreshCw, Scissors, Search, SquareTerminal, Trash2, Upload, X } from 'lucide-react'
 import { ApiError, errorText } from './api'
 import type { Api, Pane } from './api'
 import { needsYou, paneTitle } from './Sidebar'
@@ -10,54 +11,62 @@ import { anchorOf } from './hooks'
 import type { Anchor } from './hooks'
 import { FolderPicker, ItemMenu, TrashConfirm, UploadPanel, ZipConfirm } from './ExplorerWrites'
 import type { MenuItem } from './ExplorerWrites'
-import { setUploadDone, startUploads, summary, writes } from './fileWrites'
+import { mentionText, onUploadDone, putBack, startUploads, summary, writes } from './fileWrites'
+import type { Done } from './fileWrites'
+import { DRAG_FILES, clipText, plural, setFileClip, useFileClip } from './fileClipboard'
+import { keepListing, peekListing } from './listingCache'
+import { BACK_KEY, FORWARD_KEY, isNavKey } from './navKeys'
+import type { Listing } from './listingCache'
+import { ListRow, RenameBox, Tile, mediaOf, sortRows } from './explorerRows'
+import type { Row, TileSize } from './explorerRows'
 import { ImageViewer } from './ImageViewer'
 import type { Media } from './ImageViewer'
+import { PathBar } from './PathBar'
+import { SourceImage } from './Thumb'
+import { holdThumbs } from './thumbQueue'
+import { FileToast } from './FileToast'
+import type { FileMessage } from './FileToast'
+import { useFolderWatch } from './folderWatch'
 import { TextViewer } from './TextViewer'
 import type { TextFile } from './TextViewer'
 import { OfficeViewer, isOffice } from './OfficeViewer'
 import type { OfficeFile } from './OfficeViewer'
-import { baseName, crumbs, filesUrl, formatModified, formatSize, fullDate, gitText, joinPath, kindLabel, parentOf, readSecrets, shapeOf } from './files'
-import type { FileEntry, FileList, FilePreview, FileSearch, FileStat, PlacesData, SecretsState, Shape, SortKey, ViewMode } from './files'
+import { SECRET_FILE, baseName, crumbs, filesUrl, formatSize, fullDate, gitText, joinPath, kindLabel, parentOf, pictureSources, readSecrets, secretsLeftOut, typedPath } from './files'
+import type { FileEntry, FileList, FilePreview, FileSearch, FileStat, PlacesData, SecretsState, SortKey, ViewMode } from './files'
 import './Explorer.css'
+import { keyLabel } from './keys'
 import { wheelSideways } from './wheelSideways'
 import { useTetherZone } from './zone'
 import { shownWorking } from './paneState'
 
-const MENU_ICONS = { open: FolderOpen, add: AtSign, terminal: SquareTerminal, rename: Pencil, duplicate: CopyPlus, copyTo: Copy, moveTo: FolderInput, copyPath: Copy, pin: BookMarked, download: Download, trash: Trash2 }
+const MENU_ICONS = { open: FolderOpen, add: AtSign, terminal: SquareTerminal, rename: Pencil, duplicate: CopyPlus, copyTo: Copy, moveTo: FolderInput, copyPath: Copy, pin: BookMarked, download: Download, trash: Trash2, cut: Scissors, paste: ClipboardPaste, inFolder: FolderSearch, pinFolder: Pin, unpinFolder: PinOff, newFolder: FolderPlus, upload: Upload, refresh: RefreshCw }
 
 // The desktop Files screen (slices 1 to 3: browse, hand-offs, writes). Layout from Explorer.dc.html: Places, folder tabs, a toolbar, the list or grid, and a details pane.
 
 interface Tab { id: number; path: string; back: string[]; fwd: string[] }
 /** session: the chat whose folder the explorer last opened at. A different active chat moves the explorer to its folder. */
-interface Stored { tabs: Tab[]; active: number; view: ViewMode; hidden: boolean; sort: SortKey; asc: boolean; session?: string }
+interface Stored { tabs: Tab[]; active: number; view: ViewMode; hidden: boolean; sort: SortKey; asc: boolean; tile?: TileSize; session?: string }
 const STORE = 'tether-files'
+const NO_ENTRIES: FileEntry[] = []
+/** The File manager panel beside a chat keeps its own view settings. Its folder lives in the panel layout. */
+const PANEL_STORE = 'tether-files-panel'
 const HOME_TAB = (id = 1): Tab => ({ id, path: '~', back: [], fwd: [] })
-function loadStored(): Stored {
+function loadStored(key: string): Stored {
   const base: Stored = { tabs: [HOME_TAB()], active: 0, view: 'list', hidden: false, sort: 'name', asc: true }
   try {
-    const raw = JSON.parse(localStorage.getItem(STORE) ?? 'null') as Partial<Stored> | null
+    const raw = JSON.parse(localStorage.getItem(key) ?? 'null') as Partial<Stored> | null
     if (!raw) return base
     const tabs = Array.isArray(raw.tabs) ? raw.tabs.filter(tab => typeof tab?.path === 'string').slice(0, 12).map((tab, at) => ({ id: at + 1, path: tab.path, back: [], fwd: [] })) : []
     return {
       tabs: tabs.length ? tabs : base.tabs,
       active: Math.min(Math.max(0, Number(raw.active) || 0), Math.max(0, tabs.length - 1)),
       view: raw.view === 'grid' ? 'grid' : 'list', hidden: raw.hidden === true,
-      sort: (['name', 'modified', 'size', 'kind'] as const).includes(raw.sort as SortKey) ? raw.sort as SortKey : 'name', asc: raw.asc !== false,
+      sort: (['name', 'modified', 'size', 'kind'] as const).includes(raw.sort as SortKey) ? raw.sort as SortKey : 'name', asc: raw.asc !== false, tile: raw.tile === 's' || raw.tile === 'l' ? raw.tile : 'm',
       session: typeof raw.session === 'string' ? raw.session : undefined,
     }
   } catch { return base }
 }
 
-/** A row on screen: a folder entry, or a search hit with its full path. */
-interface Row extends FileEntry { full: string; where?: string }
-
-const ICONS: Record<Shape, typeof File> = { dir: Folder, image: ImageIcon, archive: Package, doc: File }
-function EntryIcon({ entry, size }: { entry: FileEntry; size: number }) {
-  const shape = shapeOf(entry)
-  const Icon = ICONS[shape]
-  return <Icon size={size} aria-hidden="true" className={`fx-icon fx-icon-${shape}`} strokeWidth={size > 24 ? 1.3 : 1.8} />
-}
 
 /** Copy text. the server page may be plain http on the tailnet, where navigator.clipboard is missing. */
 async function copyText(text: string) {
@@ -73,6 +82,17 @@ async function copyText(text: string) {
 
 /** Open this folder; with select, select that item in it ("Show in Files" from a chat). */
 export interface FilesTarget { path: string; select?: string }
+/** How a folder looked when the user left it. Back and Forward show it that way again. */
+interface Visit { query: string; everywhere: boolean; focus: string; top: number; shown: number }
+/** Rows that render at first. More follow as the list scrolls. */
+const FIRST_ROWS = 300
+/** Rows sit in blocks of about this many. The browser skips a whole block that is far from the screen, so a folder with thousands of files stays quick. */
+const BLOCK = 60
+const SORTS: { key: SortKey; label: string }[] = [{ key: 'name', label: 'Name' }, { key: 'modified', label: 'Modified' }, { key: 'size', label: 'Size' }, { key: 'kind', label: 'Kind' }]
+const TILES: { size: TileSize; label: string }[] = [{ size: 's', label: 'Small tiles' }, { size: 'm', label: 'Medium tiles' }, { size: 'l', label: 'Large tiles' }]
+/** New and large files are what people look for, so those orders start with them. */
+const startsUp = (key: SortKey) => key === 'name' || key === 'kind'
+
 interface Props {
   api: Api
   panes: Pane[]
@@ -87,66 +107,124 @@ interface Props {
   onTerminalHere: (folder: string) => void
   /** "Pin to project" for one file: the active chat's session project. */
   onPin?: { label: string; run: (path: string) => void }
+  /** The full screen: show this folder in the panel beside the active chat. */
+  onSplit?: (folder: string) => void
+  /** Set when this is the File manager panel beside a chat: one folder, no tabs. saved: the folder its layout holds. start: where a panel without one opens. */
+  panel?: { saved?: string; start: string | null; onFolder: (folder: string) => void; onFullScreen: (folder: string) => void }
 }
 
-export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, onTerminalHere, onPin }: Props) {
-  useTetherZone()
-  const [stored, setStored] = useState(loadStored)
+export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, onTerminalHere, onPin, onSplit, panel }: Props) {
+  const zone = useTetherZone()
+  const [stored, setStored] = useState(() => panel ? { ...loadStored(PANEL_STORE), tabs: [{ ...HOME_TAB(), path: panel.saved ?? panel.start ?? '~' }], active: 0 } : loadStored(STORE))
   const [places, setPlaces] = useState<PlacesData | null>(null)
+  const [placesTick, setPlacesTick] = useState(0)
   const sessionCwd = places?.sessions.find(item => item.session === pane?.id)?.cwd
   const { tabs, view, hidden, sort, asc } = stored
   const active = Math.min(stored.active, tabs.length - 1)
   const tab = tabs[active]
   const cwd = tab.path
-  useEffect(() => { try { localStorage.setItem(STORE, JSON.stringify({ ...stored, tabs: stored.tabs.map(item => ({ path: item.path })) })) } catch { /* private window */ } }, [stored])
+  const store = panel ? PANEL_STORE : STORE
+  useEffect(() => { try { localStorage.setItem(store, JSON.stringify({ ...stored, tabs: stored.tabs.map(item => ({ path: item.path })) })) } catch { /* private window */ } }, [store, stored])
   const patch = useCallback((change: Partial<Stored> | ((current: Stored) => Partial<Stored>)) => setStored(current => ({ ...current, ...(typeof change === 'function' ? change(current) : change) })), [])
-  const setTab = useCallback((change: (tab: Tab) => Tab) => patch(current => ({ tabs: current.tabs.map((item, at) => at === Math.min(current.active, current.tabs.length - 1) ? change(item) : item) })), [patch])
+  // A move made before the places arrive counts as this chat's visit, so the chat's folder does not replace it.
+  const visited = panel ? undefined : pane?.id
+  const setTab = useCallback((change: (tab: Tab) => Tab) => patch(current => ({ session: visited ?? current.session, tabs: current.tabs.map((item, at) => at === Math.min(current.active, current.tabs.length - 1) ? change(item) : item) })), [patch, visited])
 
   const [query, setQuery] = useState('')
   const [search, setSearch] = useState('')
   useEffect(() => { const timer = setTimeout(() => setSearch(query.trim()), 300); return () => clearTimeout(timer) }, [query])
   const [selected, setSelected] = useState<string[]>([])
   const [focusPath, setFocusPath] = useState('')
-  const [toast, setToast] = useState('')
+  const [toast, setToast] = useState<FileMessage | null>(null)
+  const hush = useCallback(() => setToast(null), [])
+  const say = (text: string, undo?: FileMessage['undo']) => setToast({ text, undo })
+  /** Search all of Home, not only this folder. */
+  const [everywhere, setEverywhere] = useState(false)
+  const [hitSort, setHitSort] = useState<{ key: SortKey; asc: boolean } | null>(null)
   const [reloadTick, setReloadTick] = useState(0)
-  const [full, setFull] = useState<{ media?: Media; text?: TextFile; office?: OfficeFile } | null>(null)
+  const [full, setFull] = useState<{ media?: Media; path?: string; text?: TextFile; office?: OfficeFile } | null>(null)
   const focusFirst = useRef(false)
+  const hadFocus = useRef(false)
   const listRef = useRef<HTMLDivElement>(null)
-  useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(''), 2600); return () => clearTimeout(timer) }, [toast])
+  const rootRef = useRef<HTMLElement>(null)
 
   // Navigation. Each tab keeps its own back and forward lists.
-  const reset = () => { setSelected([]); setFocusPath(''); setQuery(''); setSearch('') }
+  /** The text the path bar starts with, or null while it shows the crumbs. */
+  const [typing, setTyping] = useState<string | null>(null)
+  // To open the path bar is a visit too: a cancelled edit stays in this folder.
+  const type = (text: string) => { setTyping(text); patch(current => ({ session: visited ?? current.session })) }
+  // What the user leaves behind in a folder, by tab and path. here: the same for the folder that shows now.
+  const visits = useRef(new Map<string, Visit>())
+  const here = useRef({ key: '', query: '', everywhere: false, focus: '', shown: FIRST_ROWS })
+  /** The scroll position to set when the next rows show. */
+  const scrollRef = useRef<number | null>(null)
+  const [growth, setGrowth] = useState({ key: '', count: FIRST_ROWS })
+  const leave = useCallback(() => {
+    hadFocus.current = !!rootRef.current?.contains(document.activeElement)
+    const { key, ...rest } = here.current
+    visits.current.delete(key)
+    visits.current.set(key, { ...rest, top: listRef.current?.scrollTop ?? 0 })
+    if (visits.current.size > 100) visits.current.delete(visits.current.keys().next().value!)
+  }, [])
+  const reset = useCallback((visit?: Visit) => {
+    setTyping(null); setSelected([]); setHitSort(null)
+    setFocusPath(visit?.focus ?? ''); setQuery(visit?.query ?? ''); setSearch(visit?.query.trim() ?? ''); setEverywhere(visit?.everywhere ?? false)
+    scrollRef.current = visit?.top ?? 0
+  }, [])
+  /** Leave this folder. to: the tab and path to show as they were. */
+  const revisit = (id: number, path: string) => {
+    leave()
+    const visit = visits.current.get(`${id}|${path}`)
+    reset(visit)
+    if (visit) setGrowth({ key: `${path}|${visit.query.trim()}`, count: visit.shown })
+  }
   const go = useCallback((path: string) => {
-    reset()
+    leave(); reset()
     setTab(item => item.path === path ? item : { ...item, path, back: [...item.back, item.path].slice(-50), fwd: [] })
-  }, [setTab])
-  const back = () => { if (!tab.back.length) return; reset(); setTab(item => ({ ...item, path: item.back[item.back.length - 1], back: item.back.slice(0, -1), fwd: [item.path, ...item.fwd] })) }
-  const fwd = () => { if (!tab.fwd.length) return; reset(); setTab(item => ({ ...item, path: item.fwd[0], fwd: item.fwd.slice(1), back: [...item.back, item.path] })) }
-  const up = () => { const parent = parentOf(cwd); if (parent) go(parent) }
-  const pickTab = (at: number) => { if (at === active) return; reset(); patch({ active: at }) }
-  const newTab = (path = sessionCwd ?? '~') => { reset(); patch(current => ({ tabs: [...current.tabs, { ...HOME_TAB(Math.max(...current.tabs.map(item => item.id)) + 1), path }], active: current.tabs.length })) }
+  }, [setTab, leave, reset])
+  // The layout holds the panel's folder. A move here goes into the layout. A folder that the layout brings (a saved layout,
+  // Back, another window) opens here and is not saved again. last: the layout's folder at the last look. shown: the folder both agree on.
+  const inLayout = useRef({ last: panel?.saved, shown: panel?.saved })
+  useEffect(() => {
+    if (!panel) return
+    const at = inLayout.current
+    if (panel.saved !== at.last) {
+      at.last = panel.saved
+      if (panel.saved && panel.saved !== at.shown) { at.shown = panel.saved; go(panel.saved); return }
+    }
+    if (cwd !== at.shown) { at.shown = cwd; panel.onFolder(cwd) }
+  }, [cwd, panel, go])
+  const back = () => { if (!tab.back.length) return; revisit(tab.id, tab.back[tab.back.length - 1]); setTab(item => ({ ...item, path: item.back[item.back.length - 1], back: item.back.slice(0, -1), fwd: [item.path, ...item.fwd] })) }
+  const fwd = () => { if (!tab.fwd.length) return; revisit(tab.id, tab.fwd[0]); setTab(item => ({ ...item, path: item.fwd[0], fwd: item.fwd.slice(1), back: [...item.back, item.path] })) }
+  /** Go to the parent and select the folder that was open, so its place in the list is not lost. */
+  const up = (focus = false) => { const parent = parentOf(cwd); if (parent) { go(parent); pointAt(cwd, focus) } }
+  const pickTab = (at: number) => { if (at === active) return; revisit(tabs[at].id, tabs[at].path); patch(current => ({ session: visited ?? current.session, active: at })) }
+  const newTab = (path = sessionCwd ?? '~') => { leave(); reset(); patch(current => ({ session: visited ?? current.session, tabs: [...current.tabs, { ...HOME_TAB(Math.max(...current.tabs.map(item => item.id)) + 1), path }], active: current.tabs.length })) }
   const closeTab = (at: number) => {
     if (tabs.length < 2) return
     if (at === active) reset()
-    patch(current => { const next = current.tabs.filter((_, n) => n !== at); return { tabs: next, active: Math.min(current.active > at || current.active === next.length ? current.active - 1 : current.active, next.length - 1) } })
+    patch(current => { const next = current.tabs.filter((_, n) => n !== at); return { session: visited ?? current.session, tabs: next, active: Math.min(current.active > at || current.active === next.length ? current.active - 1 : current.active, next.length - 1) } })
   }
   // A folder in a tab: switch to the tab that shows it, or open a new tab. select: then select that item.
-  const revealPathRef = useRef('')
+  const revealRef = useRef<{ path: string; focus: boolean } | null>(null)
+  const pointAt = (path: string, focus = true) => { setSelected([path]); setFocusPath(path); revealRef.current = { path, focus } }
   const showIn = (folder: string, select?: string) => {
-    const at = tabs.findIndex(item => item.path === folder)
+    const at = panel ? active : tabs.findIndex(item => item.path === folder)
+    // The folder already shows: load it again, so the item is there to select.
+    if (select && at === active && folder === cwd) setReloadTick(n => n + 1)
     if (at === active) go(folder); else if (at >= 0) pickTab(at); else newTab(folder)
-    if (select) { setSelected([select]); setFocusPath(select); revealPathRef.current = select }
+    if (select) pointAt(select)
   }
   // "Open in Files" from the panel column, "Show in Files" from a chat. A chat path may be absolute: stat gives its ~ path and folder.
   useEffect(() => {
     if (!target) return
     onTarget()
     // eslint-disable-next-line react-hooks/set-state-in-effect -- Consume the external Files target in the same effect as navigation and focus.
-    if (pane && stored.session !== pane.id) patch({ session: pane.id })
+    if (!panel && pane && stored.session !== pane.id) patch({ session: pane.id })
     if (!target.select) { showIn(target.path); return }
     api<FileStat & { parent?: string | null }>(filesUrl.stat(target.select)).then(
-      stat => { if (stat.secret) setToast('That file is in a secret folder. Turn on “Show secret folders” to see it.'); showIn(stat.parent ?? parentOf(stat.path) ?? '~', stat.secret ? undefined : stat.path) },
-      failure => setToast(errorText(failure)))
+      stat => { if (stat.secret) say(SECRET_FILE); showIn(stat.parent ?? parentOf(stat.path) ?? '~', stat.secret ? undefined : stat.path) },
+      failure => say(errorText(failure)))
   })
 
   // The "Show secret folders" read window. the server runs the clock; this only shows it and turns the switch off on time.
@@ -162,8 +240,8 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
     try {
       const next = readSecrets(await api<FileList['secrets']>(filesUrl.secrets(), { on }))
       setSecrets(next)
-      setToast(next.on ? `Secret folders show for ${Math.round((next.expires - Date.now()) / 60000)} minutes. Read only.` : 'Secret folders are hidden again.')
-    } catch (failure) { setToast(errorText(failure)) }
+      say(next.on ? `Secret folders show for ${Math.round((next.expires - Date.now()) / 60000)} minutes. Read only.` : 'Secret folders are hidden again.')
+    } catch (failure) { say(errorText(failure)) }
   }
   const secretsLeft = secrets.on ? Math.max(0, (secrets.expires - now) / 1000) : 0
   useEffect(() => {
@@ -172,30 +250,51 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
     setNow(Date.now())
     const tick = setInterval(() => setNow(Date.now()), 15000)
     // the server ends the window at expires_at. Turn the switch off on time; the listing reloads without secret items.
-    const end = setTimeout(() => { setSecrets({ on: false, expires: 0 }); setToast('Secret folders are hidden again.') }, Math.max(0, secrets.expires - Date.now()) + 250)
+    const end = setTimeout(() => { setSecrets({ on: false, expires: 0 }); say('Secret folders are hidden again.') }, Math.max(0, secrets.expires - Date.now()) + 250)
     return () => { clearInterval(tick); clearTimeout(end) }
   }, [secrets])
 
   // The folder listing, or the search results under this folder. Sort and filters run on the server.
-  const [listing, setListing] = useState<{ key: string; attempt: number; data?: FileList | FileSearch; error?: string; status?: number } | null>(null)
-  const listKey = `${cwd}|${hidden}|${sort}|${asc}|${search}|${secrets.on}`
+  const [listing, setListing] = useState<Listing | null>(null)
+  const base = search && everywhere ? '~' : cwd
+  const listKey = search ? `${base}|${hidden}|?${search}|${secrets.on}` : `${cwd}|${hidden}|${sort}|${asc}|${secrets.on}`
   useEffect(() => {
     const controller = new AbortController()
-    const url = search ? filesUrl.search(cwd, search, hidden) : filesUrl.list(cwd, hidden, sort, asc)
+    const url = search ? filesUrl.search(base, search, hidden) : filesUrl.list(cwd, hidden, sort, asc)
     api<FileList | FileSearch>(url, undefined, controller.signal).then(
-      data => { if (controller.signal.aborted) return; setListing({ key: listKey, attempt: reloadTick, data }); if ('secrets' in data) takeSecrets(data.secrets) },
-      failure => { if (!controller.signal.aborted) setListing({ key: listKey, attempt: reloadTick, error: errorText(failure), status: failure instanceof ApiError ? failure.status : 0 }) })
+      data => {
+        if (controller.signal.aborted) return
+        // The window may be open before this screen knows it: the answer says so.
+        const wire = 'secrets' in data ? data.secrets : undefined
+        const open = secrets.on || !!wire && readSecrets(wire).on
+        setListing({ key: listKey, attempt: reloadTick, data: open ? data : keepListing(listKey, data) })
+        takeSecrets(wire)
+      },
+      failure => {
+        if (controller.signal.aborted) return
+        // A refresh that cannot reach the server keeps the rows it has.
+        setListing(old => old?.key === listKey && old.data && !(failure instanceof ApiError) ? { ...old, attempt: reloadTick }
+          : { key: listKey, attempt: reloadTick, error: errorText(failure), status: failure instanceof ApiError ? failure.status : 0 })
+      })
     return () => controller.abort()
-  }, [api, cwd, hidden, sort, asc, search, listKey, reloadTick, takeSecrets])
-  // Keep a failed load mounted during retries; other reloads keep their loading state.
-  const current = listing?.key === listKey && (listing.attempt === reloadTick || listing.error) ? listing : null
-  const loadingList = !current || current.attempt !== reloadTick
-  const entries = useMemo(() => { const data = current?.data; return data ? 'hits' in data ? data.hits : data.entries : [] }, [current])
-  const rows: Row[] = useMemo(() => entries.map(entry => {
-    const full = entry.path ?? joinPath(cwd, entry.name)
-    const where = search && entry.path ? parentOf(entry.path) ?? undefined : undefined
-    return { ...entry, full, where: where && where !== cwd ? where.slice(cwd.length + 1) || undefined : undefined }
-  }), [entries, cwd, search])
+  }, [api, cwd, base, hidden, sort, asc, search, secrets.on, listKey, reloadTick, takeSecrets])
+  // A folder that was open before shows at once, and a reload keeps its rows. fresh: the server answered for this load.
+  const current = listing?.key === listKey ? listing : peekListing(listKey)
+  const fresh = !!current && current.attempt === reloadTick
+  const loadingList = !current || !!current.error && !fresh
+  const data = current?.data
+  const unsearched = secretsLeftOut(data && 'skipped' in data ? data.skipped?.secret : 0)
+  const entries = data ? 'hits' in data ? data.hits : data.entries : NO_ENTRIES
+  const rows: Row[] = useMemo(() => {
+    const all = entries.map(entry => {
+      const full = entry.path ?? joinPath(cwd, entry.name)
+      const where = search && entry.path ? parentOf(entry.path) ?? undefined : undefined
+      return { ...entry, full, where: where && where !== base ? where.slice(base === '/' ? 1 : base.length + 1) || undefined : undefined }
+    })
+    return search && hitSort ? sortRows(all, hitSort.key, hitSort.asc) : all
+  }, [entries, cwd, base, search, hitSort])
+  // Search results do not say whether they are in a repository.
+  const listRepo = data && 'repo' in data ? !!data.repo : undefined
   const [lastRows, setLastRows] = useState<Row[]>([])
   if (current && lastRows !== rows) setLastRows(rows)
   // Keep the old rows while the next folder loads, so the list does not flash empty.
@@ -203,22 +302,69 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   const byPath = useMemo(() => new Map(shownRows.map(row => [row.full, row])), [shownRows])
   const picked = selected.map(path => byPath.get(path)).filter((row): row is Row => !!row)
   const one = picked.length === 1 ? picked[0] : null
-  const focused = shownRows.some(row => row.full === focusPath) ? focusPath : shownRows[0]?.full ?? ''
+  const chosen = useMemo(() => new Set(selected), [selected])
+  const focusAt = useMemo(() => shownRows.findIndex(row => row.full === focusPath), [shownRows, focusPath])
+  const focused = focusAt >= 0 ? focusPath : shownRows[0]?.full ?? ''
+  // The rows that render: the first ones, more after a scroll, and always the row with the focus.
+  const growKey = `${cwd}|${search}`
+  const shown = Math.min(shownRows.length, Math.max(growth.key === growKey ? growth.count : FIRST_ROWS, focusAt + 60))
+  // A block of tiles holds full lines only, else the grid would have gaps.
+  const [columns, setColumns] = useState(1)
+  const perBlock = Math.ceil(BLOCK / columns) * columns
+  const blocks = useMemo(() => Array.from({ length: Math.ceil(shown / perBlock) }, (_, at) => shownRows.slice(at * perBlock, Math.min(shown, (at + 1) * perBlock))), [shownRows, shown, perBlock])
+  const someRows = shown > 0
+  useLayoutEffect(() => {
+    const root = listRef.current
+    if (!root || !someRows) return
+    const measure = () => {
+      const grid = root.querySelector('.fx-grid .fx-block')
+      setColumns(grid ? Math.max(1, getComputedStyle(grid).gridTemplateColumns.split(' ').length) : 1)
+    }
+    measure()
+    const watch = new ResizeObserver(measure)
+    watch.observe(root)
+    return () => watch.disconnect()
+  }, [view, stored.tile, someRows])
+  const moreRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const node = moreRef.current
+    if (!node) return
+    const watch = new IntersectionObserver(seen => { if (seen.some(item => item.isIntersecting)) setGrowth({ key: growKey, count: shown + FIRST_ROWS }) }, { root: listRef.current, rootMargin: '1200px' })
+    watch.observe(node)
+    return () => watch.disconnect()
+  }, [growKey, shown, view, shownRows.length])
+  const tabId = tab.id
+  useEffect(() => { here.current = { key: `${tabId}|${cwd}`, query, everywhere, focus: focused, shown } }, [tabId, cwd, query, everywhere, focused, shown])
+  useLayoutEffect(() => {
+    if (scrollRef.current === null || !current) return
+    listRef.current?.scrollTo({ top: scrollRef.current })
+    scrollRef.current = null
+  })
 
   // "Show in Files": scroll the selected item into view once its folder has loaded.
   useEffect(() => {
-    const path = revealPathRef.current
-    if (!path || !current) return
-    revealPathRef.current = ''
-    const node = listRef.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(path)}"]`)
+    const want = revealRef.current
+    if (!want || !current) return
+    const node = listRef.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(want.path)}"]`)
+    // Rows from an earlier visit may not have the item yet: wait for the new ones.
+    if (node || fresh) revealRef.current = null
+    if (!node) return
     // A new folder shows its name field: focus that, not the row, or the field loses focus and keeps the name.
-    if (node) { (node.querySelector<HTMLElement>('.fx-rename') ?? node).focus(); node.scrollIntoView({ block: 'center' }) }
-  }, [current])
+    if (want.focus) (node.querySelector<HTMLElement>('.fx-rename') ?? node).focus()
+    node.scrollIntoView({ block: 'center' })
+  }, [current, fresh])
   useEffect(() => {
-    if (!focusFirst.current || !current) return
+    if (!current) return
+    // The row that had the focus is gone with its folder. The keys still belong to this list.
+    const lost = hadFocus.current && document.activeElement === document.body
+    hadFocus.current = false
+    if (!focusFirst.current && !lost) return
     focusFirst.current = false
-    listRef.current?.querySelector<HTMLElement>('[data-path]')?.focus()
+    ;(listRef.current?.querySelector<HTMLElement>('[data-path][tabindex="0"]') ?? listRef.current)?.focus({ preventScroll: true })
   }, [current])
+
+  const reloadNow = useCallback(() => setReloadTick(n => n + 1), [])
+  useFolderWatch(api, cwd, !search && !current?.error, rootRef, reloadNow)
 
   // Places: pinned folders, a folder for each session at its cwd, and the disk.
   useEffect(() => {
@@ -230,7 +376,7 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
     const again = () => { if (document.visibilityState === 'visible') void load() }
     document.addEventListener('visibilitychange', again)
     return () => { clearInterval(timer); controller.abort(); document.removeEventListener('visibilitychange', again) }
-  }, [api, takeSecrets])
+  }, [api, takeSecrets, placesTick])
 
   // Details: stat and preview of the one selected item.
   const [detail, setDetail] = useState<{ path: string; stat?: FileStat; preview?: FilePreview; error?: string } | null>(null)
@@ -269,27 +415,73 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   const terminalHere = (folder: string) => { if (!inSecret) onTerminalHere(folder) }
 
   // Actions.
-  const copyPath = async (path: string) => setToast(await copyText(path) ? `Copied ${path}` : 'Could not copy. Select the path and copy it.')
-  const openFull = (row: Row) => {
+  const copyPath = async (path: string) => say(await copyText(path) ? `Copied ${path}` : 'Could not copy. Select the path and copy it.')
+  const openFull = (row: Row, inRepo?: boolean, loaded?: FilePreview) => {
     if (row.dir) { go(row.full); return }
-    const shape = shapeOf(row)
-    const preview = shownDetail?.path === row.full ? shownDetail.preview : undefined
+    const preview = loaded ?? (shownDetail?.path === row.full ? shownDetail.preview : undefined)
     if (row.secret || shownDetail?.path === row.full && shownDetail.stat?.secret) return
     if (isOffice(row.name)) { setFull({ office: { path: row.full, url: filesUrl.raw(row.full) } }); return }
     if (preview?.kind === 'none') return
-    if (shape === 'image' || row.kind === 'video' || row.kind === 'audio') setFull({ media: { name: row.name, url: filesUrl.raw(row.full), kind: row.kind === 'video' || row.kind === 'audio' ? row.kind : 'image' } })
+    const media = mediaOf(row)
+    if (media) setFull({ media, path: row.full })
     else if (row.kind === 'pdf') window.open(filesUrl.raw(row.full), '_blank', 'noopener')
-    else if (preview?.kind === 'text' || row.kind === 'code' || row.kind === 'text') setFull({ text: { path: row.full, url: filesUrl.raw(row.full), ...(current?.data && 'repo' in current.data ? { repo: !!current.data.repo } : {}) } })
+    else if (preview?.kind === 'text' || row.kind === 'code' || row.kind === 'text') setFull({ text: { path: row.full, url: filesUrl.raw(row.full), repo: inRepo ?? listRepo } })
   }
+  // The path bar. A folder opens in this tab; a file opens too, with its folder behind it.
+  const openTyped = async (text: string, signal: AbortSignal) => {
+    const stat = await api<FileStat & { parent?: string | null }>(filesUrl.stat(typedPath(text, cwd)), undefined, signal)
+    if (signal.aborted) return
+    focusFirst.current = !!stat.dir
+    if (stat.dir) { if (stat.path === cwd) closeTyping(true); else go(stat.path); return }
+    if (stat.secret && !secrets.on) throw new Error(SECRET_FILE)
+    const folder = stat.parent ?? parentOf(stat.path) ?? '~'
+    const name = stat.name ?? baseName(stat.path)
+    const kind = stat.kind ?? 'other'
+    // The name does not say what this file is (NOTICE, .env.example): the preview does. Without one, the details pane says why.
+    const preview = kind === 'other' && !isOffice(name) ? await api<FilePreview>(filesUrl.preview(stat.path), undefined, signal).catch(() => undefined) : undefined
+    if (signal.aborted) return
+    go(folder)
+    if (name.startsWith('.')) patch({ hidden: true })
+    reload([stat.path])
+    openFull({ name, dir: false, size: stat.size, modified: stat.modified, kind, secret: stat.secret, full: stat.path }, !!stat.git, preview)
+  }
+  const closeTyping = (refocus: boolean) => {
+    setTyping(null)
+    if (refocus) requestAnimationFrame(() => (listRef.current?.querySelector<HTMLElement>('[data-path][tabindex="0"]') ?? rootRef.current?.querySelector<HTMLElement>('[data-nav="edit"]'))?.focus())
+  }
+  // A full view gets every connection: thumbnail loads wait until it closes.
+  const viewing = !!full
+  const fullRow = full?.path ? byPath.get(full.path) : undefined
+  // Next and previous in the full view: every picture, video and audio file here, in the order of the list.
+  const gallery = useMemo(() => shownRows.flatMap(row => { const media = mediaOf(row); return media ? [{ media, path: row.full }] : [] }), [shownRows])
+  const galleryMedia = useMemo(() => gallery.map(item => item.media), [gallery])
+  useEffect(() => viewing ? holdThumbs() : undefined, [viewing])
   const activate = (row: Row, keyboard = false) => {
     if (row.dir) { if (keyboard) focusFirst.current = true; go(row.full) }
     else { setSelected([row.full]); setFocusPath(row.full) }
   }
-  const toggleSelect = (row: Row) => setSelected(current => current.includes(row.full) ? current.filter(path => path !== row.full) : [...current, row.full])
-  const sortBy = (key: SortKey) => patch(current => ({ sort: key, asc: current.sort === key ? !current.asc : true }))
+  /** Where a Shift selection starts. */
+  const anchorRef = useRef('')
+  const toggleSelect = (row: Row) => { setFocusPath(row.full); anchorRef.current = row.full; setSelected(current => current.includes(row.full) ? current.filter(path => path !== row.full) : [...current, row.full]) }
+  const selectTo = (path: string, add = false) => {
+    if (!byPath.has(anchorRef.current)) anchorRef.current = focused
+    const from = shownRows.findIndex(row => row.full === anchorRef.current), to = shownRows.findIndex(row => row.full === path)
+    const range = shownRows.slice(Math.min(from, to), Math.max(from, to) + 1).map(row => row.full)
+    setSelected(current => add ? [...new Set([...current, ...range])] : range)
+  }
+  const sortBy = (key: SortKey) => {
+    // Search results: first this order, then the other way, then best match again.
+    if (search) setHitSort(now => now?.key !== key ? { key, asc: startsUp(key) } : now.asc === startsUp(key) ? { key, asc: !now.asc } : null)
+    else patch(current => ({ sort: key, asc: current.sort === key ? !current.asc : startsUp(key) }))
+  }
 
   // Writes (slice 3). Every write reloads the folder and selects what it made. Secret items never get a write.
-  const [menu, setMenu] = useState<{ at: Anchor; row: Row } | null>(null)
+  const [menu, setMenu] = useState<{ at: Anchor; title: string; items: MenuItem[] } | null>(null)
+  const clip = useFileClip()
+  const cutPaths = useMemo(() => new Set(clip?.move ? clip.paths : []), [clip])
+  /** The folder under a drag. */
+  const [dropAt, setDropAt] = useState('')
+  const dragged = useRef<string[]>([])
   const [renaming, setRenaming] = useState('')
   const [trash, setTrash] = useState<Row[] | null>(null)
   const [zip, setZip] = useState<string[] | null>(null)
@@ -298,7 +490,7 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   const uploadInput = useRef<HTMLInputElement>(null)
   const reload = (select?: string[]) => {
     setReloadTick(n => n + 1)
-    if (select) { setSelected(select); setFocusPath(select[0] ?? ''); revealPathRef.current = select[0] ?? '' }
+    if (select) { setSelected(select); setFocusPath(select[0] ?? ''); revealRef.current = select[0] ? { path: select[0], focus: true } : null }
   }
   const writable = (items: Row[]) => !inSecret && plain(items)
   const canUpload = !inSecret && !search && !current?.error
@@ -306,48 +498,142 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   const cwdRef = useRef(cwd)
   useEffect(() => { cwdRef.current = cwd }, [cwd])
   useEffect(() => {
-    setUploadDone(upload => { if (upload.folder === cwdRef.current) setReloadTick(n => n + 1) })
-    return () => setUploadDone(null)
+    return onUploadDone(upload => { if (upload.folder === cwdRef.current) setReloadTick(n => n + 1) })
   }, [])
-  const upload = (list: File[]) => { if (canUpload && list.length) startUploads(cwd, list) }
+  const upload = (list: File[], folder = cwd) => { if (canUpload && list.length) startUploads(folder, list) }
   const newFolder = async () => {
     try { const made = await writes.mkdir(api, cwd, 'New folder'); reload([made.path]); setRenaming(made.path) }
-    catch (failure) { setToast(errorText(failure)) }
+    catch (failure) { say(errorText(failure)) }
   }
   const rename = async (row: Row, name: string) => {
     const wanted = name.trim()
     if (!wanted || wanted === row.name) { setRenaming(''); return }
-    try { const done = await writes.rename(api, row.full, wanted); setRenaming(''); reload([done.path]) }
-    catch (failure) { setRenaming(''); setToast(errorText(failure)) }
+    try { const done = await writes.rename(api, row.full, wanted); setRenaming(''); reload([done.path])
+      say(`Renamed to ${done.name}.`, undoMove([{ from: row.full, path: done.path }])) }
+    catch (failure) { setRenaming(''); say(errorText(failure)) }
   }
   const duplicate = async (row: Row) => {
     try {
       const made = await writes.duplicate(api, row.full)
-      setToast(`Made ${made.name}.${made.skipped?.secret ? ` ${made.skipped.secret} secret items were left out.` : ''}`)
+      say(`Made ${made.name}.${made.skipped?.secret ? ` ${made.skipped.secret} secret items were left out.` : ''}`)
       reload([made.path])
-    } catch (failure) { setToast(errorText(failure)) }
+    } catch (failure) { say(errorText(failure)) }
+  }
+  const undoMove = (done: Done[]) => async () => {
+    try {
+      const back = await putBack(api, done)
+      say(summary('Put back', back))
+      reload(back.done.filter(path => parentOf(path) === cwdRef.current))
+    } catch (failure) { say(errorText(failure)); reload() }
   }
   /** Returns an error for the dialog, or null when it can close. */
-  const transfer = async (move: boolean, rows: Row[], folder: string) => {
+  const transfer = async (move: boolean, paths: string[], folder: string) => {
     try {
-      const result = await (move ? writes.move : writes.copy)(api, rows.map(row => row.full), folder)
+      const result = await (move ? writes.move : writes.copy)(api, paths, folder)
       if (!result.done.length && result.failed.length) return summary('', result)
       setPicker(null)
-      setToast(summary(`${move ? 'Moved' : 'Copied'} to ${baseName(folder)}:`, result))
+      say(summary(`${move ? 'Moved' : 'Copied'} to ${baseName(folder)}:`, result), move && result.done.length ? undoMove(result.done) : undefined)
       reload(folder === cwd ? result.done.map(item => item.path) : move ? [] : undefined)
       return null
     } catch (failure) { return errorText(failure) }
   }
+  const send = async (move: boolean, paths: string[], folder: string) => { const failure = await transfer(move, paths, folder); if (failure) say(failure); return !failure }
   const toTrash = async (rows: Row[]) => {
     try {
       const result = await writes.trash(api, rows.map(row => row.full))
       if (!result.done.length && result.failed.length) return summary('', result)
       setTrash(null)
-      setToast(summary('Moved to the trash:', result))
+      say(summary('Moved to the trash:', result), async () => {
+        try {
+          const back = await writes.restore(api, result.done)
+          say(summary('Restored', back))
+          reload(back.done.map(item => item.path).filter(path => parentOf(path) === cwdRef.current))
+        } catch (failure) { say(errorText(failure)) }
+      })
       reload([])
       return null
     } catch (failure) { return errorText(failure) }
   }
+  const inPanel = !!panel
+  // Copy, cut and paste. The system clipboard gets the paths as text, so they also paste into a message or a terminal.
+  const toClip = (rows: Row[], move: boolean) => {
+    const paths = rows.map(row => row.full)
+    setFileClip({ paths, move })
+    say(`${move ? 'Cut' : 'Copied'} ${paths.length === 1 ? rows[0].name : plural(paths.length)}. Open a folder and paste.`)
+    return clipText(paths)
+  }
+  const paste = async (folder = cwd) => {
+    if (!clip || inSecret) return
+    const paths = clip.move ? clip.paths.filter(path => parentOf(path) !== folder) : clip.paths
+    if (!paths.length) { setFileClip(null); return }
+    if (await send(clip.move, paths, folder) && clip.move) setFileClip(null)
+  }
+  /** These keys also work when the focus is on a place, a crumb or nothing. A field, a dialog and a hidden screen keep their own. */
+  const notMine = (event: ClipboardEvent) => !(event.target instanceof Element) || !!event.target.closest('input, textarea, [contenteditable]') || !!document.querySelector('dialog[open]') || !rootRef.current?.offsetParent
+  const onClip = useEffectEvent((event: ClipboardEvent) => {
+    if (notMine(event) || !event.clipboardData || !window.getSelection()?.isCollapsed) return
+    const cutting = event.type === 'cut'
+    const rows = picked.length ? picked : focusAt >= 0 && listRef.current?.contains(event.target as Element) ? [shownRows[focusAt]] : []
+    if (!(cutting ? writable(rows) : plain(rows))) return
+    event.preventDefault()
+    event.clipboardData.setData('text/plain', toClip(rows, cutting))
+  })
+  const onPaste = useEffectEvent((event: ClipboardEvent) => {
+    if (notMine(event) || !event.clipboardData) return
+    const files = [...event.clipboardData.files]
+    // A newer copy from another app wins over files cut or copied here earlier.
+    if (files.length) { event.preventDefault(); if (canUpload) upload(files); return }
+    if (clip && event.clipboardData.getData('text/plain').replace(/\r/g, '') === clipText(clip.paths)) { event.preventDefault(); void paste() }
+  })
+  useEffect(() => {
+    // The panel takes them only while the focus is in it: the chat beside it has its own.
+    const area: HTMLElement | Window | null = inPanel ? rootRef.current : window
+    const clipKey = (event: Event) => onClip(event as ClipboardEvent), pasteKey = (event: Event) => onPaste(event as ClipboardEvent)
+    area?.addEventListener('copy', clipKey); area?.addEventListener('cut', clipKey); area?.addEventListener('paste', pasteKey)
+    return () => { area?.removeEventListener('copy', clipKey); area?.removeEventListener('cut', clipKey); area?.removeEventListener('paste', pasteKey) }
+  }, [inPanel])
+  // Drag items onto a folder, a crumb or a place. Ctrl or Alt copies.
+  const canDrop = (folder: string, copy: boolean) => !inSecret && !!folder && dragged.current.length > 0 && !dragged.current.some(path => path === folder || folder.startsWith(`${path}/`)) && (copy || dragged.current.some(path => parentOf(path) !== folder))
+  const onDragStart = (event: React.DragEvent) => {
+    const row = rowOf(event.target)
+    if (!row) return
+    const rows = chosen.has(row.full) ? picked : [row]
+    if (!plain(rows)) { event.preventDefault(); return }
+    dragged.current = rows.map(item => item.full)
+    event.dataTransfer.setData(DRAG_FILES, JSON.stringify(dragged.current))
+    event.dataTransfer.setData('text/plain', mentionText(dragged.current))
+    event.dataTransfer.effectAllowed = 'copyMove'
+    const badge = document.createElement('div')
+    badge.className = 'fx-drag'; badge.textContent = rows.length === 1 ? row.name : plural(rows.length)
+    document.body.appendChild(badge)
+    event.dataTransfer.setDragImage(badge, -12, -8)
+    setTimeout(() => badge.remove())
+  }
+  const dropFolder = (event: React.DragEvent) => (event.target as Element).closest<HTMLElement>('[data-drop]')?.dataset.drop ?? ''
+  const onDragOver = (event: React.DragEvent) => {
+    if (!event.dataTransfer.types.includes(DRAG_FILES)) return
+    const folder = dropFolder(event), copy = event.ctrlKey || event.altKey
+    const ok = canDrop(folder, copy)
+    setDropAt(ok ? folder : '')
+    if (ok) { event.preventDefault(); event.dataTransfer.dropEffect = copy ? 'copy' : 'move' }
+  }
+  const onDrop = (event: React.DragEvent) => {
+    setDropAt('')
+    if (!event.dataTransfer.types.includes(DRAG_FILES)) return
+    const folder = dropFolder(event), copy = event.ctrlKey || event.altKey
+    if (!canDrop(folder, copy)) return
+    event.preventDefault()
+    void send(!copy, copy ? dragged.current : dragged.current.filter(path => parentOf(path) !== folder), folder)
+  }
+  // Pinned folders are a synced setting.
+  const pins = (places?.pinned ?? []).map(item => typeof item === 'string' ? item : item.path)
+  const setPins = async (next: string[]) => {
+    try { await api('prefs', { changes: { 'files.pinned': next } }); setPlacesTick(n => n + 1) }
+    catch (failure) { say(errorText(failure)) }
+  }
+  const pinItem = (path: string): MenuItem | null => path === '~' || !places ? null : pins.includes(path)
+    ? { label: 'Unpin from Places', icon: MENU_ICONS.unpinFolder, run: () => void setPins(pins.filter(item => item !== path)) }
+    : { label: 'Pin to Places', icon: MENU_ICONS.pinFolder, run: () => void setPins([...pins, path]) }
   const download = (rows: Row[]) => {
     if (!plain(rows)) return
     if (rows.length === 1 && !rows[0].dir) {
@@ -365,58 +651,114 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
     const canChange = writable(rows)
     const items: MenuItem[] = []
     if (!many) items.push({ label: row.dir ? 'Open folder' : 'Open', icon: MENU_ICONS.open, run: () => row.dir ? go(row.full) : openFull(row) })
+    if (!many && search) items.push({ label: 'Show in its folder', icon: MENU_ICONS.inFolder, run: () => { go(parentOf(row.full) ?? '~'); pointAt(row.full) } })
     if (plain(rows)) items.push({ label: addLabel, icon: MENU_ICONS.add, run: () => addToMessage(rows) })
     if (!many && !inSecret && !row.secret) items.push({ label: 'Terminal here', icon: MENU_ICONS.terminal, run: () => terminalHere(row.dir ? row.full : parentOf(row.full) ?? cwd) })
     if (canChange && !many) items.push({ label: 'Rename', icon: MENU_ICONS.rename, key: 'F2', gap: true, run: () => startRename(row) })
     if (canChange && !many) items.push({ label: 'Duplicate', icon: MENU_ICONS.duplicate, run: () => void duplicate(row) })
-    if (canChange) items.push({ label: 'Copy to…', icon: MENU_ICONS.copyTo, gap: many, run: () => setPicker({ move: false, rows }) })
+    if (canChange) items.push({ label: 'Cut', icon: MENU_ICONS.cut, key: keyLabel('⌘X'), gap: true, run: () => void copyText(toClip(rows, true)) })
+    if (plain(rows)) items.push({ label: 'Copy', icon: MENU_ICONS.copyTo, key: keyLabel('⌘C'), gap: !canChange, run: () => void copyText(toClip(rows, false)) })
+    if (canChange && !many && row.dir && clip) items.push({ label: `Paste ${plural(clip.paths.length)} into it`, icon: MENU_ICONS.paste, run: () => void paste(row.full) })
+    if (canChange) items.push({ label: 'Copy to…', icon: MENU_ICONS.copyTo, run: () => setPicker({ move: false, rows }) })
     if (canChange) items.push({ label: 'Move to…', icon: MENU_ICONS.moveTo, run: () => setPicker({ move: true, rows }) })
     if (!many) items.push({ label: 'Copy path', icon: MENU_ICONS.copyPath, gap: !canChange, run: () => void copyPath(row.full) })
+    const pin = !many && row.dir && plain([row]) ? pinItem(row.full) : null
+    if (pin) items.push(pin)
     if (!many && !row.dir && !row.secret && !inSecret && onPin) items.push({ label: onPin.label, icon: MENU_ICONS.pin, run: () => onPin.run(row.full) })
     if (plain(rows)) items.push({ label: many || row.dir ? 'Download as .zip' : 'Download', icon: MENU_ICONS.download, run: () => download(rows) })
     if (canChange) items.push({ label: 'Move to trash', icon: MENU_ICONS.trash, key: 'Del', danger: true, gap: true, run: () => askTrash(rows) })
     return items
   }
+  const folderItems = (): MenuItem[] => {
+    const pin = inSecret ? null : pinItem(cwd)
+    return [
+      ...canUpload ? [{ label: 'New folder', icon: MENU_ICONS.newFolder, run: () => void newFolder() }, { label: 'Upload files', icon: MENU_ICONS.upload, run: () => uploadInput.current?.click() }] : [],
+      ...canUpload && clip ? [{ label: `Paste ${plural(clip.paths.length)}`, icon: MENU_ICONS.paste, key: keyLabel('⌘V'), run: () => void paste() }] : [],
+      ...!inSecret ? [{ label: 'Terminal here', icon: MENU_ICONS.terminal, run: () => terminalHere(cwd) }] : [],
+      { label: 'Refresh', icon: MENU_ICONS.refresh, gap: true, run: () => reload() },
+      { label: 'Copy folder path', icon: MENU_ICONS.copyPath, run: () => void copyPath(cwd) },
+      ...pin ? [pin] : [],
+    ]
+  }
+  const viewItems = (): MenuItem[] => [
+    ...search ? [{ label: 'Best match', checked: !hitSort, run: () => setHitSort(null) }] : [],
+    ...SORTS.map(({ key, label }) => { const on = search ? hitSort?.key === key : sort === key; return { label, checked: on, icon: on ? (search ? hitSort?.asc : asc) ? ArrowUp : ArrowDown : undefined, run: () => sortBy(key) } }),
+    ...view === 'grid' ? TILES.map(({ size, label }, at) => ({ label, checked: (stored.tile ?? 'm') === size, gap: !at, run: () => patch({ tile: size }) })) : [],
+  ]
   const menuAtFocus = (row: Row) => {
     const box = listRef.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(row.full)}"]`)?.getBoundingClientRect()
-    if (box) setMenu({ at: { x: box.left + 40, y: box.bottom + 2 }, row })
+    if (box) setMenu({ at: { x: box.left + 40, y: box.bottom + 2 }, title: row.name, items: menuItems(row) })
   }
-  const openMenu = (event: React.MouseEvent, row: Row) => {
+  const rowOf = (target: EventTarget) => { const path = (target as Element).closest<HTMLElement>('[data-path]')?.dataset.path; return path ? byPath.get(path) : undefined }
+  const openMenu = (event: React.MouseEvent, row?: Row) => {
     event.preventDefault(); event.stopPropagation()
-    if (!selected.includes(row.full)) setSelected([row.full])
+    if (row && !chosen.has(row.full)) { setSelected([row.full]); anchorRef.current = row.full }
+    if (row) setFocusPath(row.full); else setSelected([])
+    setMenu({ at: anchorOf(event), title: row?.name ?? baseName(cwd), items: row ? menuItems(row) : folderItems() })
+  }
+  const onListClick = (event: React.MouseEvent) => {
+    const target = event.target as Element
+    const row = rowOf(target)
+    if (!row) { if (!target.closest('button, input, a')) setSelected([]); return }
+    if (target.closest('[data-more]')) { openMenu(event, row); return }
+    if (event.shiftKey) { selectTo(row.full, event.metaKey || event.ctrlKey); moveFocus(row.full, 'focus'); return }
     setFocusPath(row.full)
-    setMenu({ at: anchorOf(event), row })
+    if (target.closest('[data-check]') || event.metaKey || event.ctrlKey) { toggleSelect(row); return }
+    // The second click of a double click may land on a row of the folder that the first one opened.
+    if (event.detail > 1) return
+    anchorRef.current = row.full
+    activate(row)
+  }
+  const onListDouble = (event: React.MouseEvent) => {
+    const target = event.target as Element
+    const row = rowOf(target)
+    if (row && !row.dir && row.full === anchorRef.current && !target.closest('[data-more], [data-check]') && !event.shiftKey && !event.metaKey && !event.ctrlKey) openFull(row)
   }
 
-  // Keys in the list or grid: arrows move, Enter opens, Backspace goes up, Space checks, ⌘A selects all, Esc clears.
-  const moveFocus = (path: string | undefined, select = true) => {
+  // Keys in the list or grid: arrows move, Shift extends, letters jump to a name, Enter opens, Backspace goes up, Space checks, ⌘A selects all, Esc clears.
+  const moveFocus = (path: string | undefined, mode: 'select' | 'extend' | 'focus' = 'select') => {
     if (!path) return
-    setFocusPath(path)
-    if (select) setSelected([path])
-    const node = listRef.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(path)}"]`)
-    node?.focus(); node?.scrollIntoView({ block: 'nearest' })
+    const find = () => listRef.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(path)}"]`)
+    if (mode === 'select') { anchorRef.current = path; setSelected([path]) } else if (mode === 'extend') selectTo(path)
+    // A row far down the list renders once it has the focus path.
+    if (find()) setFocusPath(path); else flushSync(() => setFocusPath(path))
+    const node = find()
+    node?.focus({ preventScroll: true }); node?.scrollIntoView({ block: 'nearest' })
   }
-  const columns = () => {
-    if (view === 'list') return 1
-    const grid = listRef.current?.querySelector<HTMLElement>('.fx-grid')
-    return grid ? Math.max(1, getComputedStyle(grid).gridTemplateColumns.split(' ').length) : 1
+  const jump = useRef({ text: '', at: 0 })
+  const jumpTo = (key: string, now: number) => {
+    const text = now - jump.current.at < 800 ? jump.current.text + key : key
+    jump.current = { text, at: now }
+    // The same letter again goes to the next name that starts with it.
+    const same = [...text].every(letter => letter === text[0])
+    const want = same ? text[0] : text
+    const at = Math.max(0, focusAt)
+    const order = [...shownRows.slice(at + (same ? 1 : 0)), ...shownRows.slice(0, at + 1)]
+    moveFocus(order.find(row => row.name.toLowerCase().startsWith(want))?.full)
   }
   const onListKey = (event: React.KeyboardEvent) => {
-    if ((event.target as Element).closest('input, button[data-cell]')) return
+    // From the checkbox or the options of a row the keys work as from the row. Space and Enter press the control.
+    const control = (event.target as Element).closest('input, button')
+    if (control && (!control.matches('[data-check], [data-more]') || event.key === ' ' || event.key === 'Enter')) return
     const at = shownRows.findIndex(row => row.full === focused)
     const row = shownRows[at]
-    const step = columns()
+    const step = view === 'list' ? 1 : columns
     const mod = event.metaKey || event.ctrlKey
+    const mode = event.shiftKey ? 'extend' : 'select'
+    const page = () => step * Math.max(1, Math.floor((listRef.current?.clientHeight ?? 400) / (listRef.current?.querySelector('[data-path]')?.clientHeight || 38)) - 1)
+    const to = (index: number) => moveFocus(shownRows[Math.max(0, Math.min(shownRows.length - 1, index))]?.full, mode)
     const keys: Record<string, () => void> = {
-      ArrowDown: () => moveFocus(shownRows[Math.min(shownRows.length - 1, at + step)]?.full),
-      ArrowUp: () => moveFocus(shownRows[Math.max(0, at - step)]?.full),
-      ArrowRight: () => { if (view === 'grid') moveFocus(shownRows[at + 1]?.full) },
-      ArrowLeft: () => { if (view === 'grid') moveFocus(shownRows[at - 1]?.full) },
-      Home: () => moveFocus(shownRows[0]?.full),
-      End: () => moveFocus(shownRows[shownRows.length - 1]?.full),
+      ArrowDown: () => to(at + step),
+      ArrowUp: () => to(at - step),
+      ArrowRight: () => { if (view === 'grid') to(at + 1) },
+      ArrowLeft: () => { if (view === 'grid') to(at - 1) },
+      PageDown: () => to(at + page()),
+      PageUp: () => to(at - page()),
+      Home: () => to(0),
+      End: () => to(shownRows.length - 1),
       Enter: () => { if (row) { if (row.dir) activate(row, true); else openFull(row) } },
-      Backspace: () => { if (parentOf(cwd)) { focusFirst.current = true; up() } },
-      ' ': () => { if (row) toggleSelect(row) },
+      Backspace: () => { if (parentOf(cwd)) up(true) },
+      ' ': () => { if (event.timeStamp - jump.current.at < 800) jumpTo(' ', event.timeStamp); else if (row) toggleSelect(row) },
       Escape: () => setSelected([]),
       F2: () => { if (row) startRename(row) },
       Delete: () => askTrash(picked.length ? picked : row ? [row] : []),
@@ -426,30 +768,56 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
     if (mod && event.key === 'Backspace') { event.preventDefault(); askTrash(picked.length ? picked : row ? [row] : []); return }
     if (event.shiftKey && event.key === 'F10') { event.preventDefault(); if (row) menuAtFocus(row); return }
     if (mod || event.altKey) return
-    const action = keys[event.key]
+    // As in a desktop file manager: / and ~ start a path.
+    const action = keys[event.key] ?? (event.key === '/' || event.key === '~' ? () => type(event.key) : event.key.length === 1 ? () => jumpTo(event.key.toLowerCase(), event.timeStamp) : undefined)
     if (!action) return
-    event.preventDefault()
+    // Escape with nothing selected stays free: it restores an expanded panel.
+    if (event.key === 'Escape' && !selected.length) return
+    event.preventDefault(); event.stopPropagation()
     action()
   }
-  // Alt+←/→ go back and forward, as in a browser. Only while this screen shows and no dialog is open.
+  // A dialog gives the focus back to what opened it. A file opened from the path bar has no such place: use its row.
+  const closeFull = () => {
+    const path = full?.path && byPath.has(full.path) ? full.path : ''
+    const moved = !!path && path !== focusPath
+    setFull(null)
+    if (path) { setSelected([path]); setFocusPath(path) }
+    requestAnimationFrame(() => { if (moved || document.activeElement === document.body) moveFocus(path || focusPath, 'focus') })
+  }
+  // Ctrl+F searches, Alt+←/→ go back and forward and Alt+D types a path, as in a browser. Only while this screen shows and no dialog is open.
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if (!event.altKey || event.ctrlKey || event.metaKey || document.querySelector('dialog[open]')) return
-      if ((event.target as Element | null)?.closest('input, textarea')) return
-      if (event.key === 'ArrowLeft') { event.preventDefault(); document.querySelector<HTMLButtonElement>('.explorer [data-nav="back"]')?.click() }
-      if (event.key === 'ArrowRight') { event.preventDefault(); document.querySelector<HTMLButtonElement>('.explorer [data-nav="fwd"]')?.click() }
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.code === 'KeyF' && !document.querySelector('dialog[open]')) {
+        const field = rootRef.current?.querySelector<HTMLInputElement>('.fx-search input')
+        if (field && rootRef.current?.offsetParent) { event.preventDefault(); event.stopPropagation(); field.focus(); field.select() }
+        return
+      }
+      if (document.querySelector('dialog[open]')) return
+      const alt = event.altKey && !event.ctrlKey && !event.metaKey
+      const nav = isNavKey(event) ?? (alt ? isNavKey(event, false) : null)
+      const name = alt && event.code === 'KeyD' && !event.shiftKey ? 'edit' : nav === 'back' ? 'back' : nav ? 'fwd' : ''
+      const button = name ? rootRef.current?.querySelector<HTMLButtonElement>(`[data-nav="${name}"]`) : null
+      // With no folder left to go to, the key goes to Tether's own Back and Forward. A held key stops here first.
+      if (!button?.offsetParent || (button.disabled && !event.repeat)) return
+      event.preventDefault(); event.stopPropagation()
+      button.click()
     }
-    window.addEventListener('keydown', key)
-    return () => window.removeEventListener('keydown', key)
-  }, [])
+    // The panel takes these keys only while the focus is in it. The screen takes them before the app's own Back does.
+    const area = inPanel ? rootRef.current : window
+    area?.addEventListener('keydown', key as EventListener, !inPanel)
+    return () => area?.removeEventListener('keydown', key as EventListener, !inPanel)
+  }, [inPanel])
 
   // Start at the active chat's folder: on the first visit, and when the active chat changed since the last visit.
-  if (places && pane && stored.session !== pane.id) {
+  // Wait while a path is typed: the move would close the path bar.
+  useLayoutEffect(() => {
+    if (panel || !places || !pane || typing !== null || stored.session === pane.id) return
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- Follows the active chat once, when the places have loaded. The patch below ends it.
     if (sessionCwd && !target) { const at = tabs.findIndex(item => item.path === sessionCwd); if (at >= 0) pickTab(at); else if (cwd !== sessionCwd) go(sessionCwd) }
     patch({ session: pane.id })
-  }
+  })
 
-  const pinned = (places?.pinned ?? []).map(item => typeof item === 'string' ? { path: item, label: baseName(item) } : { path: item.path, label: item.name || baseName(item.path) })
+  const pinned = (places?.pinned ?? []).map(item => typeof item === 'string' ? { path: item, label: baseName(item) } : { path: item.path, label: item.path === '~' ? 'Home' : item.name || baseName(item.path) }).filter(item => item.path !== '~')
   const sessionDot = (id: string) => {
     const own = panes.filter(item => item.id === id)
     if (own.some(item => needsYou(item.state))) return { kind: 'approval', label: 'Needs you' }
@@ -457,8 +825,9 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
     if (own.some(item => item.state === 'Unknown')) return { kind: 'unknown', label: 'Unknown' }
     return { kind: 'idle', label: own.length ? 'Idle' : 'Ended' }
   }
-  const place = (path: string, label: string, icon: ReactNode, extra?: ReactNode) => <li key={`${label}|${path}`}>
-    <button type="button" className="fx-place" aria-current={cwd === path ? 'page' : undefined} title={path} onClick={() => go(path)}>{icon}<span className="fx-place-name">{label}</span>{extra}</button>
+  const place = (path: string, label: string, icon: ReactNode, extra?: ReactNode) => <li key={`${label}|${path}`} className="fx-place-row">
+    <button type="button" className="fx-place" data-drop={path} data-over={dropAt === path || undefined} aria-current={cwd === path ? 'page' : undefined} title={path} onClick={() => go(path)}>{icon}<span className="fx-place-name">{label}</span>{extra}</button>
+    {pins.includes(path) && !extra && path !== '~' && <button type="button" className="fx-ib fx-unpin" aria-label={`Unpin ${label}`} title="Unpin from Places" onClick={() => void setPins(pins.filter(item => item !== path))}><PinOff size={13} /></button>}
   </li>
   const disk = places?.disk
   const diskFree = disk ? disk.free ?? Math.max(0, disk.total - disk.used) : 0
@@ -467,21 +836,33 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   const count = current ? entries.length : shownRows.length
   const totalSize = picked.reduce((sum, row) => sum + (row.dir ? 0 : row.size ?? 0), 0)
   const truncated = !!current?.data?.truncated
-  const arrow = (key: SortKey) => sort === key ? asc ? <ArrowUp size={12} aria-hidden="true" /> : <ArrowDown size={12} aria-hidden="true" /> : null
-  const ariaSort = (key: SortKey) => search ? undefined : sort === key ? asc ? 'ascending' as const : 'descending' as const : 'none' as const
+  const orderKey = search ? hitSort?.key : sort, orderUp = search ? !!hitSort?.asc : asc
+  const arrow = (key: SortKey) => orderKey === key ? orderUp ? <ArrowUp size={12} aria-hidden="true" /> : <ArrowDown size={12} aria-hidden="true" /> : null
+  const ariaSort = (key: SortKey) => orderKey === key ? orderUp ? 'ascending' as const : 'descending' as const : 'none' as const
   const head = (key: SortKey, label: string, className: string) => <span role="columnheader" aria-sort={ariaSort(key)} className={className}>
-    <button type="button" data-cell disabled={!!search} onClick={() => sortBy(key)}>{label}{!search && arrow(key)}</button>
+    <button type="button" data-cell onClick={() => sortBy(key)}>{label}{arrow(key)}</button>
   </span>
   const failed = current?.error
-  const emptyText = search ? `Nothing in ${folderName} matches “${search}”.` : 'This folder is empty.'
+  const timedOut = !!search && !!data && 'timed_out' in data && !!data.timed_out
+  const searchedIn = baseName(base)
+  const sortLabel = SORTS.find(item => item.key === orderKey)?.label ?? 'Best match'
+  const allChosen = shownRows.length > 0 && chosen.size >= shownRows.length
+  const emptyText = search ? timedOut ? `No match for “${search}” in the first 5 seconds. Search in a smaller folder.` : `Nothing in ${searchedIn} matches “${search}”.` : 'This folder is empty.'
 
-  return <section className="explorer" aria-label="Files">
+  const rowProps = (row: Row) => ({
+    row, on: chosen.has(row.full), tab: row.full === focused, cut: cutPaths.has(row.full), drop: dropAt === row.full, drag: !inSecret && !row.secret && renaming !== row.full, query: search,
+    rename: renaming === row.full ? <RenameBox name={row.name} onDone={name => { if (name === null) { setRenaming(''); moveFocus(row.full, 'focus') } else void rename(row, name) }} /> : null,
+  })
+
+  return <section ref={rootRef} tabIndex={-1} className={panel ? 'explorer in-panel' : 'explorer'} aria-label={panel ? 'File manager' : 'Files'}
+    onDragOver={onDragOver} onDrop={onDrop} onDragEnd={() => { setDropAt(''); dragged.current = [] }}>
     <aside className="fx-places" aria-label="Places">
-      <header className="fx-places-head"><h1 className="fx-title">Files</h1></header>
+      {!panel && <header className="fx-places-head"><h1 className="fx-title">Files</h1></header>}
       <div className="fx-places-scroll">
         <h2 className="fx-group">Pinned</h2>
         <ul className="fx-place-list">
-          {(pinned.length ? pinned : [{ path: '~', label: 'Home' }]).map(item => place(item.path, item.label, <Folder size={15} aria-hidden="true" className="fx-icon-dir-line" />))}
+          {place('~', 'Home', <Home size={15} aria-hidden="true" className="fx-icon-dir-line" />)}
+          {pinned.map(item => place(item.path, item.label, <Folder size={15} aria-hidden="true" className="fx-icon-dir-line" />))}
         </ul>
         {!!places?.sessions.length && <>
           <h2 className="fx-group">Session folders</h2>
@@ -501,34 +882,41 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
     <div className="fx-main" onDragOver={event => {
         if (!canUpload || !event.dataTransfer.types.includes('Files')) return
         event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; setDropping(true)
-      }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropping(false) }}
-      onDrop={event => { if (!canUpload || !event.dataTransfer.files.length) return; event.preventDefault(); setDropping(false); upload([...event.dataTransfer.files]) }}>
-      {dropping && <div className="fx-drop" aria-hidden="true"><Upload size={22} />Drop to upload to {folderName}</div>}
+        setDropAt((event.target as Element).closest<HTMLElement>('.fx-content [data-drop]')?.dataset.drop ?? '')
+      }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) { setDropping(false); setDropAt('') } }}
+      onDrop={event => { if (!canUpload || !event.dataTransfer.files.length) return; event.preventDefault(); setDropping(false); upload([...event.dataTransfer.files], (event.target as Element).closest<HTMLElement>('.fx-content [data-drop]')?.dataset.drop) }}>
+      {dropping && <div className="fx-drop" aria-hidden="true"><Upload size={22} />Drop to upload to {dropAt ? baseName(dropAt) : folderName}</div>}
       <input ref={uploadInput} type="file" multiple hidden onChange={event => { upload([...event.target.files ?? []]); event.target.value = '' }} />
-      <div ref={wheelSideways} className="fx-tabs" role="tablist" aria-label="Folder tabs">
+      {!panel && <div ref={wheelSideways} className="fx-tabs" role="tablist" aria-label="Folder tabs">
         {tabs.map((item, at) => <div key={item.id} className="fx-tab" data-on={at === active || undefined}>
           <button type="button" role="tab" aria-selected={at === active} className="fx-tab-label" title={item.path} onClick={() => pickTab(at)}>{baseName(item.path)}</button>
           {tabs.length > 1 && <button type="button" className="fx-ib fx-tab-close" aria-label={`Close tab ${baseName(item.path)}`} onClick={() => closeTab(at)}><X size={12} strokeWidth={2.4} /></button>}
         </div>)}
         <button type="button" className="fx-ib fx-tab-new" aria-label="New tab" title="New tab" onClick={() => newTab()}><Plus size={15} /></button>
-      </div>
+      </div>}
 
       <div className="fx-navbar">
-        <button type="button" className="fx-ib" data-nav="back" aria-label="Previous folder" title="Previous folder (Alt+←)" disabled={!tab.back.length} onClick={back}><ChevronLeft size={16} /></button>
-        <button type="button" className="fx-ib" data-nav="fwd" aria-label="Next folder" title="Next folder (Alt+→)" disabled={!tab.fwd.length} onClick={fwd}><ChevronRight size={16} /></button>
-        <button type="button" className="fx-ib" aria-label="Parent folder" title="Parent folder (Backspace)" disabled={!parentOf(cwd)} onClick={up}><ArrowUp size={16} /></button>
-        <nav className="fx-path" aria-label="Path">
-          <ol>{crumbs(cwd).map((crumb, at, all) => <li key={crumb.path}>
+        <button type="button" className="fx-ib" data-nav="back" aria-label="Previous folder" title={`Previous folder (${keyLabel(BACK_KEY)})`} disabled={!tab.back.length} onClick={back}><ChevronLeft size={16} /></button>
+        <button type="button" className="fx-ib" data-nav="fwd" aria-label="Next folder" title={`Next folder (${keyLabel(FORWARD_KEY)})`} disabled={!tab.fwd.length} onClick={fwd}><ChevronRight size={16} /></button>
+        <button type="button" className="fx-ib" aria-label="Parent folder" title="Parent folder (Backspace)" disabled={!parentOf(cwd)} onClick={() => up()}><ArrowUp size={16} /></button>
+        <button type="button" className="fx-ib" aria-label="Refresh" title="Refresh" data-busy={!fresh || undefined} onClick={() => reload()}><RefreshCw size={14} /></button>
+        <nav className="fx-path" aria-label="Path" data-typing={typing !== null || undefined} onClick={event => { if (typing === null && !(event.target as Element).closest('button')) type(cwd) }}>
+          {typing !== null ? <PathBar start={typing} onOpen={openTyped} onClose={closeTyping} /> : <><ol>{crumbs(cwd).map((crumb, at, all) => <li key={crumb.path}>
             {at === all.length - 1 ? <span className="fx-crumb" aria-current="page">{crumb.label}</span>
-              : <button type="button" className="fx-crumb" onClick={() => go(crumb.path)}>{crumb.label}</button>}
+              : <button type="button" className="fx-crumb" data-drop={crumb.path} data-over={dropAt === crumb.path || undefined} onClick={() => go(crumb.path)}>{crumb.label}</button>}
           </li>)}</ol>
-          <button type="button" className="fx-ib fx-copy" aria-label="Copy folder path" title="Copy folder path" onClick={() => void copyPath(cwd)}><Copy size={14} /></button>
+          <button type="button" className="fx-ib fx-copy" data-nav="edit" aria-label="Type a path" title={`Type a path (${keyLabel('⌥D')})`} onClick={() => type(cwd)}><Pencil size={13} /></button>
+          <button type="button" className="fx-ib fx-copy" aria-label="Copy folder path" title="Copy folder path" onClick={() => void copyPath(cwd)}><Copy size={14} /></button></>}
         </nav>
-        <label className="fx-search">
+        <label className="fx-search" title={`Search (${keyLabel('⌘F')})`}>
           <Search size={14} aria-hidden="true" />
           <span className="fx-sr">Search files</span>
-          <input type="search" value={query} placeholder={`Search in ${folderName}`} onChange={event => setQuery(event.target.value)}
-            onKeyDown={event => { if (event.key === 'Escape' && query) { event.preventDefault(); event.stopPropagation(); setQuery(''); setSearch('') } if (event.key === 'Enter') setSearch(query.trim()) }} />
+          <input type="search" value={query} placeholder={`Search in ${folderName}`} spellCheck={false} autoComplete="off" onChange={event => { scrollRef.current = 0; setQuery(event.target.value) }}
+            onKeyDown={event => {
+              if (event.key === 'Escape' && query) { event.preventDefault(); event.stopPropagation(); setQuery(''); setSearch('') }
+              else if (event.key === 'ArrowDown' || event.key === 'Enter' && search === query.trim()) { event.preventDefault(); if (search === query.trim()) moveFocus(focused) }
+              else if (event.key === 'Enter') setSearch(query.trim())
+            }} />
         </label>
       </div>
 
@@ -537,35 +925,49 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
         {picked.length > 0 ? <>
           <span className="fx-selcount">{picked.length} selected</span>
           {plain(picked) && <button type="button" className="fx-tb fx-tb-primary" title={addLabel} onClick={() => addToMessage(picked)}><AtSign size={14} aria-hidden="true" /><span className="fx-tb-text">{addLabel}</span></button>}
-          {plain(picked) && <button type="button" className="fx-tb" onClick={() => download(picked)}><Download size={14} aria-hidden="true" /><span className="fx-tb-text">Download</span></button>}
+          {plain(picked) && <button type="button" className="fx-tb" title="Download" onClick={() => download(picked)}><Download size={14} aria-hidden="true" /><span className="fx-tb-text">Download</span></button>}
           {writable(picked) && <>
-            <button type="button" className="fx-tb" onClick={() => setPicker({ move: false, rows: picked })}><Copy size={14} aria-hidden="true" /><span className="fx-tb-text">Copy to…</span></button>
-            <button type="button" className="fx-tb" onClick={() => setPicker({ move: true, rows: picked })}><FolderInput size={14} aria-hidden="true" /><span className="fx-tb-text">Move to…</span></button>
-            <button type="button" className="fx-tb fx-tb-danger" title="Move to trash (Delete)" onClick={() => askTrash(picked)}><Trash2 size={14} aria-hidden="true" /><span className="fx-tb-text">Delete</span></button>
+            <button type="button" className="fx-tb" title="Copy to…" onClick={() => setPicker({ move: false, rows: picked })}><Copy size={14} aria-hidden="true" /><span className="fx-tb-text">Copy to…</span></button>
+            <button type="button" className="fx-tb" title="Move to…" onClick={() => setPicker({ move: true, rows: picked })}><FolderInput size={14} aria-hidden="true" /><span className="fx-tb-text">Move to…</span></button>
+            <button type="button" className="fx-tb fx-tb-danger" title="Move to trash (Delete)" onClick={() => askTrash(picked)}><Trash2 size={14} aria-hidden="true" /><span className="fx-tb-text">Move to trash</span></button>
           </>}
           <button type="button" className="fx-tb fx-tb-quiet" onClick={() => setSelected([])}>Clear</button>
         </> : !search ? <>
           {canUpload && <>
-            <button type="button" className="fx-tb" onClick={() => void newFolder()}><FolderPlus size={14} aria-hidden="true" />New folder</button>
-            <button type="button" className="fx-tb" title="Upload files to this folder. You can also drop files here." onClick={() => uploadInput.current?.click()}><Upload size={14} aria-hidden="true" />Upload</button>
+            <button type="button" className="fx-tb" title="New folder" onClick={() => void newFolder()}><FolderPlus size={14} aria-hidden="true" /><span className="fx-tb-text">New folder</span></button>
+            <button type="button" className="fx-tb" title="Upload files to this folder. You can also drop files here." onClick={() => uploadInput.current?.click()}><Upload size={14} aria-hidden="true" /><span className="fx-tb-text">Upload</span></button>
+            {clip && <button type="button" className="fx-tb" title={`${clip.move ? 'Move' : 'Copy'} ${plural(clip.paths.length)} here (${keyLabel('⌘V')})`} onClick={() => void paste()}><ClipboardPaste size={14} aria-hidden="true" /><span className="fx-tb-text">Paste {plural(clip.paths.length)}</span></button>}
           </>}
-          {!inSecret && <button type="button" className="fx-tb" title="Open a terminal in this folder, beside the chat" onClick={() => terminalHere(cwd)}><SquareTerminal size={14} aria-hidden="true" />Terminal here</button>}
-        </> : search ? <span className="fx-toolbar-note" role="status">{loadingList ? 'Searching…' : `${count}${truncated ? '+' : ''} ${count === 1 ? 'match' : 'matches'} in ${folderName} and its folders`}</span> : null}
+          {!inSecret && <button type="button" className="fx-tb" title="Open a terminal in this folder, beside the chat" onClick={() => terminalHere(cwd)}><SquareTerminal size={14} aria-hidden="true" /><span className="fx-tb-text">Terminal here</span></button>}
+        </> : <>
+          {cwd !== '~' && <div className="fx-scope" role="group" aria-label="Search in">
+            <button type="button" aria-pressed={!everywhere} title={cwd} onClick={() => setEverywhere(false)}>{folderName}</button>
+            <button type="button" aria-pressed={everywhere} onClick={() => setEverywhere(true)}>Home</button>
+          </div>}
+          <span className="fx-toolbar-note" role="status">{loadingList ? 'Searching…' : `${count}${truncated || timedOut ? '+' : ''} ${count === 1 ? 'match' : 'matches'}${cwd === '~' ? ' in Home and its folders' : ''}`}</span>
+        </>}
         </div>
         <div className="fx-tb-fixed">
-        <button type="button" className="fx-tb" aria-pressed={hidden} onClick={() => patch({ hidden: !hidden })}>Hidden files</button>
+        <button type="button" className="fx-tb" aria-pressed={hidden} title="Show hidden files" onClick={() => patch({ hidden: !hidden })}>{panel && <Eye size={14} aria-hidden="true" />}<span className="fx-tb-text">Hidden files</span></button>
         <button type="button" className="fx-tb" aria-pressed={secrets.on} title="Show folders that hold keys and tokens, read only, for 10 minutes" onClick={() => void switchSecrets(!secrets.on)}>
-          <Lock size={13} aria-hidden="true" />{secrets.on ? <>Secret folders <span className="fx-tb-time">{Math.max(1, Math.ceil(secretsLeft / 60))} min left</span></> : 'Show secret folders'}
+          <Lock size={13} aria-hidden="true" /><span className="fx-tb-text">{secrets.on ? 'Secret folders' : 'Show secret folders'}</span>{secrets.on && <span className="fx-tb-time">{Math.max(1, Math.ceil(secretsLeft / 60))} min left</span>}
         </button>
+        <button type="button" className="fx-tb fx-sort" aria-haspopup="menu" title="Sort and tile size" onClick={event => setMenu({ at: anchorOf(event), title: 'Sort and view', items: viewItems() })}><ArrowDownUp size={13} aria-hidden="true" /><span className="fx-tb-text">{sortLabel}</span></button>
         <div className="fx-viewswitch" role="group" aria-label="View">
           <button type="button" className="fx-ib" aria-label="List view" aria-pressed={view === 'list'} onClick={() => patch({ view: 'list' })}><List size={15} /></button>
           <button type="button" className="fx-ib" aria-label="Grid view" aria-pressed={view === 'grid'} onClick={() => patch({ view: 'grid' })}><LayoutGrid size={15} /></button>
         </div>
+        {onSplit && <button type="button" className="fx-tb" title="Show this folder in a panel beside the chat" onClick={() => onSplit(cwd)}><Columns2 size={14} aria-hidden="true" />Beside chat</button>}
+        {panel && <button type="button" className="fx-tb fx-full" aria-label="Open full screen" title="Open this folder on the Files screen" onClick={() => panel.onFullScreen(cwd)}><FolderOpen size={14} aria-hidden="true" /><span className="fx-tb-text">Full screen</span></button>}
         </div>
       </div>
 
       <div className="fx-body">
-        <div className="fx-content" ref={listRef} onKeyDown={onListKey} aria-busy={loadingList || undefined}>
+        <div className="fx-content" ref={listRef} onKeyDown={onListKey} aria-busy={loadingList || undefined} onClick={onListClick} onDoubleClick={onListDouble}
+          onContextMenu={event => { if (!(event.target as Element).closest('.fx-rename, .fx-head')) openMenu(event, rowOf(event.target)) }}
+          onFocus={event => { const path = (event.target as HTMLElement).dataset.path; if (path) setFocusPath(path) }}
+          onMouseDown={event => { if (event.shiftKey && rowOf(event.target)) event.preventDefault() }}
+          onDragStart={onDragStart} tabIndex={shownRows.length ? undefined : -1}>
           {failed ? <div className="fx-empty" role="alert">
               <p>{failed}</p>
               <div className="fx-empty-actions">
@@ -573,57 +975,29 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
                 {cwd !== '~' && <button type="button" className="fx-tb" onClick={() => go('~')}>Go to Home</button>}
               </div>
             </div>
-          : view === 'list' ? <div role="grid" aria-label={search ? `Search results in ${folderName}` : `Contents of ${folderName}`} aria-multiselectable="true" aria-rowcount={shownRows.length + 1} className="fx-list">
+          : view === 'list' ? <div role="grid" aria-label={search ? `Search results in ${searchedIn}` : `Contents of ${folderName}`} aria-multiselectable="true" aria-rowcount={shownRows.length + 1} className="fx-list">
               <div role="row" className="fx-row fx-head">
-                <span role="columnheader" className="fx-c-check"><span className="fx-sr">Select</span></span>
+                <span role="columnheader" className="fx-c-check"><input type="checkbox" aria-label="Select all" checked={allChosen} disabled={!shownRows.length} ref={node => { if (node) node.indeterminate = chosen.size > 0 && !allChosen }} onChange={() => setSelected(allChosen ? [] : shownRows.map(row => row.full))} /></span>
                 {head('name', 'Name', 'fx-c-name')}
                 {head('modified', 'Modified', 'fx-c-mod')}
                 {head('size', 'Size', 'fx-c-size')}
                 {head('kind', 'Kind', 'fx-c-kind')}
                 <span role="columnheader" className="fx-c-more"><span className="fx-sr">Options</span></span>
               </div>
-              {shownRows.map(row => {
-                const on = selected.includes(row.full)
-                return <div key={row.full} role="row" data-path={row.full} aria-selected={on} tabIndex={row.full === focused ? 0 : -1}
-                  className={`fx-row${on ? ' selected' : ''}${row.hidden || row.secret ? ' dim' : ''}`}
-                  onFocus={event => { if (event.target === event.currentTarget) setFocusPath(row.full) }}
-                  onClick={() => { setFocusPath(row.full); activate(row) }} onDoubleClick={() => { if (!row.dir) openFull(row) }} onContextMenu={event => openMenu(event, row)}>
-                  <span role="gridcell" className="fx-c-check"><input type="checkbox" tabIndex={-1} aria-label={`Select ${row.name}`} checked={on} onClick={event => event.stopPropagation()} onChange={() => toggleSelect(row)} /></span>
-                  <span role="gridcell" className="fx-c-name">
-                    <EntryIcon entry={row} size={18} />
-                    {renaming === row.full ? <RenameBox name={row.name} onDone={name => { if (name === null) { setRenaming(''); moveFocus(row.full, false) } else void rename(row, name) }} />
-                      : <span className="fx-name-text"><span className="fx-name">{row.name}</span>{row.where && <span className="fx-where">{row.where}</span>}</span>}
-                    {row.secret && <Lock size={12} className="fx-secret" aria-label="Secret folder, read only" />}
-                    {row.git && <span className="fx-git" title={gitText(row.git)} aria-label={gitText(row.git)}>{row.git}</span>}
-                  </span>
-                  <span role="gridcell" className="fx-c-mod">{formatModified(row.modified)}</span>
-                  <span role="gridcell" className="fx-c-size">{row.dir ? '—' : formatSize(row.size)}</span>
-                  <span role="gridcell" className="fx-c-kind">{kindLabel(row)}</span>
-                  <span role="gridcell" className="fx-c-more"><button type="button" data-cell tabIndex={-1} className="fx-ib" aria-label={`Options for ${row.name}`} title="Options" onClick={event => openMenu(event, row)}><MoreHorizontal size={15} /></button></span>
-                </div>
-              })}
+              {blocks.map((rows, at) => <div key={at} role="rowgroup" className="fx-block" style={{ '--lines': rows.length } as CSSProperties}>{rows.map(row => <ListRow key={row.full} {...rowProps(row)} zone={zone} />)}</div>)}
+              {shown < shownRows.length && <div ref={moreRef} className="fx-more" />}
               {loadingList && !shownRows.length && <SkeletonRows count={8} label="Loading files" className="fx-skeleton" icon={18} meta={false} />}
               {!loadingList && !shownRows.length && <div className="fx-empty">{emptyText}</div>}
             </div>
-          : <div className="fx-grid" role="listbox" aria-label={search ? `Search results in ${folderName}` : `Contents of ${folderName}`} aria-multiselectable="true">
-              {shownRows.map(row => {
-                const on = selected.includes(row.full)
-                const thumb = shapeOf(row) === 'image' && (row.size ?? 0) < 8 * 1024 * 1024 && !row.secret
-                return <div key={row.full} role="option" data-path={row.full} aria-selected={on} tabIndex={row.full === focused ? 0 : -1} title={row.where ? `${row.where}/${row.name}` : row.name}
-                  className={`fx-tile${on ? ' selected' : ''}${row.hidden || row.secret ? ' dim' : ''}`}
-                  onFocus={event => { if (event.target === event.currentTarget) setFocusPath(row.full) }}
-                  onClick={() => { setFocusPath(row.full); activate(row) }} onDoubleClick={() => { if (!row.dir) openFull(row) }} onContextMenu={event => openMenu(event, row)}>
-                  {thumb ? <img className="fx-thumb" src={filesUrl.raw(row.full)} alt="" loading="lazy" /> : <EntryIcon entry={row} size={40} />}
-                  {renaming === row.full ? <RenameBox name={row.name} onDone={name => { if (name === null) { setRenaming(''); moveFocus(row.full, false) } else void rename(row, name) }} />
-                    : <span className="fx-tile-name">{row.git && <span className="fx-git" aria-label={gitText(row.git)}>{row.git}</span>}<span>{row.name}</span></span>}
-                </div>
-              })}
+          : <div className="fx-grid" data-size={stored.tile ?? 'm'} role="listbox" aria-label={search ? `Search results in ${searchedIn}` : `Contents of ${folderName}`} aria-multiselectable="true">
+              {blocks.map((rows, at) => <div key={at} role="presentation" className="fx-block" style={{ '--lines': Math.ceil(rows.length / columns) } as CSSProperties}>{rows.map(row => <Tile key={row.full} {...rowProps(row)} size={stored.tile ?? 'm'} />)}</div>)}
+              {shown < shownRows.length && <div ref={moreRef} className="fx-more" />}
               {loadingList && !shownRows.length && <SkeletonRows count={8} label="Loading files" className="fx-skeleton" icon={18} meta={false} />}
               {!loadingList && !shownRows.length && <div className="fx-empty">{emptyText}</div>}
             </div>}
         </div>
 
-        <aside className="fx-details" aria-label="Details">
+        <aside className="fx-details" aria-label="Details" data-empty={!picked.length || undefined}>
           {one ? <Details row={one} detail={shownDetail} onOpen={() => openFull(one)} onCopy={() => void copyPath(one.full)} add={plain([one]) ? { label: addLabel, run: () => addToMessage([one]) } : undefined} />
             : picked.length > 1 ? <div className="fx-details-head">
                 <h2>{picked.length} items selected</h2>
@@ -642,35 +1016,24 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
       <footer className="fx-status">
         <span>{loadingList ? 'Loading…' : `${count}${truncated ? '+' : ''} ${count === 1 ? 'item' : 'items'}`}</span>
         {picked.length > 0 && <span>{picked.length} selected · {formatSize(totalSize)}</span>}
-        {truncated && <span>{search ? 'Showing the first 500 matches.' : 'Showing the first items only.'}</span>}
+        {truncated && <span>{search ? 'Showing the best 500 matches.' : 'Showing the first items only.'}</span>}
+        {unsearched && <span role="status">{unsearched}</span>}
+        {timedOut && <span>The search stopped after 5 seconds. Some folders were not searched.</span>}
         <span className="fx-spacer" />
         {inSecret && <span>Read only</span>}
       </footer>
     </div>
-    {toast && <div className="toast app-toast fx-toast" role="status">{toast}</div>}
-    <ImageViewer image={full?.media ?? null} close={() => setFull(null)} />
-    <TextViewer file={full?.text ?? null} close={() => setFull(null)} />
-    <OfficeViewer file={full?.office ?? null} close={() => setFull(null)} />
+    <FileToast message={toast} className="fx-toast" onDone={hush} />
+    <ImageViewer image={full?.media ?? null} close={closeFull} items={galleryMedia} onSelect={media => setFull({ media, path: gallery.find(item => item.media.url === media.url)?.path })}
+      onAdd={pane && fullRow && plain([fullRow]) ? { label: addLabel, run: () => { setFull(null); addToMessage([fullRow]) } } : undefined} />
+    <TextViewer file={full?.text ?? null} close={closeFull} />
+    <OfficeViewer file={full?.office ?? null} close={closeFull} />
     <UploadPanel />
-    {/* eslint-disable-next-line react-hooks/refs -- menuItems only stores event handlers; their focus and reveal refs are accessed after a user action. */}
-    {menu && <ItemMenu at={menu.at} title={menu.row.name} items={menuItems(menu.row)} onClose={() => setMenu(null)} />}
+    {menu && <ItemMenu at={menu.at} title={menu.title} items={menu.items} onClose={() => setMenu(null)} />}
     {trash && <TrashConfirm names={trash.map(row => row.name)} onCancel={() => setTrash(null)} onConfirm={() => toTrash(trash)} />}
     {zip && <ZipConfirm api={api} paths={zip} onClose={() => setZip(null)} />}
-    {picker && <FolderPicker api={api} move={picker.move} names={picker.rows.map(row => row.name)} start={cwd} sources={picker.rows.map(row => row.full)} onCancel={() => setPicker(null)} onPick={folder => transfer(picker.move, picker.rows, folder)} />}
+    {picker && <FolderPicker api={api} move={picker.move} names={picker.rows.map(row => row.name)} start={cwd} sources={picker.rows.map(row => row.full)} onCancel={() => setPicker(null)} onPick={folder => transfer(picker.move, picker.rows.map(row => row.full), folder)} />}
   </section>
-}
-
-/** The name field for an inline rename. Enter or leaving the field keeps the name; Esc cancels. The stem is selected first. */
-function RenameBox({ name, onDone }: { name: string; onDone: (name: string | null) => void }) {
-  const [value, setValue] = useState(name)
-  const done = useRef(false)
-  const finish = (next: string | null) => { if (!done.current) { done.current = true; onDone(next) } }
-  return <input className="fx-rename" aria-label={`New name for ${name}`} value={value} autoFocus spellCheck={false}
-    onFocus={event => { const dot = name.lastIndexOf('.'); event.target.setSelectionRange(0, dot > 0 ? dot : name.length) }}
-    onClick={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()}
-    onChange={event => setValue(event.target.value)}
-    onKeyDown={event => { event.stopPropagation(); if (event.key === 'Enter') { event.preventDefault(); finish(value) } else if (event.key === 'Escape') { event.preventDefault(); finish(null) } }}
-    onBlur={() => finish(value)} />
 }
 
 const NO_PREVIEW: Record<string, string> = {
@@ -702,7 +1065,7 @@ function Details({ row, detail, onOpen, onCopy, add }: { row: Row; detail: { sta
             : <p className="fx-preview-note">This file is empty.</p>}
           {preview.truncated && <p className="fx-preview-note">The preview shows the start of the file.</p>}
         </div>
-      : image ? <div className="fx-preview fx-image"><img src={preview.url} alt={`Preview of ${row.name}`} /></div>
+      : image ? <button type="button" className="fx-preview fx-image fx-zoom" title="Open in full view" disabled={!canFull} onClick={onOpen}><SourceImage key={pictureSources(row.full, row)[0]} sources={pictureSources(row.full, row)} alt={`Preview of ${row.name}`} /></button>
       : media?.kind === 'video' ? <div className="fx-preview fx-image"><video src={media.url} controls preload="metadata" aria-label={`Preview of ${row.name}`} /></div>
       : media?.kind === 'audio' ? <div className="fx-preview fx-audio"><audio src={media.url} controls preload="metadata" aria-label={`Preview of ${row.name}`} /></div>
       : media ? <div className="fx-preview fx-preview-note">PDF file. Open it in full view to read it.</div>

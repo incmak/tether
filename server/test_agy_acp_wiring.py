@@ -1,5 +1,6 @@
 """Focused unit & integration tests for B1363 stage 2: wiring agy_acp_host into opt-in Antigravity ACP tabs."""
 import unittest_isolated  # noqa: F401
+import contextlib
 import io
 import json
 import os
@@ -104,6 +105,7 @@ class _FakeHostServer:
         self.pending = []
         self.config_options = json.loads(json.dumps(CONFIG_OPTIONS))
         self.received = []
+        self.lose_prompt_reply = False  # take the prompt, then drop the connection without an answer
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.bind(str(self.socket_path))
@@ -163,6 +165,8 @@ class _FakeHostServer:
                     op = req['op']
                     if op in ('hello', 'snapshot'):
                         reply = {'id': rid, 'ok': True, 'result': self.snapshot()}
+                    elif op == 'prompt' and self.lose_prompt_reply:
+                        break
                     elif op == 'prompt':
                         if self.state != 'idle':
                             reply = {'id': rid, 'ok': False, 'code': 'busy', 'error': 'Antigravity is working.'}
@@ -490,8 +494,9 @@ class FullAutoAndCliTests(unittest.TestCase):
         self.assertEqual(body['channel'], 'acp')
         default_body = agent_tab_cli.arguments(['start', '--agent', 'antigravity', 'Check status'])
         self.assertNotIn('channel', default_body)
+        self.assertEqual(agent_tab_cli.arguments(['start', '--agent', 'claude', '--channel', 'acp', 'Hi'])['channel'], 'acp')
         with self.assertRaises(ValueError):
-            agent_tab_cli.arguments(['start', '--agent', 'claude', '--channel', 'acp', 'Check status'])
+            agent_tab_cli.arguments(['start', '--agent', 'codex', '--channel', 'acp', 'Check status'])
 
     def test_test_mark_separates_acp_from_tui(self):
         acp_mark = agent_tabs._test_mark({'agent': 'antigravity', 'channel': 'acp'}, {})
@@ -582,7 +587,7 @@ class ScreenWriteRefusalAndSocketDispatchTests(unittest.TestCase):
         self.assertEqual(self.host.received[-1]['turn'], 'turn-1')
 
         # Model, effort, mode
-        m_opts = model_picker.options(self.entry, run=tmux_run)
+        m_opts = model_picker.listed_options(self.entry)
         self.assertEqual([m['id'] for m in m_opts['models']], ['gemini-4-neon', 'gemini-4-carbon'])
         self.assertEqual(m_opts['current_effort'], 'high')
         applied = model_picker.apply(self.entry, 'gemini-4-carbon', run=tmux_run, label='Gemini 4 Carbon')
@@ -956,6 +961,28 @@ class ServerHttpRouteTests(unittest.TestCase):
         self.assertTrue(payload['accepted'])
         self.assertEqual(self.host.received[-1]['option_id'], 'allow')
 
+    def test_a_prompt_whose_host_reply_is_lost_is_not_sent_again_by_a_replay(self):
+        """B1660: the host has the prompt, so the op_id stays claimed. A prompt the host refused can go again."""
+        server.write_auth.reset_state()
+        self.addCleanup(server.write_auth.reset_state)
+        for case, sends in (('lost', 1), ('busy', 2)):
+            with self.subTest(case=case), contextlib.redirect_stderr(io.StringIO()):
+                self.host.received.clear()
+                self.host.lose_prompt_reply = case == 'lost'
+                self.host.state = 'idle' if case == 'lost' else 'working'
+                body = {'session': '%42', 'thread': self.host.session_id, 'message': 'run check',
+                        'op_id': f'op-b1660-{case}'}
+                first, again = (self._post('/mobile/api/message', body) for _ in range(2))
+                self.assertEqual(sum(r['op'] == 'prompt' for r in self.host.received), sends)
+                self.assertEqual((first[0], again[0]), (503, 503))
+                if case == 'lost':
+                    self.assertEqual(first[1]['error'], terminal_input.DeliveryUncertain.HOST_MESSAGE)
+                    self.assertEqual(first[1]['code'], 'delivery-unconfirmed')
+                    self.assertEqual(again[1], {**first[1], 'replayed': True})
+                else:
+                    self.assertNotIn('code', first[1])
+                    self.assertNotIn('replayed', again[1])
+
     def test_acp_ask_answer_route_and_key_refusal(self):
         self.host.pending = [{
             'kind': 'elicitation', 'approval_id': 'b' * 32, 'request_id': 'q-5', 'tool_call_id': 'tc-q',
@@ -988,7 +1015,7 @@ class ServerHttpRouteTests(unittest.TestCase):
             'session': '%42', 'thread': self.host.session_id, 'key': 'Enter',
         })
         self.assertEqual(status, 409)
-        self.assertIn('ACP', payload['error'])
+        self.assertIn('direct connection', payload['error'])
 
         # Mode switch via /mobile/api/mode goes to host socket
         status, payload = self._post('/mobile/api/mode', {
@@ -1409,7 +1436,7 @@ class ReviewR1RegressionTests(unittest.TestCase):
         server_budget = agy_acp.START_READY_TIMEOUT + agy_acp.START_PROMPT_TIMEOUT
         self.assertLess(server_budget, 30.0)
         cli_src = (Path(__file__).resolve().parent / 'agent_tab_cli.py').read_text(encoding='utf-8')
-        self.assertIn("body.get('channel') == 'acp'", cli_src)
+        self.assertIn("60 if body['action'] in ('send', 'start')", cli_src)
 
         # Simulate a late host that becomes ready AFTER wait_ready's deadline: must close pane and never send prompt.
         work = self.rdir / 'work'
@@ -1538,7 +1565,7 @@ class ReviewR2RegressionTests(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         task_needs = (root / 'ui' / 'src' / 'TaskNeeds.tsx').read_text(encoding='utf-8')
         self.assertIn('key={requestKey}', task_needs)
-        self.assertIn('onPointerDown={() => beginPress(rendered)}', task_needs)
+        self.assertIn('onPointerDown={event => beginPress(event.currentTarget, rendered)}', task_needs)
         legacy_js = (root / 'server' / 'app.js').read_text(encoding='utf-8')
         self.assertIn('value.menu_verified || null', legacy_js)
         self.assertNotIn('revision: list.dataset.revision', legacy_js)
@@ -1589,7 +1616,7 @@ class ReviewR2RegressionTests(unittest.TestCase):
         self.assertIn('${pane.agent}:acp:${pane.id}:${thread', model_opts)
         picker = (root / 'ui' / 'src' / 'ModelPicker.tsx').read_text(encoding='utf-8')
         self.assertIn('modelCacheKey(pane, thread)', picker)
-        self.assertIn("pane.agent_channel === 'acp'", picker)
+        self.assertIn("pane.agent_channel !== 'acp'", model_opts)  # an ACP list never needs the terminal
 
     def test_r2_20_partial_model_effort_failure_raises_with_applied_and_failed_details(self):
         host = _FakeHostServer(self.rdir, pane='%42', instance='2' * 32)

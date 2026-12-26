@@ -1,7 +1,9 @@
 import unittest_isolated  # noqa: F401
 import io
+import itertools
 import json
 from pathlib import Path
+import re
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -159,14 +161,14 @@ class AntigravityModeSwitchingTests(unittest.TestCase):
                          "Unknown Antigravity mode 'turbo'.")
         with self.assertRaises(RuntimeError) as caught:
             footer.set_antigravity_mode(lambda: footer.antigravity_mode_screen(unknown), lambda: None, 'plan', sleep=lambda _: None)
-        self.assertIn('Antigravity CLI 1.5.28', str(caught.exception))
+        self.assertIn('Antigravity CLI 1.6.4', str(caught.exception))
 
-        # Panel open is not an idle composer: must refuse naming 1.5.28.
+        # Panel open is not a verified mode screen: must refuse naming the checked version.
         panel = (FIXTURES / 'panels' / 'context.txt').read_text(encoding='utf-8')
         self.assertFalse(footer.antigravity_mode_screen(panel)['observed'])
         with self.assertRaises(RuntimeError) as caught2:
             footer.set_antigravity_mode(lambda: footer.antigravity_mode_screen(panel), lambda: None, 'plan', sleep=lambda _: None)
-        self.assertIn('Antigravity CLI 1.5.28', str(caught2.exception))
+        self.assertIn('Antigravity CLI 1.6.4', str(caught2.exception))
 
     def test_set_antigravity_mode_cycles_with_btab(self):
         order = ['auto', 'plan', 'default', 'accept-edits']
@@ -186,6 +188,124 @@ class AntigravityModeSwitchingTests(unittest.TestCase):
         self.assertEqual(footer.set_antigravity_mode(read, press, 'accept-edits', sleep=lambda _: None),
                          {'mode': 'accept-edits'})
         self.assertEqual(state['presses'], 3)
+
+    def frame(self, name):
+        return (FIXTURES.parent / 'antigravity_1.6.3_modes' / f'{name}.ansi').read_text(encoding='utf-8')
+
+    def ring(self, frames, target, idx=0):
+        """Switch over captured screens in agy's order. Returns the error or None, the presses and the last screen."""
+        state = {'idx': idx, 'presses': 0}
+
+        def press():
+            state['presses'] += 1
+            state['idx'] = (state['idx'] + 1) % len(frames)
+
+        error = None
+        try:
+            footer.set_antigravity_mode(lambda: footer.antigravity_mode_screen(frames[state['idx']]), press, target,
+                                        sleep=lambda _: None)
+        except RuntimeError as caught:
+            error = str(caught)
+        return error, state['presses'], state['idx']
+
+    def test_narrow_pane_reads_the_mode_from_the_hint(self):
+        for name, mode in (('idle_auto_50', 'auto'), ('idle_plan_50', 'plan'), ('idle_default_50', 'default'),
+                           ('idle_accept_edits_50', 'accept-edits'), ('idle_auto_36', 'auto'), ('idle_plan_36', 'plan'),
+                           ('idle_accept_edits_36', 'accept-edits'), ('working_auto_50', 'auto'),
+                           ('working_plan_50', 'plan'), ('working_default_50', 'default'),
+                           ('working_accept_edits_50', 'accept-edits')):
+            with self.subTest(name=name):
+                self.assertEqual(footer.antigravity_mode_screen(self.frame(name)), {'observed': True, 'mode': mode})
+        hidden = {'observed': False, 'mode': '', 'composer': True}
+        for name in ('idle_default_36', 'starting_120'):
+            self.assertEqual(footer.antigravity_mode_screen(self.frame(name)), hidden, name)
+        # The same words typed as a draft are not the hint: only agy's grey text counts.
+        typed = re.sub(r'\x1b\[90m(?=Plan mode: )', '', self.frame('idle_plan_36'))
+        self.assertNotEqual(typed, self.frame('idle_plan_36'))
+        self.assertEqual(footer.antigravity_mode_screen(typed), hidden)
+
+    def test_status_that_fills_the_pane_under_a_draft(self):
+        for width in (35, 36):
+            with self.subTest(width=width):
+                screen = self.frame(f'draft_accept_edits_{width}')
+                self.assertEqual(footer.antigravity_mode_screen(screen), {'observed': True, 'mode': 'accept-edits'})
+                self.assertIs(terminal.antigravity_screen_working(terminal.ANSI_SGR.sub('', screen)), False)
+                rows = [row.rstrip() for row in terminal.ANSI_SGR.sub('', screen).splitlines() if row.strip()]
+                self.assertIsNotNone(terminal._antigravity_composer(rows))
+                # Not a known status, or not at the edge of the pane.
+                for last in (rows[-1].replace('Neon', 'Nope'), rows[-1].strip()[:-1], ' ' + rows[-1].strip() + ' x'):
+                    self.assertIsNone(terminal._antigravity_composer([*rows[:-1], last]))
+
+    def test_narrow_pane_reaches_every_mode_or_stays(self):
+        modes = ('auto', 'plan', 'default', 'accept-edits')
+        for width in (50, 36):
+            frames = [self.frame(f"idle_{mode.replace('-', '_')}_{width}") for mode in modes]
+            for start, target in itertools.product(range(4), range(4)):
+                with self.subTest(width=width, start=modes[start], target=modes[target]):
+                    error, presses, end = self.ring(frames, modes[target], start)
+                    if width == 36 and start == 2:  # An empty box proves no mode, so no key goes out.
+                        self.assertIn('did not change it', error)
+                        self.assertEqual((presses, end), (0, start))
+                    elif width == 36 and target == 2:
+                        self.assertIn('cannot see default mode in this pane', error)
+                        self.assertIn(f'The mode is still {modes[start]}.', error)
+                        self.assertEqual((presses, end), (4, start))
+                    else:
+                        self.assertEqual((error, presses, end), (None, (target - start) % 4, target))
+
+    def test_mode_missing_from_the_ring_ends_on_the_first_mode(self):
+        frames = [self.frame(f'idle_{mode}_50') for mode in ('default', 'accept_edits', 'plan')]
+        error, presses, end = self.ring(frames, 'auto')
+        self.assertEqual((presses, end), (3, 0))
+        self.assertIn('Modes found: default, accept-edits, plan. The mode is still default.', error)
+        error, presses, _ = self.ring(frames[:1], 'plan')
+        self.assertIn('did not react to Shift+Tab. The mode is still default.', error)
+
+    def test_unreadable_screen_after_a_key_says_that_the_mode_may_have_changed(self):
+        panel = (FIXTURES / 'panels' / 'context.txt').read_text(encoding='utf-8')
+        error, presses, _ = self.ring([self.frame('idle_plan_50'), panel], 'auto')
+        self.assertEqual(presses, 1)
+        self.assertIn('the mode may have changed', error)
+
+    def test_new_session_is_ready_on_auto_or_a_steady_mode(self):
+        def wait(screens):
+            """screens: (second it appears, mode). Returns the second at which the wait ends."""
+            clock = [0]
+            footer.wait_antigravity_modes(
+                lambda: {'mode': [mode for at, mode in screens if at <= clock[0]][-1]},
+                sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds), now=lambda: clock[0])
+            return clock[0]
+        self.assertAlmostEqual(wait([(0, ''), (.5, 'default'), (2, 'auto')]), 2, delta=.2)
+        self.assertAlmostEqual(wait([(0, ''), (1, 'plan')]), 4, delta=.4)
+        self.assertAlmostEqual(wait([(0, '')]), 8, delta=.2)
+
+    def test_footer_that_tether_does_not_know_gets_no_key(self):
+        screen = self.frame('idle_default_50')
+        self.assertEqual(screen.count('Gemini Neon · medium'), 1)
+        for status in ('auto · Gemini Neon · max', 'Press Tab to confirm'):
+            with self.subTest(status=status):
+                unknown = screen.replace('Gemini Neon · medium', status)
+                self.assertEqual(footer.antigravity_mode_screen(unknown), {'observed': False, 'mode': ''})
+                self.assertEqual(self.ring([unknown], 'plan')[1], 0)
+                error, presses, _ = self.ring([self.frame('idle_plan_50'), unknown], 'auto')
+                self.assertEqual(presses, 1)
+                self.assertIn('the mode may have changed', error)
+
+    def test_mode_with_an_unknown_name_is_the_reason_of_the_refusal(self):
+        turbo = self.frame('idle_default_50').replace('Gemini Neon · medium', 'turbo · Gemini Neon · medium')
+        error, presses, end = self.ring([self.frame('idle_plan_50'), turbo], 'auto')
+        self.assertIn("Unknown Antigravity mode 'turbo'. The mode is still plan.", error)
+        self.assertEqual((presses, end), (2, 0))
+
+    def test_only_a_new_process_is_waited_for(self):
+        for age, waits in ((2, 1), (60, 0)):
+            with self.subTest(age=age), patch.object(footer, 'wait_antigravity_modes') as wait, \
+                    patch.object(server.procinfo, 'start_ms', return_value=(server.time.time() - age) * 1000):
+                server._wait_new_agy_modes({'process_start': '1'})
+                self.assertEqual(wait.call_count, waits)
+        with patch.object(footer, 'wait_antigravity_modes') as wait:
+            server._wait_new_agy_modes({})
+            wait.assert_not_called()
 
     def test_api_mode_route_supports_antigravity(self):
         entry = {'id': '%45', 'agent': 'antigravity', 'owner_pid': 45, 'writable': True, 'thread': 't1'}

@@ -23,13 +23,11 @@ import review_links
 import review_scope
 import sleep_state
 import terminal_input
+import worktrees
+from model_catalog import CLAUDE_MODELS, EFFORTS
 from terminal_input import PROFILE_NAME, UUID, antigravity_command, new_window_after
 
 
-CLAUDE_MODELS = [('fable', 'Fable'), ('opus', 'Opus'), ('sonnet', 'Sonnet'), ('haiku', 'Haiku'),
-                 ('claude-fable-5-2', 'Fable 5.2'), ('claude-opus-5-5', 'Opus 5.5'), ('claude-sonnet-5-5', 'Sonnet 5.5'),
-                 ('claude-haiku-5-5', 'Haiku 5.5')]
-EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 # A reviewer tab with no effort of its own starts at high (Mak, 2026-12-09: high for bug fixes and all reviews).
 REVIEW_EFFORT = 'high'
 
@@ -221,8 +219,12 @@ def validate(body, entries, models=None):
     if channel is not None:
         if channel not in ('tui', 'acp'):
             raise ValueError('Choose tui or acp for channel.')
-        if channel == 'acp' and agent != 'antigravity':
-            raise ValueError('The acp channel is only supported for Antigravity.')
+        if channel == 'acp' and agent == 'codex':
+            raise ValueError('The acp channel is only supported for Claude and Antigravity.')
+        if channel == 'acp' and agent == 'claude':
+            import claude_acp
+            if why := claude_acp.refusal():
+                raise ValueError(why)
     _check_effort(agent, body.get('model'), body.get('effort'))
     review = normalize_review(body.get('review', False))
     if 'signin' in body:
@@ -438,23 +440,28 @@ def _check_profile(profile):
 
 
 def agy_full_auto():
-    """Settings › Agents › Antigravity full auto (synced pref agyFullAuto). It guards a permission bypass, so it fails
-    closed: only a missing store or a missing key means on (the default). A broken store, or a saved value that is not
-    true ('false', 0, null), keeps Auto mode. It reads the raw value: load() drops a non-bool value, which then looks
-    unset and so on (B1404)."""
-    import prefs_sync
-    try:
-        prefs = prefs_sync.raw_prefs()
-        return 'agyFullAuto' not in prefs or prefs['agyFullAuto'] is True
-    except (OSError, ValueError, RuntimeError):
-        return False
+    """Settings › Agents › Antigravity full auto (synced pref agyFullAuto), fail-closed (B1404)."""
+    return antigravity_provider.full_auto_enabled()
+
+
+def write_pictures(agent, message):
+    """The file with the uploaded pictures of a new Codex task, or None. Codex keeps a path in its first prompt as plain
+    text, so --image must attach the picture (B1695). The path also stays in the text: it shows which picture is meant.
+    A deleted picture stays a path, and so does one in a folder with a comma, which Codex takes as two pictures.
+    message: only the task, because the turns of another chat can hold pictures too."""
+    if agent != 'codex':
+        return None
+    found = dict.fromkeys(re.findall(rf'(?<!\S){terminal_input._uploaded_image()}(?=\s|$)', message))
+    pictures = [picture for picture in found if ',' not in picture and os.path.isfile(picture)]
+    return write_prompt(','.join(pictures)) if pictures else None
 
 
 def launch_command(entry, agent, path, name, *, context=False, profile=None, model=None, effort=None, credential=None,
                    agent_started=False, hooks_dir=None, agy_settings=None, agy_home=None, agy_mode=None,
-                   agy_binary=None):
+                   agy_binary=None, pictures=None):
     """agent_started: an agent or a review opened this tab. Codex then hides its rate-limit model nudge, which nobody
-    would answer (B1214). tether-codex adds the same flag on a resume in this pane (project_launch.agent_started_tab)."""
+    would answer (B1214). tether-codex adds the same flag on a resume in this pane (project_launch.agent_started_tab).
+    pictures: the file from write_pictures."""
     if credential is not None and agent in ('claude', 'codex'):
         raise ValueError('Choose a supported Antigravity credential.')
     if agent == 'claude':
@@ -472,8 +479,11 @@ def launch_command(entry, agent, path, name, *, context=False, profile=None, mod
             command += f' -c {shlex.quote("model_reasoning_effort=" + effort)}'
         if agent_started:
             command += ' -c notice.hide_rate_limit_model_nudge=true'
+        if pictures is not None:
+            # Codex splits the value at commas. The "=" is needed: "--image FILE" would take the prompt as a picture too.
+            command += f' --image="$(cat {shlex.quote(str(pictures))})"'
     elif agent == 'antigravity':
-        command = antigravity_command(credential, mode=agy_mode, full_auto=agent_started and agy_full_auto(),
+        command = antigravity_command(credential, mode=agy_mode, full_auto=agy_full_auto(),
                                       hooks_dir=hooks_dir, extra_settings=agy_settings, home=agy_home,
                                       agy_binary=agy_binary)
         if model is not None:
@@ -487,7 +497,8 @@ def launch_command(entry, agent, path, name, *, context=False, profile=None, mod
 
 
 def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=None, worktree=None, owner=None, group=None,
-          name=None, by_user=False, detached=False, entries=None, worktree_handle=None, deadline=None):
+          name=None, by_user=False, detached=False, entries=None, worktree_handle=None, deadline=None,
+          launch_info=None):
     """recent: returns source messages when context or a new reviewer needs them. name: the tab name (auto_stacks.py).
     group: None = the source tab's group; "" = Unstacked; a group id = that group (set before the launch command).
     by_user marks the tab as user-placed so auto stacks leave it alone."""
@@ -509,16 +520,16 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
                    or (agent == 'antigravity' and credential == antigravity_provider.VERTEX)):
         raise ValueError('Vertex AI test tabs cannot join review links.')
     _check_launch_model(agent, body.get('model'), credential, entries=entries, run=run)
-    acp = agent == 'antigravity' and body.get('channel') == 'acp'
+    acp = agent in ('claude', 'antigravity') and body.get('channel') == 'acp'
     if acp:
         import agy_acp
         if credential not in (None, antigravity_provider.VERTEX):
             raise ValueError(agy_acp.UNSUPPORTED_CREDENTIAL)
-        agy_acp.require_trusted(folder, credential=credential)
+        agy_acp.require_trusted(folder, credential=credential, agent=agent)
         start_deadline = (deadline if deadline is not None
                           else time.monotonic() + agy_acp.START_READY_TIMEOUT + agy_acp.START_PROMPT_TIMEOUT)
         if start_deadline - time.monotonic() <= 0:
-            raise agy_acp.HostError('Antigravity ACP start timed out before launching the host.')
+            raise agy_acp.HostError(f'{agy_acp.start_name(agent)} start timed out before launching the host.')
     role = ROLES.get(body.get('role'))
     name = (name if name else body['name'].strip() if 'name' in body else
             f'{role[0]}: {source_title(entry)}'[:40] if role else
@@ -561,30 +572,38 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
     if acp:
         import agy_acp
         start_head = review_scope.head(folder) if review == 'source' else None
-        agent_started = owner is not None or review == 'new'
         agy_acp.record_project_revision(pane, run=run)
+        acp_full_auto, fallback_notice = False, None  # Claude starts in the mode its own settings give, as in a terminal
+        if agent == 'antigravity':
+            want_full_auto = agy_full_auto()
+            sandbox = terminal_input._sandbox_decision(credential, want_full_auto)
+            acp_full_auto = want_full_auto and sandbox['mode'] == 'auto'
+            fallback_notice = antigravity_provider.default_fallback_notice(sandbox)
+        if fallback_notice:
+            run([paths.TMUX, 'set-option', '-p', '-t', pane, '@agy_launch_notice', fallback_notice],
+                check=False, capture_output=True, timeout=5)
         command = agy_acp.host_command(
             folder, pane=pane, model=body.get('model'), effort=effort,
-            full_auto=agent_started and agy_full_auto(), credential=credential,
+            full_auto=acp_full_auto, credential=credential, agent=agent,
         )
         try:
             ready_budget = min(agy_acp.START_READY_TIMEOUT, start_deadline - time.monotonic())
             if ready_budget <= 0:
-                raise agy_acp.HostError('Antigravity ACP start timed out before launching the host.')
+                raise agy_acp.HostError(f'{agy_acp.start_name(agent)} start timed out before launching the host.')
             run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
             run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'], check=True, capture_output=True, timeout=5)
             ready_budget = min(agy_acp.START_READY_TIMEOUT, start_deadline - time.monotonic())
             if ready_budget <= 0:
-                raise agy_acp.HostError('Antigravity ACP start timed out while waiting for readiness.')
-            sess = agy_acp.wait_ready(pane, timeout=ready_budget, run=run)
+                raise agy_acp.HostError(f'{agy_acp.start_name(agent)} start timed out while waiting for readiness.')
+            sess = agy_acp.wait_ready(pane, timeout=ready_budget, run=run, agent=agent)
             prompt_budget = min(agy_acp.START_PROMPT_TIMEOUT, start_deadline - time.monotonic())
             if prompt_budget <= 0:
-                raise agy_acp.HostError('Antigravity ACP start timed out before sending the initial prompt.')
+                raise agy_acp.HostError(f'{agy_acp.start_name(agent)} start timed out before sending the initial prompt.')
             snap = sess.snapshot()
             reply = sess.call('prompt', timeout=prompt_budget, session=snap['session_id'], text=prompt)
             if not isinstance(reply, dict) or reply.get('ok') is not True:
                 raise RuntimeError((reply.get('error') if isinstance(reply, dict) else None)
-                                   or 'Could not send initial prompt to Antigravity ACP host.')
+                                   or f'Could not send initial prompt to {agy_acp.start_name(agent)} host.')
             if review == 'new':
                 review_links.add(worker=entry['id'], reviewer=pane, reviewer_thread=snap['session_id'],
                                  name=source_title(entry), agent=entry['agent'], seen_working=True,
@@ -598,6 +617,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
             except Exception as close_error:
                 raise RuntimeError(f'{exc} Tether could not close the new pane ({pane}): {close_error}') from close_error
             raise
+        if launch_info is not None and fallback_notice:
+            launch_info['fallback_notice'] = fallback_notice
         return pane, name
     path = write_prompt(prompt)
     import agy_hooks
@@ -607,6 +628,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         agy_hooks._warn('agy_hooks: hooks path contains control characters; launching without hooks')
         agy_hooks.clear_launch(pane, run=run)
         hooks_dir = None
+    fallback_notice = None
+    held = None
     try:
         start_head = review_scope.head(folder) if review == 'source' else None
         agent_started = owner is not None or review == 'new'
@@ -615,13 +638,21 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         agy_binary = None
         if agent == 'antigravity':
             # Resolve sandbox mode (including retries) BEFORE checking worktree identity and reading trust.
-            agy_mode = terminal_input._sandbox_mode(credential, agent_started and agy_full_auto())
+            sandbox = terminal_input._sandbox_decision(credential, agy_full_auto())
+            agy_mode = sandbox['mode']
+            fallback_notice = antigravity_provider.default_fallback_notice(sandbox)
+            if fallback_notice:
+                run([paths.TMUX, 'set-option', '-p', '-t', pane, '@agy_launch_notice', fallback_notice],
+                    check=False, capture_output=True, timeout=5)
+            if worktree_handle is None:  # B1539: an existing worktree follows the trust of its main checkout too
+                worktree_handle = held = worktrees.hold(folder)
             if worktree_handle is not None:
                 agy_settings = antigravity_trust.session_settings(worktree_handle, credential=credential, home=agy_home) or None
                 agy_binary = antigravity_trust.session_binary(agy_settings)
         command = launch_command(entry, agent, path, name, context=context, profile=profile, model=body.get('model'),
                                  effort=effort, credential=credential,
                                  agent_started=agent_started, hooks_dir=hooks_dir,
+                                 pictures=write_pictures(agent, body['message']),
                                  **({'agy_settings': agy_settings} if agy_settings else {}),
                                  **({'agy_binary': agy_binary} if agy_binary else {}),
                                  **({'agy_home': agy_home, 'agy_mode': agy_mode} if agent == 'antigravity' else {}))
@@ -645,6 +676,9 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
             review_links.add(worker=pane, reviewer=entry['id'], reviewer_thread=helper_tabs._thread(entry),
                              name=name, agent=agent, source=True, done_base=start_head)
     except Exception as exc:
+        if fallback_notice:
+            run([paths.TMUX, 'set-option', '-p', '-u', '-t', pane, '@agy_launch_notice'],
+                check=False, capture_output=True, timeout=5)
         if hooks_dir is not None:
             agy_hooks.clear_launch(pane, run=run)
         if review:
@@ -653,6 +687,11 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
             except Exception as close_error:
                 raise RuntimeError(f'{exc} Tether could not close the new pane ({pane}): {close_error}') from close_error
         raise
+    finally:
+        if held is not None:
+            held.close()
+    if launch_info is not None and fallback_notice:
+        launch_info['fallback_notice'] = fallback_notice
     return pane, name
 
 
@@ -694,7 +733,7 @@ def first_task(value, models=None):
     return task
 
 
-def launch_in(pane, task, run=subprocess.run, *, worktree_handle=None):
+def launch_in(pane, task, run=subprocess.run, *, worktree_handle=None, launch_info=None):
     """Start the agent of a checked first task in a fresh pane (a new session's only tab). Returns the tab name."""
     import agy_hooks
     agent = task['agent']
@@ -713,18 +752,25 @@ def launch_in(pane, task, run=subprocess.run, *, worktree_handle=None):
         agy_hooks._warn('agy_hooks: hooks path contains control characters; launching without hooks')
         agy_hooks.clear_launch(pane, run=run)
         hooks_dir = None
+    fallback_notice = None
     try:
         agy_mode = None
         agy_settings = None
         agy_binary = None
         if agent == 'antigravity':
-            # Resolve sandbox mode BEFORE checking worktree identity and reading trust.
-            agy_mode = terminal_input._sandbox_mode(credential, False)
+            # Resolve sandbox mode (including retries) BEFORE checking worktree identity and reading trust.
+            sandbox = terminal_input._sandbox_decision(credential, agy_full_auto())
+            agy_mode = sandbox['mode']
+            fallback_notice = antigravity_provider.default_fallback_notice(sandbox)
+            if fallback_notice:
+                run([paths.TMUX, 'set-option', '-p', '-t', pane, '@agy_launch_notice', fallback_notice],
+                    check=False, capture_output=True, timeout=5)
             if worktree_handle is not None:
                 agy_settings = antigravity_trust.session_settings(worktree_handle, credential=credential, home=agy_home) or None
                 agy_binary = antigravity_trust.session_binary(agy_settings)
         command = launch_command(None, agent, path, name, profile=profile, model=task.get('model'),
                                  effort=task.get('effort'), credential=credential, hooks_dir=hooks_dir,
+                                 pictures=write_pictures(agent, task['message']),
                                  **({'agy_settings': agy_settings} if agy_settings else {}),
                                  **({'agy_binary': agy_binary} if agy_binary else {}),
                                  **({'agy_home': agy_home, 'agy_mode': agy_mode} if agent == 'antigravity' else {}))
@@ -738,7 +784,12 @@ def launch_in(pane, task, run=subprocess.run, *, worktree_handle=None):
         if hooks_dir is not None:
             agy_hooks.bind_launch_process(pane, hooks_dir, run=run)
     except Exception:
+        if fallback_notice:
+            run([paths.TMUX, 'set-option', '-p', '-u', '-t', pane, '@agy_launch_notice'],
+                check=False, capture_output=True, timeout=5)
         if hooks_dir is not None:
             agy_hooks.clear_launch(pane, run=run)
         raise
+    if launch_info is not None and fallback_notice:
+        launch_info['fallback_notice'] = fallback_notice
     return name

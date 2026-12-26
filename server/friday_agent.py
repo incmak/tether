@@ -12,8 +12,9 @@ TETHER_FRIDAY_PREROLL buffers 0.15 seconds before playback (0 disables; clamped 
 TETHER_FRIDAY_PREROLL_MAX caps adaptive audio hold (default 1.5s; 0 disables; max 4s).
 TETHER_FRIDAY_PREROLL_WAIT caps wall wait after first audio (default 2.0s; 0 disables; max 4s).
 TETHER_FRIDAY_VOICE selects the Pocket voice (default: lola).
-TETHER_FRIDAY_BRAIN (local/gemini), TETHER_FRIDAY_GCP_PROJECT, TETHER_FRIDAY_GEMINI_MODEL,
-TETHER_FRIDAY_GEMINI_EFFORT configure the brain. TETHER_FRIDAY_VAD_STOP defaults to 0.2s
+TETHER_FRIDAY_BRAIN (local/claude/gemini) picks the brain. Claude reads ANTHROPIC_API_KEY,
+TETHER_FRIDAY_CLAUDE_MODEL and TETHER_FRIDAY_CLAUDE_EFFORT; Gemini reads TETHER_FRIDAY_GCP_PROJECT,
+TETHER_FRIDAY_GEMINI_MODEL and TETHER_FRIDAY_GEMINI_EFFORT. TETHER_FRIDAY_VAD_STOP defaults to 0.2s
 with Smart Turn. Without Smart Turn, VAD uses 0.8s.
 """
 import asyncio
@@ -43,7 +44,7 @@ import urllib.request
 from uuid import uuid4
 
 try:
-    from . import auth, command_history, friday_ask, friday_notes, friday_think, paths, tether_zone
+    from . import auth, command_history, friday_ask, friday_notes, friday_think, paths, tether_zone, write_auth
     from .terminal_input import DeliveryUncertain
 except ImportError:
     import auth
@@ -53,9 +54,12 @@ except ImportError:
     import friday_think
     import paths
     import tether_zone
+    import write_auth
     from terminal_input import DeliveryUncertain
 
-UNCONFIRMED_DELIVERY = (DeliveryUncertain.ENTER_MESSAGE, DeliveryUncertain.HANDOFF_MESSAGE)
+UNCONFIRMED_DELIVERY = (DeliveryUncertain.ENTER_MESSAGE, DeliveryUncertain.HANDOFF_MESSAGE,
+                        DeliveryUncertain.HOST_MESSAGE, DeliveryUncertain.STARTUP_MESSAGE,
+                        DeliveryUncertain.QUEUED_MESSAGE)
 ASK_WAIT = friday_ask.STALE + 15  # The server marks a question stopped at STALE; read that sentence.
 ASK_UNAVAILABLE = 'Friday could not get Claude’s answer.'
 
@@ -472,8 +476,16 @@ def brain_config(env, default_project=None):
         return SimpleNamespace(kind=kind, model='local', max_tokens=MAX_REPLY_TOKENS,
             base_url=env.get('TETHER_LLM_URL', 'http://127.0.0.1:7687').rstrip('/') + '/v1',
             extra={'extra_body': {'chat_template_kwargs': {'enable_thinking': False}}})
+    if kind == 'claude':
+        effort = env.get('TETHER_FRIDAY_CLAUDE_EFFORT', 'low')
+        if effort not in ('low', 'medium', 'high'):
+            # Thinking stays off for speed, and the API allows that only at high effort or below.
+            raise ValueError('TETHER_FRIDAY_CLAUDE_EFFORT must be low, medium, or high.')
+        return SimpleNamespace(kind=kind, model=env.get('TETHER_FRIDAY_CLAUDE_MODEL') or 'claude-haiku-5-5',
+            base_url=None, max_tokens=1024,
+            extra={'thinking': {'type': 'disabled'}, 'output_config': {'effort': effort}})
     if kind != 'gemini':
-        raise ValueError('TETHER_FRIDAY_BRAIN must be local or gemini.')
+        raise ValueError('TETHER_FRIDAY_BRAIN must be local, claude, or gemini.')
     project = env.get('TETHER_FRIDAY_GCP_PROJECT') or default_project
     if not project:
         raise ValueError('Gemini needs TETHER_FRIDAY_GCP_PROJECT or an ADC project.')
@@ -488,7 +500,14 @@ def brain_config(env, default_project=None):
 
 def load_brain(env):
     """Load ADC only for Gemini; keep startup failures clear and secret-free."""
-    if env.get('TETHER_FRIDAY_BRAIN', 'local') != 'gemini':
+    kind = env.get('TETHER_FRIDAY_BRAIN', 'local')
+    if kind == 'claude':
+        brain = brain_config(env)
+        key = env.get('ANTHROPIC_API_KEY', '').strip()
+        if not key:
+            raise ValueError('Claude needs ANTHROPIC_API_KEY in ~/.config/tether/friday.env.')
+        return brain, ClaudeKey(key)
+    if kind != 'gemini':
         return brain_config(env), None
     try:
         import google.auth
@@ -496,6 +515,20 @@ def load_brain(env):
     except Exception:
         raise ValueError('Gemini needs Application Default Credentials; run gcloud auth application-default login.') from None
     return brain_config(env, project), GeminiAuth(credentials)
+
+
+class ClaudeKey:
+    """Hold the Anthropic key the same way GeminiAuth holds a token; never show it."""
+
+    def __init__(self, key):
+        self.key = key
+        self.refresh_ok = True
+
+    def __repr__(self):
+        return 'ClaudeKey(<hidden>)'
+
+    async def token(self):
+        return self.key
 
 
 class GeminiAuth:
@@ -516,6 +549,97 @@ class GeminiAuth:
             except Exception:
                 self.refresh_ok = False
                 raise RuntimeError('Friday Gemini credentials refresh failed.') from None
+
+
+def claude_tools(tools):
+    """Convert OpenAI function tools to Anthropic tools."""
+    return [{'name': tool['function']['name'], 'description': tool['function'].get('description', ''),
+             'input_schema': tool['function'].get('parameters') or {'type': 'object', 'properties': {}}}
+            for tool in (tools if isinstance(tools, list) else ()) if tool.get('type') == 'function']
+
+
+async def claude_request(params):
+    """Turn Pipecat's finished OpenAI request into an Anthropic Messages request."""
+    from pipecat.adapters.llm.services.anthropic_adapter import AnthropicLLMAdapter
+    from pipecat.processors.aggregators.llm_context import LLMContext
+    # Pipecat's adapter maps tool calls and results, merges roles, and marks the prompt for caching.
+    converted = await AnthropicLLMAdapter().get_llm_invocation_params(
+        LLMContext(params['messages']), enable_prompt_caching=True, ensure_last_message_is_user=True)
+    request = {'model': params['model'], 'max_tokens': params['max_tokens'], 'messages': converted['messages'],
+               'stream': True}
+    for name in ('thinking', 'output_config'):
+        if name in params:
+            request[name] = params[name]
+    if isinstance(converted['system'], (str, list)):
+        request['system'] = converted['system']
+    tools = claude_tools(params.get('tools'))
+    if tools:
+        request['tools'] = tools
+        choice = params.get('tool_choice')
+        if choice in ('auto', 'none'):
+            request['tool_choice'] = {'type': choice}
+        elif choice == 'required':
+            request['tool_choice'] = {'type': 'any'}
+        elif isinstance(choice, dict) and choice.get('type') == 'function':
+            request['tool_choice'] = {'type': 'tool', 'name': choice['function']['name']}
+    return request
+
+
+async def claude_chunks(stream):
+    """Yield Anthropic stream events as the OpenAI chunks Pipecat reads."""
+    from openai.types.chat.chat_completion_chunk import (ChatCompletionChunk, Choice, ChoiceDelta,
+        ChoiceDeltaToolCall, ChoiceDeltaToolCallFunction)
+    from openai.types.completion_usage import CompletionUsage, PromptTokensDetails
+    calls, ident, model = {}, '', ''
+    prompt = cached = written = output = 0
+
+    def chunk(delta=None, usage=None):
+        return ChatCompletionChunk(id=ident, object='chat.completion.chunk', created=0, model=model,
+                                   choices=[] if delta is None else [Choice(index=0, delta=delta)], usage=usage)
+
+    def call(index, call_id=None, **function):
+        named = {'id': call_id, 'type': 'function'} if call_id else {}
+        return chunk(ChoiceDelta(tool_calls=[ChoiceDeltaToolCall(
+            index=index, function=ChoiceDeltaToolCallFunction(**function), **named)]))
+
+    try:
+        async for event in stream:
+            if event.type == 'message_start':
+                ident, model, usage = event.message.id, event.message.model, event.message.usage
+                prompt, output = usage.input_tokens, usage.output_tokens
+                cached, written = usage.cache_read_input_tokens or 0, usage.cache_creation_input_tokens or 0
+            elif event.type == 'content_block_start' and event.content_block.type == 'tool_use':
+                calls[event.index] = len(calls)
+                yield call(calls[event.index], event.content_block.id, name=event.content_block.name,
+                           arguments='')
+            elif event.type == 'content_block_delta':
+                if event.delta.type == 'text_delta' and event.delta.text:
+                    yield chunk(ChoiceDelta(content=event.delta.text))
+                elif event.delta.type == 'input_json_delta' and event.delta.partial_json and event.index in calls:
+                    yield call(calls[event.index], arguments=event.delta.partial_json)
+            elif event.type == 'message_delta':
+                output = event.usage.output_tokens
+        total = prompt + cached + written
+        yield chunk(usage=CompletionUsage(prompt_tokens=total, completion_tokens=output, total_tokens=total + output,
+                                          prompt_tokens_details=PromptTokensDetails(cached_tokens=cached)))
+    finally:
+        await stream.close()
+
+
+class ClaudeChatClient:
+    """Serve Pipecat's OpenAI chat stream from the official Anthropic SDK."""
+
+    def __init__(self, auth):
+        import anthropic
+        self.api_key = auth.key
+        self.client = anthropic.AsyncAnthropic(api_key=auth.key, max_retries=1, timeout=30)
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+    async def create(self, **params):
+        return claude_chunks(await self.client.messages.create(**await claude_request(params)))
+
+    async def close(self):
+        await self.client.close()
 
 
 def vad_stop(env, smart_turn):
@@ -564,13 +688,15 @@ def action_ack(name, args, result, *, call_turn_count=0):
     to_chat = ' to ' + chat if chat else ''
     # 'queued': the agent was busy; the prompt waits in its input queue, so "sent" would overclaim.
     queued = field('delivery') == 'queued'
+    # 'unconfirmed': Enter was pressed, but the agent has not shown the prompt yet (B1657).
+    end = ', but not confirmed yet.' if field('delivery') == 'unconfirmed' else '.'
     if name == 'send_to_chat':
         if call_turn_count:
             attachment = f' with {call_turn_count} call turns.'
             if queued:
                 return 'Queued' + (' for ' + chat if chat else '') + attachment + ' It is busy.'
-            return 'Sent' + to_chat + attachment
-        return f'Queued for {chat}. It is busy.' if queued and chat else 'Queued.' if queued else f'Sent{to_chat}.'
+            return 'Sent' + to_chat + attachment[:-1] + end
+        return f'Queued for {chat}. It is busy.' if queued and chat else 'Queued.' if queued else f'Sent{to_chat}{end}'
     if name == 'answer_approval':
         decision = field('decision') or args.get('decision')
         if decision in ('approve', 'deny'):
@@ -595,7 +721,7 @@ def action_ack(name, args, result, *, call_turn_count=0):
         if queued:
             return f'Queued {item} for {chat}. It is busy.' if item and chat else 'Queued.'
         sent = 'Sent ' + item if item else 'Sent'
-        return f'{sent}{to_chat}.'
+        return f'{sent}{to_chat}{end}'
     if name == 'reminder_add':
         saved = result.get('set')
         if not isinstance(saved, list) or not saved or result.get('failed'):
@@ -2281,7 +2407,7 @@ def provider_error_detail(exc, api_key):
         body = body.get('error', body)
         body = body.get('message') if isinstance(body, dict) else body
     detail = body if isinstance(body, str) else getattr(exc, 'message', '')
-    detail = re.sub(r'(?i)\bBearer\s+[^\s\"\'<>},;]+|\bya29\.[\w.~-]+', '[REDACTED]', detail)
+    detail = re.sub(r'(?i)\bBearer\s+[^\s\"\'<>},;]+|\bya29\.[\w.~-]+|\bsk-ant-[\w-]+', '[REDACTED]', detail)
     if api_key:
         detail = detail.replace(api_key, '[REDACTED]')
     return ' '.join(detail.split())[:300]
@@ -2606,6 +2732,17 @@ def mint_think_ticket(action, args):
     if not isinstance(ticket, str) or not ticket:
         raise friday_notes.NotesError(unavailable, 503)
     return ticket
+
+
+def mint_write_token(binding):
+    """Mint a single-use HMAC write_auth confirmation token for a Friday write (B356)."""
+    unavailable = 'Friday could not authorize this action.'
+    data = json.dumps({'binding': binding}).encode()
+    result = _friday_request(write_auth.FRIDAY_CONFIRM_PATH, unavailable, data=data)
+    token = result.get('token') if isinstance(result, dict) else None
+    if not isinstance(token, str) or not token:
+        raise friday_notes.NotesError(unavailable, 503)
+    return token
 
 
 def resolve_think_ticket(ticket, chat_id):
@@ -3083,7 +3220,14 @@ def thinking_speech_parts(text):
 def runtime_types():
     """Import the optional stack only in the worker or venv tests; load no models."""
     import numpy as np
-    from openai import APIError, AuthenticationError
+    import openai
+    try:
+        import anthropic
+    except ImportError:  # A local or Gemini brain does not need the Anthropic SDK.
+        anthropic = None
+    APIError = (openai.APIError, *((anthropic.APIError,) if anthropic else ()))
+    AuthenticationError = (openai.AuthenticationError, *(
+        (anthropic.AuthenticationError, anthropic.PermissionDeniedError) if anthropic else ()))
     from pipecat.audio.vad.silero import SileroVADAnalyzer
     from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADParams
     from pipecat.audio.turn.smart_turn.base_smart_turn import BaseSmartTurn
@@ -3632,6 +3776,9 @@ def runtime_types():
                 settings.temperature = 0.3
             super().__init__(api_key='local' if brain.kind == 'local' else 'pending-refresh',
                 base_url=brain.base_url, settings=settings)
+            if brain.kind == 'claude':
+                # Pipecat keeps its OpenAI stream handling; the request goes through the Anthropic SDK.
+                self._client = ClaudeChatClient(session.models.auth)
             self.brain = brain
             self.session = session
             self.call_log = getattr(session, 'call_log', None) or CallLog()
@@ -5177,6 +5324,36 @@ def runtime_types():
                 else:
                     await params.result_callback(result)
                 return
+            if getattr(self.session, 'write_auth', False) is True and name in ('send_to_chat', 'backlog_send', 'answer_approval'):
+                try:
+                    if name == 'send_to_chat':
+                        binding = write_auth.message_binding(
+                            params.arguments['pane'], params.arguments['thread'],
+                            str(params.arguments.get('prompt', '')), kind='send',
+                        )
+                        extra_args = {}
+                    elif name == 'backlog_send':
+                        raw_item = str(params.arguments.get('item', '')).strip()
+                        ref_match = re.fullmatch(r'#?b\s*(\d+)', raw_item, re.I)
+                        task_id = f'B{ref_match.group(1)}' if ref_match else raw_item
+                        binding = write_auth.message_binding(
+                            params.arguments['pane'], params.arguments['thread'],
+                            kind='backlog_send', task_id=task_id,
+                        )
+                        extra_args = {'backlog_item': task_id}
+                    else:
+                        approval_id = str(params.arguments.get('ticket', '')).split(':', 1)[0]
+                        decision = str(params.arguments.get('decision', ''))
+                        binding = write_auth.approval_binding(params.arguments['pane'], approval_id, decision)
+                        extra_args = {}
+                    confirm_token = await asyncio.to_thread(mint_write_token, binding)
+                except (friday_notes.NotesError, OSError, KeyError, ValueError) as exc:
+                    failure = str(exc) if isinstance(exc, friday_notes.NotesError) else 'Friday could not authorize this action.'
+                    if run and run.source == 'speech':
+                        record_failure(run, name, failure)
+                    await params.result_callback({'error': failure})
+                    return
+                params.arguments = dict(params.arguments, confirm_token=confirm_token, op_id=uuid4().hex[:24], **extra_args)
             tool_call_id = params.tool_call_id
             turn = response.turn if response else getattr(self.session, 'turn', None)
             deadline = BrowserToolDeadline(name, turn)
@@ -5301,7 +5478,7 @@ def runtime_types():
                     self._client.api_key = await self.session.models.auth.token()
                 await super()._process_context(context)
             except Exception as exc:
-                if self.brain.kind == 'gemini' and isinstance(exc, AuthenticationError):
+                if self.brain.kind != 'local' and isinstance(exc, AuthenticationError):
                     self.session.models.auth.refresh_ok = False
                 if isinstance(exc, APIError):
                     status = getattr(exc, 'status_code', None) or 'transport'
@@ -5547,7 +5724,7 @@ class Models:
         print(f'Friday models loaded in {self.load_seconds:.3f}s', file=sys.stderr, flush=True)
 
     def start_warmup(self, reason):
-        if self.brain.kind == 'gemini':
+        if self.brain.kind != 'local':
             return
         task = asyncio.create_task(asyncio.to_thread(warmup_llm, self.brain.base_url.removesuffix('/v1'), reason),
                                    name='friday-llm-warmup-' + reason)
@@ -5555,7 +5732,7 @@ class Models:
         task.add_done_callback(self.warmup_tasks.discard)
 
     async def llm_health(self):
-        if self.brain.kind == 'gemini':
+        if self.brain.kind != 'local':
             return self.auth is not None and self.auth.refresh_ok
         import aiohttp
         try:
@@ -5605,6 +5782,7 @@ class Session:
     think_title = ''
     think_close_notice = None
     approvals = None
+    write_auth = False
     event_generation = 0
     ask_starting = False
     ask_task = None
@@ -5856,8 +6034,9 @@ class Session:
     async def offline_notice(self):
         if not self.offline_spoken:
             self.offline_spoken = True
-            text = ('My brain is offline. Check the Google credentials.' if self.models.brain.kind == 'gemini'
-                    else 'My brain is offline. Start the Tether LLM service.')
+            text = {'gemini': 'My brain is offline. Check the Google credentials.',
+                    'claude': 'My brain is offline. Check the Anthropic API key.'}.get(
+                self.models.brain.kind, 'My brain is offline. Start the Tether LLM service.')
             await self.worker.queue_frame(self.rt.TTSSpeakFrame(text))
 
     async def send_idle(self):
@@ -5976,6 +6155,7 @@ class Session:
             state = json.loads(json.dumps(data))
             self.send_binding = state.pop('send_binding', False) is True
             self.close_binding = state.pop('close_binding', False) is True
+            self.write_auth = state.pop('write_auth', False) is True
             self.group_members = state.pop('group_members', None)
             self.approvals = None
             if 'approvals' in state:
@@ -5987,6 +6167,29 @@ class Session:
                                                       for key in keys)
                 ] if isinstance(entries, list) else []
             self.state = state
+        elif kind == 'text' and isinstance(data.get('text'), str):
+            text = data['text'].strip()[:4000]
+            if not text:
+                return
+            # Typed turns share the exact same conversation as speech, and can never spoof internal prefixes.
+            while text.startswith(EVENT_PREFIX) or text.startswith(STATE_PREFIX):
+                text = text[len(EVENT_PREFIX):].strip() if text.startswith(EVENT_PREFIX) else text[len(STATE_PREFIX):].strip()
+            if not text:
+                return
+            async with self.event_input_lock:
+                if (self.bot_speaking or self.llm_running or self.llm.tool_work_pending
+                        or (self.busy and not self.user_speaking)):
+                    self.event_generation += 1
+                    await self.aggregators.user().broadcast_interruption()
+                if await self.models.llm_health():
+                    self.busy = True
+                    self.new_turn()
+                    self.context.add_message({'role': 'user', 'content': text})
+                    await self.queue_event_frame(self.rt.LLMContextFrame(self.context))
+                else:
+                    await self.offline_notice()
+                    self.busy = False
+                    self.wake.set()
         elif kind == 'note' and isinstance(data.get('text'), str):
             self.notes.append(data['text'])
             del self.notes[:-5]

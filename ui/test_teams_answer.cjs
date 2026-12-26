@@ -7,7 +7,7 @@ const React = require('react')
 const { renderToStaticMarkup } = require('react-dom/server')
 const output = {}
 const compile = text => ts.transpileModule(text, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText
-const PARSERS = ['./reviewText', './statusText', './injectedPrompt']
+const PARSERS = ['./reviewText', './statusText', './injectedPrompt', './notChecked']
 const parser = name => {
   const module = {}
   runInNewContext(compile(readFileSync(`src/${name.slice(2)}.ts`, 'utf8')), { exports: module, require: next => parser(next) })
@@ -49,6 +49,13 @@ assert(card.includes(`Reply <code>APPROVED ${HASH}</code> (the full hash)`), car
 assert(card.includes('<code>git -C /w show origin/main:REVIEW.md</code>'), card)
 assert(!card.includes('Reply APPROVED,'), card)
 assert.equal(card.split(`APPROVED ${HASH}`).length, 2, 'the reply format shows once')
+
+// B1546: the card marks a worker's partial check with an icon and a label, and shows nothing for a full one.
+const reviewCard = reply => render('[Tether review] The codex tab “W” (%7) finished a turn. Review its work: check the changes and the claims, then list what is wrong or missing. Start your reply with APPROVED if nothing is. Tether sends your reply to that tab. Review id: 0a1b2c3d. '
+  + `Its last reply:\n\n${reply}\n\nTranscript: /t.jsonl`, { source: 'tether', prompt: 'review' })
+const partial = reviewCard('Done.\nNot checked: the tablet layout')
+assert(/<p class="not-checked not-checked-line" role="note"><svg[^>]*aria-hidden="true".*?<strong>Not checked:<\/strong>/.test(partial), partial)
+assert(!reviewCard('Done.').includes('not-checked'), 'a full check has no mark')
 
 const { parseReview } = parser('./reviewText')
 const otherHash = 'a'.repeat(40)

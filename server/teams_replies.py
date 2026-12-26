@@ -92,7 +92,7 @@ def status_tool(config):
     return [argv[0], str(path)] if path.is_file() else None
 
 
-def open_key(pane, thread, *, ask_id=None, clock=time.time):
+def open_key(pane, thread, *, ask_id=None, question=None, clock=time.time):
     """A new reply key for one ping to `pane` in conversation `thread`. The watcher starts reading at once.
     A ping without a known conversation gets no key: the answer could reach a later conversation in that pane."""
     if not thread:
@@ -105,6 +105,8 @@ def open_key(pane, thread, *, ask_id=None, clock=time.time):
         keys[key] = {'pane': pane, 'thread': thread, 'sent': now}
         if ask_id:
             keys[key]['ask_id'] = ask_id
+        if question:
+            keys[key]['question'] = question  # a follow-up card's own question, for reading its answer
         if len(keys) > MAX_KEYS:
             keys = dict(sorted(keys.items(), key=lambda item: item[1]['sent'])[-MAX_KEYS:])
         data['keys'] = keys
@@ -193,7 +195,7 @@ def _post_question(config, item, text, clock, runner):
     """Post a fresh reply box bound to the original tab, conversation and ask."""
     pane = item['pane']
     try:
-        key = open_key(pane, item['thread'], ask_id=item.get('ask_id'), clock=clock)
+        key = open_key(pane, item['thread'], ask_id=item.get('ask_id'), question=text, clock=clock)
         if key is None:
             return False
         argv = [*config['command'][:2], 'Tether', 'Tether asked a question', '--space', 'dm', '--force',
@@ -251,6 +253,8 @@ def poll_once(config, deliver, *, clock=time.time, runner=subprocess.run):
             item = {'pane': pane, 'thread': target['thread']}
             if target.get('ask_id'):
                 item['ask_id'] = target['ask_id']
+            if target.get('question'):
+                item['question'] = target['question']
             try:
                 result = deliver(ANSWER_PREFIX + text, item)
             except Exception as exc:  # report it in Teams and go on with the next answer

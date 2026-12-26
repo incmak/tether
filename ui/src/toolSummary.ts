@@ -3,16 +3,53 @@ import type { ToolSummary } from './api'
 // Turns a run of tool calls into words: what the agent did, how long it took, and which step took the time.
 export type ToolKind = 'command' | 'edit' | 'read' | 'search' | 'web' | 'agent' | 'plan' | 'other'
 
+const AGENT_TOOLS = new Set(['agent', 'task', 'spawn_agent', 'invoke_subagent', 'swarm'])
+
 export function toolKind(name: string): ToolKind {
   const key = name.toLowerCase()
-  if (/todo|plan/.test(key)) return 'plan'
-  if (/bash|shell|exec|command|run/.test(key)) return 'command'
+  if (AGENT_TOOLS.has(key)) return 'agent'
+  if (key.startsWith('mcp__')) return /playwright|browser/.test(key) ? 'web' : 'other'
+  if (/todo|plan|update_steps|^task(create|update|list|get)$/.test(key)) return 'plan'
+  if (key === 'manage_task' || key.includes('workflow')) return 'other'
+  if (/bash|shell|exec|command|run|stdin/.test(key)) return 'command'
   if (/edit|write|patch|notebook/.test(key)) return 'edit'
   if (/^read|view|open/.test(key)) return 'read'
   if (/web|fetch|browser|url/.test(key)) return 'web'
   if (/grep|glob|search|find|ls\b/.test(key)) return 'search'
-  if (/task|agent/.test(key)) return 'agent'
   return 'other'
+}
+
+const TOOL_LABELS: Record<string, string> = {
+  read_file: 'Read',
+  view_file: 'Read',
+  edit_file: 'Edit',
+  write_file: 'Write',
+  run_command: 'Run',
+  search_web: 'Web search',
+  manage_task: 'Task',
+  update_steps: 'Update steps',
+  call_mcp_tool: 'MCP',
+  list_resources: 'List resources',
+  read_resource: 'Read resource',
+  invoke_subagent: 'Subagent',
+  define_subagent: 'Define agent',
+  manage_subagents: 'Subagents',
+  send_message: 'Message agent',
+  ask_question: 'Ask question',
+  schedule: 'Schedule',
+  run_workflow: 'Workflow',
+  swarm: 'Swarm',
+  exec: 'Script',
+  exec_command: 'Run',
+  write_stdin: 'Type into a command',
+  wait: 'Wait for the script',
+  view_image: 'View image',
+  web_search: 'Web search',
+}
+
+export function toolLabel(name: string) {
+  const [, server, tool] = /^mcp__(.+?)__(.+)$/.exec(name) ?? []
+  return tool ? `${server.split('_').pop()}: ${tool.replace(/_/g, ' ')}` : TOOL_LABELS[name] ?? name
 }
 
 const fileName = (path: string) => path.split('/').pop() || path
@@ -29,7 +66,8 @@ function clause(kind: ToolKind, tools: ToolSummary[]) {
   if (kind === 'web') return count === 1 ? 'used the web' : `made ${count} web calls`
   if (kind === 'agent') return count === 1 ? 'started an agent' : `started ${count} agents`
   if (kind === 'plan') return 'updated the plan'
-  return count === 1 ? `used ${tools[0].name.split('__').pop()}` : `used ${count} other tools`
+  if (tools.every(tool => tool.name === 'wait')) return 'waited for a script'
+  return count === 1 ? `used ${toolLabel(tools[0].name)}` : `used ${count} other tools`
 }
 
 const ORDER: ToolKind[] = ['edit', 'command', 'agent', 'web', 'read', 'search', 'other', 'plan']

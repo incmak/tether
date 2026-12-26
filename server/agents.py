@@ -10,13 +10,15 @@ import sqlite3
 import threading
 import time
 from datetime import datetime
-from antigravity import live_entry as antigravity_entry, process_start
+from antigravity import held_chat as antigravity_held_chat, live_entry as antigravity_entry, process_start
 from quota_notices import error_message, merge as merge_quota_notices
 import antigravity_provider
 import agy_acp
+import claude_acp
 import codex_provider
 import tool_details
 import activity
+import file_cache
 import history
 import paths
 import plan_usage
@@ -754,6 +756,46 @@ def claude_registries(processes):
     return claude
 
 
+def live_chat(identity):
+    """The chat id that the agent process of (agent, pid, start, thread) shows right now, or None when the process is
+    gone or gives no id. It reads what discovery reads, for one process and with no cache, so it sees /clear at once and
+    is cheap enough for each browser command (0.1 ms Claude, 0.5 ms agy on Linux). Codex gives no id this way. On macOS
+    agy needs lsof, too slow here."""
+    agent, pid, started = identity[:3]
+    if agent not in ('claude', 'antigravity') or type(pid) is not int:
+        return None
+    found = None
+    try:
+        if agent == 'claude':
+            for attempt in range(3):
+                try:
+                    registry = json.loads((HOME / '.claude/sessions' / f'{pid}.json').read_text())
+                    break
+                except ValueError:  # Claude rewrites this file in place, so a read can meet half of it
+                    if attempt == 2:
+                        return None
+                    time.sleep(0.005)
+            if isinstance(registry, dict) and registry.get('kind') == 'interactive' and registry.get('pid') == pid:
+                found = registry.get('sessionId')
+        elif not procinfo.DARWIN:
+            found = antigravity_held_chat(pid)
+        return found if isinstance(found, str) and found and process_start(pid) == started else None
+    except (OSError, ValueError):
+        return None
+
+
+def _claude_registry_unreadable(owner):
+    """True when Claude's registry file exists (or cannot be checked) and discovery could not bind it (B1372)."""
+    path = HOME / '.claude/sessions' / f'{owner}.json'
+    try:
+        registry = json.loads(path.read_text())
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    return not isinstance(registry, dict) or (registry.get('kind') == 'interactive' and registry.get('pid') == owner)
+
+
 def codex_recheck(entry, run):
     """The conversation the pane of `entry` shows now, by the same binding as discovery over every live Codex pane:
     one pane's evidence can rule out another pane's thread. None when the pane no longer runs that Codex process."""
@@ -783,6 +825,19 @@ def codex_recheck(entry, run):
         connection.close()
     fresh = next((e for e in entries if e['id'] == entry['id']), None)
     return fresh if fresh and (fresh['owner_pid'], fresh['process_start']) == (entry['owner_pid'], entry['process_start']) else None
+
+
+def running_agent(pane, run):
+    """The PID of the agent that runs in the pane, by the process tree alone, or None. A launcher that has not started
+    its agent yet does not count."""
+    shown = run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_dead}\t#{pane_pid}'],
+                capture_output=True, text=True, timeout=5)
+    dead, _, pid = shown.stdout.strip().partition('\t')
+    if shown.returncode or dead != '0' or not pid.isdigit():
+        return None
+    processes = procinfo.table(run, fresh=True)
+    tree = descendants(int(pid), processes)
+    return _pane_agent(int(pid), processes, tree, _pane_registries(claude_registries(processes), pane, tree))[0]
 
 
 def foreign_candidates_only(entry, run):
@@ -817,7 +872,7 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
     pane_filter = ['-f', '#{==:#{pane_id},' + pane_id + '}'] if pane_id else []
     result = run([paths.TMUX, 'list-panes', '-a', *pane_filter, '-F',
                   '#{pane_id}\t#{session_id}\t#{session_name}\t#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{@chat_name_at}\t#{@chat_name}\t#{@chat_icon}\t#{@worktree}\t#{@group}\t#{@zoom_for}\t#{@tether_role}\t#{pane_dead}'
-                  '\t@tether_sleep:\t#{?@tether_sleep,1,0}\t#{==:#{@tether_keep_awake},1}\t#{@agent_channel}'],
+                  '\t@tether_sleep:\t#{?@tether_sleep,1,0}\t#{==:#{@tether_keep_awake},1}\t#{@agent_channel}\t#{@agy_launch_notice}\t#{@agy_launch_notice_proc}'],
                  capture_output=True, text=True, timeout=5)
     if result.returncode:
         if pane_id:
@@ -829,7 +884,11 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
         prefix, sep, suffix = line.rpartition('\t@tether_sleep:\t')
         marked, _, options = suffix.partition('\t')
         keep_awake, _, extra_opts = options.partition('\t')
-        agent_channel = extra_opts.partition('\t')[0].strip() if sep else ''
+        agent_channel, _, notice_opts = extra_opts.partition('\t') if sep else ('', '', '')
+        launch_notice, _, launch_notice_proc = notice_opts.partition('\t')
+        agent_channel = agent_channel.strip()
+        launch_notice = launch_notice.strip()
+        launch_notice_proc = launch_notice_proc.strip()
         if sep:
             line = prefix
         fields = line.split('\t')
@@ -844,14 +903,14 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
         if zoom_for:
             positions[(fields[1], zoom_for)] = fields[3]
             continue  # @zoom_for identifies the placeholder, never a chat.
-        panes.append((fields, role, marked, keep_awake, dead, agent_channel))
+        panes.append((fields, role, marked, keep_awake, dead, agent_channel, launch_notice, launch_notice_proc))
     processes = procinfo.table(run, fresh=True, strict=True) if pane_id else procinfo.table(run)
     claude = claude_registries(processes)
     children = _process_children(processes)
     connection = codex_database()
     entries = []
     try:
-        for fields, role, marked, keep_awake, dead, agent_channel in panes:
+        for fields, role, marked, keep_awake, dead, agent_channel, launch_notice, launch_notice_proc in panes:
             group = fields.pop() if len(fields) > 10 else ''  # @group (groups.py); older callers send no such field
             worktree = fields.pop() if len(fields) > 9 else ''
             pane, tmux_session, label, position, pid = fields[:5]
@@ -896,6 +955,9 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 acp_host_pid is not None
                 and (agent_channel == agy_acp.CHANNEL or acp_host_pid in acp_ready_pids)
             )
+            direct_claude = is_acp_pane and agy_acp.host_agent(acp_host_pid) == 'claude'
+            if direct_claude:
+                owner, agent = None, None  # a `claude` that one of its commands runs is not this tab's agent
             if agent in ('claude', 'codex'):
                 try:
                     started = process_start(owner)
@@ -949,10 +1011,25 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 entry.update(agent='claude', thread=pending, transcript=str(transcript),
                              writable=True, owner_pid=owner, process_start=started,
                              pending_conversation=True)
+                if _claude_registry_unreadable(owner):
+                    entry['registry_unreadable'] = True
             elif agent == 'codex':
                 entry['codex_profile'] = codex_provider.pane_profile(owner)  # 'foundry' for `codex -p foundry`; None = the plan
                 # bind_codex (below) chooses the conversation once every pane is known: one pane's evidence can rule out another's guess.
                 entry.update(agent='codex', writable=True, cwd=cwd, owner_pid=owner, process_start=started)
+            elif direct_claude:
+                entry.update(agent='claude', owner_pid=acp_agy_pid or acp_host_pid)
+                try:
+                    entry['process_start'] = process_start(entry['owner_pid'])
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+                entry.update(agy_acp.discover_pane(pane, allowed_pids=tree, agent='claude'))
+                record = claude_acp.session_record(acp_agy_pid) if acp_agy_pid else {}
+                if isinstance(record.get('version'), str):
+                    entry['agent_version'] = record['version']
+                if record.get('nameSource') == 'user' and isinstance(record.get('name'), str) and record['name'].strip():
+                    entry['agent_name'] = ' '.join(record['name'].split())
+                    entry['agent_named_at'] = record['nameSince'] if isinstance(record.get('nameSince'), int) else 0
             elif is_acp_pane:
                 acp_owner = acp_agy_pid or acp_host_pid
                 try:
@@ -968,10 +1045,19 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 entry['agy_credential'] = antigravity_provider.pane_credential(acp_owner)
                 entry['agy_root'] = str(agy_root)
                 entry.update(agy_acp.discover_pane(pane, allowed_pids=tree, agy_root=agy_root))
+                if visible_notice := antigravity_provider.launch_notice_visible(
+                        launch_notice, entry.get('agy_mode'), is_acp=True):
+                    entry['agy_launch_notice'] = visible_notice
+                    if launch_notice_proc:
+                        entry['agy_launch_notice_proc'] = launch_notice_proc
             elif agent in ANTIGRAVITY_PROCESS_NAMES:
                 entry['agent'] = 'antigravity'
                 entry['agy_credential'] = antigravity_provider.pane_credential(owner)
                 entry['agy_mode'] = antigravity_provider.pane_mode(owner)
+                if visible_notice := antigravity_provider.launch_notice_visible(launch_notice, entry['agy_mode']):
+                    entry['agy_launch_notice'] = visible_notice
+                    if launch_notice_proc:
+                        entry['agy_launch_notice_proc'] = launch_notice_proc
                 agy_root = antigravity_provider.pane_root(owner)
                 entry['agy_root'] = str(agy_root)
                 # The native binary can hold the conversation lock inside the agy wrapper.
@@ -1147,6 +1233,14 @@ def scheduled_fire(record):
     return {'id': record['scheduledTaskId'][:64], 'prompt': content if isinstance(content, str) else ''}
 
 
+def prompt_text(content):
+    """The words of a prompt: a string, or the text parts when it also holds pictures. None for anything else."""
+    if isinstance(content, list):
+        return '\n'.join(part['text'] for part in content if isinstance(part, dict)
+                         and part.get('type') == 'text' and isinstance(part.get('text'), str))
+    return content if isinstance(content, str) else None
+
+
 def person_prompt(record):
     """True for a prompt the person sent: typed, or queued while Claude was busy. A compact summary, a tool result,
     a scheduled fire and the prompts Claude Code writes itself (task notices, peer messages) are not."""
@@ -1154,11 +1248,9 @@ def person_prompt(record):
         return False
     if record.get('type') == 'attachment':
         attachment = record.get('attachment') or {}
-        text = attachment.get('prompt') if attachment.get('type') == 'queued_command' else None
+        text = prompt_text(attachment.get('prompt')) if attachment.get('type') == 'queued_command' else None
     elif record.get('type') == 'user':
-        content = (record.get('message') or {}).get('content')
-        text = content if isinstance(content, str) else '\n'.join(
-            part.get('text', '') for part in content if isinstance(part, dict) and part.get('type') == 'text') if isinstance(content, list) else None
+        text = prompt_text((record.get('message') or {}).get('content'))
     else:
         return False
     return isinstance(text, str) and bool(text.strip()) and task_notice(text, 0, None) is None
@@ -1265,7 +1357,8 @@ def claude_consume(messages, index, record, clean, *, state=None):
                 messages.append({'id': str(index), 'role': 'assistant', 'kind': 'notice', 'title': f"{attachment.get('hookName') or 'Hook'} hook blocked",
                                  'text': activity.ANSI.sub('', error).strip(), 'time': record.get('timestamp')})
             return
-        prompt = attachment.get('prompt') if attachment.get('type') == 'queued_command' else None
+        content = attachment.get('prompt') if attachment.get('type') == 'queued_command' else None
+        prompt = prompt_text(content)
         notice = task_notice(prompt, index, record.get('timestamp'))
         if notice:
             messages.append(notice)
@@ -1275,6 +1368,8 @@ def claude_consume(messages, index, record, clean, *, state=None):
                     'delivery': 'queued'}
             if isinstance(record.get('uuid'), str):
                 item['_record_id'] = record['uuid']
+                if count := len(tool_details.images({'content': content})):
+                    item.update(images=count, image_key=record['uuid'])
             messages.append(item)
         return
     if record.get('type') == 'system' and record.get('subtype') in ('error', 'api_error'):
@@ -1354,7 +1449,7 @@ def claude_consume(messages, index, record, clean, *, state=None):
         for part in content:
             if isinstance(part, dict) and part.get('type') == 'tool_result':
                 tool_details.mark_result(messages, part.get('tool_use_id'), part, time=record.get('timestamp'),
-                                          details=record.get('toolUseResult'))
+                                          details=record.get('toolUseResult'), denied=record.get('toolDenialKind'))
     if role == 'assistant' and isinstance(content, list):
         ts = record.get('timestamp')
         for position, part in enumerate(content):
@@ -1404,10 +1499,11 @@ def _update_claude_ask(state, part, role):
         state['ask'] = ask_questions(part)
     elif part.get('type') == 'tool_result' and part.get('tool_use_id') == (state.get('ask') or {}).get('id'):
         state['ask'] = None
+        # A cancelled or interrupted question also gets a result, marked as an error.
+        state['result'] = (part.get('tool_use_id'), 'refused' if part.get('is_error') else 'answered')
 
 
-def open_claude_ask(entry):
-    """Read the outstanding native question without loading the conversation's messages."""
+def _claude_ask_state(entry):
     def consume(state, _, record):
         if record.get('isSidechain') or record.get('isMeta') or record.get('type') not in ('assistant', 'user'):
             return
@@ -1418,7 +1514,19 @@ def open_claude_ask(entry):
                     _update_claude_ask(state, part, record['type'])
 
     return history.read(entry.get('transcript'), lambda: {'ask': None}, consume, trim=False,
-                        namespace='claude-ask')['ask']
+                        namespace='claude-ask')
+
+
+def open_claude_ask(entry):
+    """Read the outstanding native question without loading the conversation's messages."""
+    return _claude_ask_state(entry)['ask']
+
+
+def claude_ask_result(entry, ask):
+    """The transcript's result for the question `ask`: 'answered', 'refused' (cancelled, interrupted or an error),
+    or None without that record."""
+    identifier, outcome = _claude_ask_state(entry).get('result') or (None, None)
+    return outcome if identifier == ask else None
 
 
 def claude_metrics(thread):
@@ -1471,13 +1579,10 @@ def claude_queue(state, index, record):
     if not (queue or taken):
         return
     if kind == 'user':
-        text = (record.get('message') or {}).get('content')
-        if isinstance(text, list):
-            text = '\n'.join(part['text'] for part in text if isinstance(part, dict)
-                             and part.get('type') == 'text' and isinstance(part.get('text'), str))
+        text = prompt_text((record.get('message') or {}).get('content'))
     elif kind == 'attachment':
         attachment = record.get('attachment') or {}
-        text = attachment.get('prompt') if attachment.get('type') == 'queued_command' else None
+        text = prompt_text(attachment.get('prompt')) if attachment.get('type') == 'queued_command' else None
     else:
         return
     if isinstance(text, str):
@@ -1493,15 +1598,19 @@ def claude_queue(state, index, record):
                 break
 
 
+def _json_file(path):
+    return json.loads(path.read_text())
+
+
 def claude_report(thread):
     """Claude's saved status-line report for this conversation (claude_usage.py)."""
     if not isinstance(thread, str) or not re.fullmatch(r'[a-zA-Z0-9-]+', thread):
         return {}
     try:
-        report = json.loads((METRICS / (thread + '.json')).read_text())
+        report = file_cache.read(METRICS / (thread + '.json'), _json_file)
     except (OSError, ValueError, RecursionError):
         return {}
-    return report if isinstance(report, dict) else {}
+    return dict(report) if isinstance(report, dict) else {}
 
 
 def claude_snapshot(entry, clean):
@@ -1538,7 +1647,7 @@ def claude_snapshot(entry, clean):
     metrics = claude_report(entry['thread'])
     context = metrics.get('context_window', {})
     allowance = plan_usage.latest('claude') or {}
-    rates = plan_usage.current_windows(allowance.get('windows', []), time.time())
+    rates = allowance.get('windows', [])
     report = usage({'percent': context.get('used_percentage'),
                     'tokens': context.get('total_input_tokens'),
                     'limit': context.get('context_window_size')}, rates, metrics.get('reported_at'), period_only=True)

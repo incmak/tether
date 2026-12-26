@@ -5,7 +5,11 @@ import { SESSION_NAME, SESSION_NAME_HELP, errorText } from './api'
 import type { Api, Pane, SessionsData } from './api'
 import { useModal, usePopover } from './hooks'
 import type { Anchor } from './hooks'
+import { useAttachMenu } from './AttachMenu'
 import { uploadFile } from './Composer'
+import { Suggestions } from './Suggest'
+import type { SuggestHandle } from './Suggest'
+import { Tools } from './Sheets'
 import { ChatPicker, resumeChat, resumeInNewSession } from './ChatPicker'
 import { AgentIcon, agentNames } from './Sidebar'
 import type { Session } from './Sidebar'
@@ -36,16 +40,17 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 interface TaskModel { id: string; label: string }
 // No antigravity key: agy is not installed, or the list came from an older server.
 // antigravity_loading: the server is reading `agy models` for the current sign-in; the list may grow soon.
-type TaskModels = Record<'claude' | 'codex', TaskModel[]> & { antigravity?: TaskModel[]; antigravity_loading?: boolean }
+type TaskModels = Record<'claude' | 'codex', TaskModel[]> & { antigravity?: TaskModel[]; antigravity_loading?: boolean; claude_direct?: boolean }
 // The model list comes from the server (claude aliases, the Codex model cache). Keep the last list for an instant first paint.
 // The Antigravity list belongs to the server's current sign-in, which may have changed: keep only that agy is there.
 const cachedTaskModels = (): TaskModels | null => {
   try {
     const saved = JSON.parse(localStorage.getItem('tether.newTask.models') ?? 'null') as TaskModels | null
-    return saved && { claude: saved.claude, codex: saved.codex, ...(saved.antigravity ? { antigravity: [] } : {}) }
+    return saved && { claude: saved.claude, codex: saved.codex, claude_direct: saved.claude_direct, ...(saved.antigravity ? { antigravity: [] } : {}) }
   } catch { return null }
 }
 const lastModel = (agent: Worker) => { try { return localStorage.getItem(`tether.newTask.model.${agent}`) ?? '' } catch { return '' } }
+const lastDirect = () => { try { return localStorage.getItem('tether.newTask.direct') === '1' } catch { return false } }
 const lastWorker = (): Worker => { try { const saved = localStorage.getItem('tether.newTask.agent'); return saved === 'codex' || saved === 'antigravity' ? saved : 'claude' } catch { return 'claude' } }
 const finePointer = () => typeof matchMedia === 'function' && matchMedia('(pointer: fine)').matches
 
@@ -83,7 +88,7 @@ export interface NewTaskProps {
   /** tab: Empty tab. */
   onEmpty?: () => void
   /** tab and stack: a new tab started with a task. */
-  onCreated: (pane: string, worktree?: MadeWorktree) => void
+  onCreated: (pane: string, worktree?: MadeWorktree, warning?: string) => void
   /** An existing chat or tab opened. */
   onOpen: (pane: Pane) => void
   /** tab: a tab of another session moved here. */
@@ -116,6 +121,9 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
   const lostText = agyLost ? 'Antigravity is not available on this server now. Choose another agent.' : ''
   const worker: Worker = agent === 'shell' ? 'claude' : agent
   const shell = agent === 'shell'
+  // Claude without a terminal screen (server/claude_acp.py). The choice is remembered like the agent and the model.
+  const [directPick, setDirectPick] = useState(lastDirect)
+  const canDirect = kind !== 'session' && agent === 'claude' && !!models?.claude_direct
   const [reviewPick, setReview] = useState<Review>('off')
   const review: Review = reviewPick
   // '' = the agent's own default. A remembered model that left the list falls back to the default.
@@ -138,6 +146,8 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
   const [uploading, setUploading] = useState(0)
   const urls = useRef(new Set<string>())
   const field = useRef<HTMLTextAreaElement>(null)
+  const suggest = useRef<SuggestHandle>(null)
+  const [tools, setTools] = useState(false)
   const controller = useRef<AbortController | null>(null)
   const creating = useRef(false)
   const dictation = useDictation({ text, setText, chime, onFinished: () => { if (finePointer()) field.current?.focus() } })
@@ -151,8 +161,8 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
     const load = (tries: number) => api<TaskModels>('task-models', {}, abort.signal).then(result => {
       setModels(result)
       try {
-        const { claude, codex, antigravity } = result
-        localStorage.setItem('tether.newTask.models', JSON.stringify({ claude, codex, ...(antigravity ? { antigravity: [] } : {}) }))
+        const { claude, codex, antigravity, claude_direct } = result
+        localStorage.setItem('tether.newTask.models', JSON.stringify({ claude, codex, claude_direct, ...(antigravity ? { antigravity: [] } : {}) }))
       } catch { /* private mode */ }
       if (result.antigravity_loading && tries > 0) timer = window.setTimeout(() => load(tries - 1), 2500)
     }).catch(() => { /* keep the cached list; Default always works */ })
@@ -178,12 +188,24 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
   const canContext = kind !== 'session' && agentPane && !!pane?.thread && UUID.test(pane.thread)
   const canReview = kind !== 'session' && agentPane && !!pane?.writable && !vertexPane
   const canReviewNew = canReview && canContext
-  const canAttach = kind !== 'session' && !!pane
+  // The server saves a file only for a tab with a running agent that takes input.
+  const canAttach = kind !== 'session' && agentPane && !!pane?.writable
+  // "@" and "/" offer what the chosen agent has in this tab's folder. Another folder has other files and commands.
+  const suggestPane = useMemo(() => canAttach && pane && folder === null ? { ...pane, agent: worker } : undefined, [canAttach, pane, folder, worker])
+  const suggestAgent = worker === pane?.agent ? undefined : worker
+  const attachMenu = useAttachMenu({ disabled: pending || uploading > 0, attach, setError,
+    insertTrigger: suggestPane && insertTrigger, onTools: suggestPane && (() => setTools(true)) })
   const problem = kind === 'stack' ? groupNameError(name, session?.groups) : kind === 'session' && !SESSION_NAME.test(name.trim()) ? SESSION_NAME_HELP : ''
   const nameContext = () => ({ task: text, folder: folder ?? startFolder,
     tabs: kind === 'stack' ? session?.panes.map(item => item.pane_name || item.agent_name || '').filter(Boolean).slice(0, 12) : undefined,
     taken: kind === 'stack' ? ['Unstacked', 'Main', ...(session?.groups ?? []).map(group => group.name)] : taken?.slice(0, 200) })
-  // Pasted files use the composer's upload. Their saved paths go in the task, as they do in a chat message.
+  // As in the composer: "/" only works at the start, "@" goes after the text.
+  function insertTrigger(mark: '@' | '/') {
+    const next = mark === '/' ? '/' + text.replace(/^\//, '') : text + (text && !/\s$/.test(text) ? ' ' : '') + '@'
+    setText(next)
+    requestAnimationFrame(() => { const at = mark === '/' ? 1 : next.length; field.current?.focus(); field.current?.setSelectionRange(at, at) })
+  }
+  // Added and pasted files use the composer's upload. Their saved paths go in the task, as they do in a chat message.
   async function attach(list: File[]) {
     if (!pane) return
     setError('')
@@ -202,7 +224,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
     if (file.url) { URL.revokeObjectURL(file.url); urls.current.delete(file.url) }
     setFiles(current => current.filter(item => item !== file))
   }
-  const remember = () => { try { if (!shell) { localStorage.setItem('tether.newTask.agent', worker); localStorage.setItem(`tether.newTask.model.${worker}`, model) } } catch { /* private mode */ } }
+  const remember = () => { try { if (!shell) { localStorage.setItem('tether.newTask.agent', worker); localStorage.setItem(`tether.newTask.model.${worker}`, model); if (canDirect) localStorage.setItem('tether.newTask.direct', directPick ? '1' : '0') } } catch { /* private mode */ } }
 
   /** A stack with no tab: the + and Empty stack. */
   async function emptyStack() {
@@ -221,7 +243,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
     let made: MadeWorktree | undefined
     let created: Pane | undefined
     try {
-      const result = await api<{ session: string; name: string; pane?: string; task_error?: string; worktree?: MadeWorktree }>('tmux-sessions',
+      const result = await api<{ session: string; name: string; pane?: string; task_error?: string; launch_notice?: string; worktree?: MadeWorktree }>('tmux-sessions',
         { name: clean, ...(branch !== null ? { worktree: branch } : folder !== null ? { cwd: folder } : {}), ...(first ? { task: first } : {}) },
         abort.signal, undefined, branch !== null ? WORKTREE_TIMEOUT : undefined)
       made = result.worktree
@@ -229,9 +251,12 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
       created = await sessionPane(api, result.session, abort.signal)
       if (abort.signal.aborted) return
       if (!created) throw new Error(`Session “${result.name}” was made, but its tab is not in the list yet. Close this box and select it in the sidebar.`)
-      let warning = result.task_error ? `Session made. The task did not start: ${result.task_error}` : undefined
+      let warning = result.task_error ? `Session made. The task did not start: ${result.task_error}` : result.launch_notice
       if (!first && !shell) {
-        try { await api('start', { session: created.id, thread: null, agent: worker }, abort.signal) }
+        try {
+          const started = await api<{ accepted?: boolean; launch_notice?: string }>('start', { session: created.id, thread: null, agent: worker }, abort.signal)
+          if (started.launch_notice) warning = started.launch_notice
+        }
         catch (failure) { if (abort.signal.aborted) return; warning = `Session made. ${agentNames[worker]} did not start: ${errorText(failure)}` }
       }
       onSession?.(created, made, warning)
@@ -267,12 +292,13 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
       }
       if (!pane) return
       const where = branch !== null ? { worktree: branch } : folder !== null ? { cwd: folder } : {}
-      const result = await api<{ pane: string; name: string; worktree?: MadeWorktree }>('delegate', {
+      const result = await api<{ pane: string; name: string; worktree?: MadeWorktree; launch_notice?: string; warning?: string }>('delegate', {
         session: pane.id, thread: pane.thread, agent: worker, message, context: context && canContext, review: review === 'off' ? false : review,
-        ...(model ? { model } : {}), ...(!task && files.length ? { name: files[0].name } : {}), ...where, ...(kind === 'stack' ? { stack: name.trim() } : {}),
+        ...(model ? { model } : {}), ...(canDirect && directPick ? { channel: 'acp' } : {}), ...(!task && files.length ? { name: files[0].name } : {}), ...where, ...(kind === 'stack' ? { stack: name.trim() } : {}),
       }, abort.signal, undefined, branch !== null ? WORKTREE_TIMEOUT : TAB_START_TIMEOUT)
       remember()
-      onCreated(result.pane, result.worktree)
+      const warning = [result.launch_notice, result.warning].filter(Boolean).join(' ') || undefined
+      onCreated(result.pane, result.worktree, warning)
     } catch (failure) {
       if (!abort.signal.aborted) { setError(errorText(failure)); setPending(false) }
     } finally { creating.current = false; if (abort.signal.aborted) setPending(false) }
@@ -295,9 +321,9 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
     ? kind === 'session' ? 'Making session…' : `Starting ${choices.find(item => item.id === model)?.label ?? agentNames[worker]}…`
     : kind === 'stack' ? text.trim() || files.length || review === 'new' ? 'Make stack and start' : 'Make empty stack'
     : kind === 'session' ? 'Create session' : 'Create'
-  return <dialog {...modal} {...popover} className={['sheet task-pop', at && 'popover', !at && 'task-sheet', kind !== 'tab' && 'task-wide', pending && 'working', opening && 'opening'].filter(Boolean).join(' ')}
+  return <><dialog {...modal} {...popover} className={['sheet task-pop', at && 'popover', !at && 'task-sheet', kind !== 'tab' && 'task-wide', pending && 'working', opening && 'opening'].filter(Boolean).join(' ')}
     {...(kind === 'stack' ? { 'aria-labelledby': 'task-title' } : { 'aria-label': title })}
-    onCancel={event => { event.stopPropagation(); if (!pending) modal.onCancel(event); else event.preventDefault() }}>
+    onCancel={event => { event.stopPropagation(); if (event.target !== event.currentTarget) return /* a file picker closed without a choice */; if (!pending) modal.onCancel(event); else event.preventDefault() }}>
     {opening && <div className="task-open">
       {head}
       {kind === 'session'
@@ -318,8 +344,12 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
       <div className="task-field">
         <textarea ref={field} value={shell ? '' : text} rows={3} maxLength={20000} readOnly={listening || transcribing || pending} disabled={shell} aria-label={kind === 'tab' ? 'Task' : 'First task'} placeholder={placeholder}
           onChange={event => { setText(event.target.value); setError(''); dictation.setError('') }}
-          onPaste={event => { if (event.clipboardData.files.length) { event.preventDefault(); if (!canAttach) setError('Attach files after the session starts.'); else if (!pending) void attach(Array.from(event.clipboardData.files)) } }}
-          onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void create() } }} />
+          onPaste={event => { if (event.clipboardData.files.length) { event.preventDefault(); if (!canAttach) setError(kind === 'session' ? 'Attach files after the session starts.' : 'Attach files from a tab with a running agent.'); else if (!pending) void attach(Array.from(event.clipboardData.files)) } }}
+          onKeyDown={event => {
+            if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void create() }
+            else if (!event.nativeEvent.isComposing && suggest.current?.key(event)) { event.preventDefault(); event.stopPropagation() }
+          }} />
+        {suggestPane && !pending && <Suggestions ref={suggest} api={api} pane={suggestPane} agent={suggestAgent} draft={text} setDraft={setText} focus={() => field.current?.focus()} run={value => { setText(value + ' '); field.current?.focus() }} sendAnyway={() => {}} />}
         {files.length + uploading > 0 && <ul className="attachments task-files" aria-label="Attached files">
           {files.map(file => <li key={file.path} className="chip">
             {file.url ? <img className="task-thumb" src={file.url} alt="" /> : <Paperclip size={13} />}<span>{file.name}</span>
@@ -327,7 +357,9 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
           </li>)}
           {uploading > 0 && <li className="chip task-uploading"><Spinner size={13} /><span>Uploading…</span></li>}
         </ul>}
+        {canAttach && attachMenu.inputs}
         <div className="task-foot">
+          {canAttach && attachMenu.button}
           <div className="task-agents" role="radiogroup" aria-label="Agent">
             {(kind === 'session' ? STARTERS : WORKERS).filter(choice => choice !== 'antigravity' || agyOk || agyLost).map(choice => <button type="button" key={choice} role="radio" aria-checked={agent === choice} disabled={pending || (choice === 'antigravity' && !agyOk)} className={agent === choice ? 'on' : ''} onClick={() => { if (choice === 'shell') dictation.stop(); setAgent(choice) }}>
               <AgentIcon agent={choice} size={14} />{agentNames[choice]}
@@ -344,7 +376,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
           </label>}
           {/* The voice status and the mic stay together: when the row wraps, they move to the next row as one. */}
           <span className="task-voice">
-            <span className="composer-status" aria-live="polite" title={source === 'server' ? 'Server voice' : source === 'browser' ? 'Browser voice' : undefined}>{listening ? <><span className="task-rec-word">{source === 'server' ? 'Server voice · ' : 'Browser voice · '}</span>{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</> : transcribing ? 'Converting (server)…' : ''}</span>
+            <span className="composer-status" aria-live="polite" title={source === 'server' ? 'Server voice' : source === 'browser' ? 'Browser voice' : undefined}>{dictation.preparing ? 'Starting the mic…' : listening ? <><span className="task-rec-word">{source === 'server' ? 'Server voice · ' : 'Browser voice · '}</span>{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</> : transcribing ? 'Converting (server)…' : ''}</span>
             {micOk && canRecord && !shell && (transcribing
               ? <button type="button" className="icon-button mic active" aria-label="Stop converting and keep the live text" disabled={pending} onClick={() => dictation.cancelConverting()}><X size={19} /></button>
               : <button type="button" className={`icon-button mic ${listening ? 'active' : ''}`} aria-label={listening ? 'Stop recording' : 'Start voice input'} aria-pressed={listening} aria-keyshortcuts="Alt+V" title={`${listening ? 'Stop recording' : 'Voice input'} (${keyLabel('⌥V')})`} disabled={pending} onClick={() => void dictation.toggle()}>{listening ? <Square size={18} /> : <Mic size={20} />}</button>)}
@@ -368,10 +400,15 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
           <input type="checkbox" role="switch" checked={context && canContext} disabled={!canContext || pending} onChange={event => setContext(event.target.checked)} />
         </label>}
       </div>}
+      {canDirect && <label className="task-switch">
+        <span><strong>Direct connection (pilot)</strong><small>No terminal screen. You can switch in the tab menu.</small></span>
+        <input type="checkbox" role="switch" checked={directPick} disabled={pending} onChange={event => setDirectPick(event.target.checked)} />
+      </label>}
       {(error || lostText || dictation.error) && <p className="error task-error" role="alert">{error || lostText || dictation.error}</p>}
       <button className="primary task-create" disabled={pending || uploading > 0 || agyLost}>
         <span>{createLabel}</span>{pending ? <Spinner size={16} /> : <ArrowUp size={16} />}
       </button>
     </form>}
   </dialog>
+  {tools && suggestPane && <Tools api={api} pane={suggestPane} agent={suggestAgent} onClose={() => setTools(false)} onPick={value => { setText(value); setTools(false) }} />}</>
 }

@@ -10,11 +10,13 @@ The state lives in one JSON file (paths.ATTENTION), written atomically, so asks 
 """
 from contextlib import contextmanager
 from datetime import datetime
+from functools import partial
 import hashlib
 import json
 import os
 import re
 import secrets
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,6 +25,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import audit
+import damaged_file
 import needs
 import paths
 import tether_zone
@@ -41,8 +44,11 @@ TURN_HISTORY_LIMIT = 50
 URGENT_GRACE = 180
 AGENT_SEND_TTL = 600  # seconds an unstarted agent send protects an open reply ask from auto-clearing (B1405)
 AGENT_END_GRACE = 60  # seconds after an agent turn ends to accept a late-flushed reply (B1405 r2 B2)
+SEND_TRIES = 3  # an urgent ping or a daily summary that was not sent is tried again, at most this often
+SEND_RETRY = 660  # seconds between tries: longer than one try, and than the ping limit of one per tab in 600 s
 FOLLOWUP_LIMIT = 8
 FOLLOWUP_RETRY = 3600
+STORE_MAPS = ('asks', 'seen', 'turns', 'legacy', 'parked', 'deferred_alerts')
 LIMIT = 160
 CALL_LIMIT = 300
 QUIET = 8  # seconds after you answer a prompt in which the same prompt, still on screen, does not start a new ask
@@ -54,6 +60,9 @@ LEAD = r'(?:(?:[-•>]|\d{1,2}[.)])\s*)?'  # a bullet, quote or list number befo
 NEXT = re.compile(r'^' + LEAD + r'Next:\s*(.+)$', re.I)
 URGENT = re.compile(r'^' + LEAD + r'\**Urgent:\**\s*(.+)$', re.I)
 BLOCKING_HEADING = 'what i need from you:'
+# B1546: a line that says what a partial check skipped. A quote, code span or a mid-sentence phrase is not one.
+NOT_CHECKED = re.compile(r'^' + LEAD + r'(?:\*\*|__)?Not checked(?:\*\*|__)?\s*:(?:\*\*|__)?\s*(.*)$', re.I)
+LIST_ITEM = re.compile(r'^(?:[-*+•]|\d{1,2}[.)])\s+(.+)$')
 ORDERED_ITEM = re.compile(r'^\d+[.)]\s+\S')
 FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
 
@@ -114,6 +123,36 @@ def urgent_text(reply):
     return None
 
 
+def not_checked_text(reply):
+    """What the reply's first "Not checked:" line says it skipped, or None. A bare label takes the list below it."""
+    lines, fence = [], ''
+    for line in str(reply or '').splitlines():
+        if match := FENCE.match(line):
+            if not fence:
+                fence = match[1]
+            elif match[1].startswith(fence) and not match[2].strip():
+                fence = ''
+            lines.append('')
+        else:
+            lines.append('' if fence else line.strip())
+    for at, line in enumerate(lines):
+        if not (match := NOT_CHECKED.match(line)):
+            continue
+        text = match[1]
+        if not text.strip():
+            rest = lines[at + 1:]
+            while rest and not rest[0]:
+                rest.pop(0)
+            items = []
+            for item in rest:
+                if not (found := LIST_ITEM.match(item)):
+                    break
+                items.append(found[1])
+            text = '; '.join(items) if items else (rest[0] if rest else '')
+        return _clip(re.sub(r'[*`]', '', text)) or None
+    return None
+
+
 def call_text(reply):
     """The Urgent line directly above the final Needs you: yes line."""
     status, lines = status_line(reply)
@@ -140,6 +179,22 @@ def age_text(seconds):
     return f'{int(seconds // 86400)} days'
 
 
+def _send_ping(ask, finish):
+    """Start the ping. False: it did not start. None: finish(sent) gets the result from the ping's own thread."""
+    def run(argv, **options):
+        sent = False
+        try:
+            result = subprocess.run(argv, **options)
+            sent = result.returncode == 0
+            return result
+        except subprocess.TimeoutExpired:
+            sent = True  # it may have gone out: do not send it twice
+            raise
+        finally:
+            finish(sent)
+    return None if urgent_ping.send(ask, runner=run) else False
+
+
 class Attention:
     """Live asks and dismissed prompts belong to panes. Turns read and parked reply asks belong to conversations.
 
@@ -147,17 +202,19 @@ class Attention:
     latest ties the transcript's latest reply occurrence to that marker.
     """
 
-    def __init__(self, path=None, clock=time.time, on_urgent=urgent_ping.send, log=audit):
+    def __init__(self, path=None, clock=time.time, on_urgent=None, log=audit):
         self.path, self.clock = Path(path or paths.ATTENTION), clock
         self.on_urgent, self.log = on_urgent, log
         self.lock = threading.Lock()
         self._followup_running = False
         self._failed_moves, self._failed_undos = {}, {}
+        self._alert_misses, self._seen_alert_misses, self._deferred_alert_misses = {}, {}, {}
         self.checked, self.latest, self.quiet = {}, {}, {}
         self._needs_save = False
+        self._damaged = None  # why the file on disk could not be used; _save keeps a copy before it replaces it
         data = self._load()
         self.asks, self.seen, self.digest = data['asks'], data['seen'], data['digest']
-        self.turns, self.parked = data['turns'], data['parked']
+        self.turns, self.parked, self.deferred_alerts = data['turns'], data['parked'], data['deferred_alerts']
         self.legacy, self.rules = data['legacy'], data['rules']
         self.undos = data['undos']
         self.followup = data['followup']
@@ -165,11 +222,16 @@ class Attention:
     def _load(self):
         try:
             data = json.loads(self.path.read_text())
-        except (OSError, ValueError):
+            if not isinstance(data, dict) or any(not isinstance(data.get(key) or {}, dict) for key in STORE_MAPS):
+                raise ValueError('unknown shape')
+        except FileNotFoundError:
             data = {}
-        data = data if isinstance(data, dict) else {}
+        except (OSError, ValueError, RecursionError) as exc:
+            print(f'Attention: could not read the saved asks: {exc!r}', file=sys.stderr)
+            data, self._damaged = {}, exc
         asks = {pane: ask for pane, ask in (data.get('asks') or {}).items()
-                if isinstance(ask, dict) and PANE.match(str(pane)) and ask.get('kind') in ('reply', 'approval', 'plan', 'question')
+                if isinstance(ask, dict) and PANE.match(str(pane))
+                and ask.get('kind') in ('reply', 'approval', 'plan', 'question', 'alert')
                 and isinstance(ask.get('since'), (int, float))}
         seen = {pane: value for pane, value in (data.get('seen') or {}).items() if isinstance(value, dict)}
         turns = {thread: value for thread, value in (data.get('turns') or {}).items()
@@ -195,7 +257,10 @@ class Attention:
         parked = {thread: ask for thread, ask in (data.get('parked') or {}).items()
                   if isinstance(ask, dict) and ask.get('kind') == 'reply' and ask.get('thread') == thread
                   and isinstance(ask.get('since'), (int, float)) and isinstance(ask.get('parked_at'), (int, float))}
-        for ask in (*asks.values(), *parked.values()):
+        deferred_alerts = {pane: ask for pane, ask in (data.get('deferred_alerts') or {}).items()
+                           if isinstance(ask, dict) and PANE.match(str(pane))
+                           and ask.get('kind') == 'alert' and isinstance(ask.get('since'), (int, float))}
+        for ask in (*asks.values(), *parked.values(), *deferred_alerts.values()):
             ask_id = ask.get('id')
             if not isinstance(ask_id, str) or not ASK_ID.fullmatch(ask_id):
                 ask.update(id=secrets.token_hex(6), asked_at=ask['since'])
@@ -211,7 +276,7 @@ class Attention:
         rules = data.get('rules')
         stale = rules.get('stale') if isinstance(rules, dict) else None
         digest = data.get('digest') if isinstance(data.get('digest'), dict) else {}
-        hour = digest.get('hour')
+        hour, tries, retry_at = digest.get('hour'), digest.get('tries'), digest.get('retry_at')
         followup = data.get('followup') if isinstance(data.get('followup'), dict) else {}
         day, retry = followup.get('day'), followup.get('retry_at')
         saved_undos = data.get('undos')
@@ -222,13 +287,17 @@ class Attention:
                  and type(item.get('at')) in (int, float) and -float('inf') < item['at'] < float('inf')
                  and all(isinstance(item.get(key), str) for key in ('pane', 'thread', 'ask'))
                  and isinstance(item.get('actor'), dict)}
-        return {'asks': asks, 'seen': seen, 'turns': turns, 'parked': parked, 'legacy': legacy, 'undos': undos,
+        return {'asks': asks, 'seen': seen, 'turns': turns, 'parked': parked, 'deferred_alerts': deferred_alerts,
+                'legacy': legacy, 'undos': undos,
                 'followup': {'day': day if isinstance(day, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', day) else '',
                              'retry_at': retry if type(retry) in (int, float) and 0 < retry < float('inf') else 0},
                 'rules': {'stale': stale if isinstance(stale, bool) else True},
                 'digest': {'enabled': digest.get('enabled') is True,
                            'hour': hour if isinstance(hour, int) and 0 <= hour <= 23 else 9,
-                           'sent': digest.get('sent') if isinstance(digest.get('sent'), str) else None}}
+                           'sent': digest.get('sent') if isinstance(digest.get('sent'), str) else None,
+                           'day': digest.get('day') if isinstance(digest.get('day'), str) else None,
+                           'tries': tries if type(tries) is int else 0,
+                           'retry_at': retry_at if type(retry_at) in (int, float) else 0}}
 
     def _prune(self, now):
         changed = False
@@ -250,11 +319,15 @@ class Attention:
         temp = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            if self._damaged:
+                damaged_file.keep(self.path, self._damaged)
+                self._damaged = None
             fd, temp = tempfile.mkstemp(prefix='.attention-', dir=self.path.parent)
             with os.fdopen(fd, 'w') as stream:
                 json.dump({'version': 1, 'asks': self.asks, 'seen': self.seen, 'digest': self.digest,
-                           'turns': self.turns, 'parked': self.parked, 'legacy': self.legacy,
-                           'rules': self.rules, 'undos': self.undos, 'followup': self.followup}, stream)
+                           'turns': self.turns, 'parked': self.parked, 'deferred_alerts': self.deferred_alerts,
+                           'legacy': self.legacy, 'rules': self.rules, 'undos': self.undos,
+                           'followup': self.followup}, stream)
             os.replace(temp, self.path)
             self._needs_save = False
         except OSError:
@@ -283,13 +356,22 @@ class Attention:
                     urgent=ask.get('urgent', False),
                     later={key: later.get(key) for key in ('at', 'by', 'entry')} if later else None)
 
+    @staticmethod
+    def _matches_thread(ask, thread):
+        stored = ask.get('thread') or None
+        given = thread or None
+        if stored == given:
+            return True
+        return ask.get('kind') == 'alert' and stored is None and (
+            given is None or (isinstance(given, str) and given.startswith('pending-')))
+
     def ask(self, pane, thread=None, *, nonblocking=False):
         """The pane's ask for the session list, or None. Snoozed asks are included; snoozed_until says until when."""
         if not self.lock.acquire(blocking=not nonblocking):
             raise RuntimeError('Tether could not check the open question. Try again.')
         try:
             ask = self.asks.get(pane)
-            return self.public(ask) if ask and (ask.get('thread') or None) == (thread or None) else None
+            return self.public(ask) if ask and self._matches_thread(ask, thread) else None
         finally:
             self.lock.release()
 
@@ -302,7 +384,7 @@ class Attention:
         now = self.clock() if due else None
         with self.lock:
             ask = self.asks.get(pane)
-            current = ask is not None and (ask.get('thread') or None) == (thread or None) and ask['id'] == ask_id
+            current = ask is not None and self._matches_thread(ask, thread) and ask['id'] == ask_id
             if current and due:
                 current = not ask.get('later') and (ask.get('snoozed_until') or 0) <= now
             yield current
@@ -339,6 +421,47 @@ class Attention:
                            'later': None, 'stay': False, 'back_at': None}
 
     @staticmethod
+    def _active_alert(ask, now):
+        return bool(ask and ask.get('kind') == 'alert' and not ask.get('later')
+                    and (ask.get('snoozed_until') or 0) <= now)
+
+    def raise_alert(self, pane, thread, text, *, process_key=None, urgent=True, now=None):
+        """Raise a persistent security/runtime alert ask on a pane (e.g. post-start sandbox failure, B1514)."""
+        if not PANE.fullmatch(str(pane or '')):
+            return None
+        now = self.clock() if now is None else now
+        thread = thread or None
+        with self.lock:
+            previous = self.asks.get(pane)
+            if previous and previous.get('kind') == 'reply' and previous.get('thread'):
+                self.parked[previous['thread']] = dict(previous, parked_at=now)
+            if process_key:
+                seen = self.seen.setdefault(pane, {'thread': thread})
+                seen['sandbox_alert'] = process_key
+                if thread is not None:
+                    seen['thread'] = thread
+            self._alert_misses.pop(pane, None)
+            self._seen_alert_misses.pop(pane, None)
+            self.deferred_alerts.pop(pane, None)
+            self._deferred_alert_misses.pop(pane, None)
+            self._start(pane, thread, 'alert', text, now)
+            ask = self.asks[pane]
+            ask['urgent'] = bool(urgent)
+            if process_key:
+                ask['process'] = process_key
+            if urgent:
+                ask.update(ping_due=now + URGENT_GRACE, pinged=False, ping_try=None)
+            self._save(now)
+            return self.public(ask)
+
+    def was_alerted(self, pane, process_key):
+        """True when this pane+process already raised a sandbox alert (survives restarts)."""
+        if not process_key:
+            return False
+        with self.lock:
+            return self.seen.get(pane, {}).get('sandbox_alert') == process_key
+
+    @staticmethod
     def _end_snooze(ask, now):
         if ask.get('snoozed_until') and ask['snoozed_until'] <= now:
             ask.update(snoozed_until=None, back_at=now)
@@ -355,11 +478,14 @@ class Attention:
         """
         now = self.clock()
         live = {}
+        live_proc = {}
         moved, followups = False, []
         for entry in entries:
             pane = entry['id']
             if entry.get('agent') in AGENTS and PANE.fullmatch(pane) and not (entry.get('ambiguous') or entry.get('canary')):
                 live[pane] = None if entry.get('pending_conversation') else (entry.get('thread') or None)
+                if entry.get('owner_pid') is not None and entry.get('process_start'):
+                    live_proc[pane] = f"{entry['owner_pid']}:{entry['process_start']}"
         with self.lock:
             changed = self._needs_save
             for thread in live.values():
@@ -375,6 +501,40 @@ class Attention:
                     thread = live.get(pane, False)
                     value = store[pane]
                     previous_thread = value.get('thread') or None
+                    if store is self.asks and value.get('kind') == 'alert':
+                        proc_key = live_proc.get(pane)
+                        alert_proc = value.get('process')
+                        if thread is not False and (not alert_proc or not proc_key or alert_proc == proc_key):
+                            self._alert_misses.pop(pane, None)
+                            if thread is not None and thread != previous_thread:
+                                value['thread'] = thread
+                                changed = True
+                            continue
+                        # Tolerate a one-tick discovery/owner_pid flicker before dropping a live alert (B1523).
+                        misses = self._alert_misses.get(pane, 0) + 1
+                        if misses < 2:
+                            self._alert_misses[pane] = misses
+                            continue
+                        self._alert_misses.pop(pane, None)
+                        del store[pane]
+                        changed = True
+                        continue
+                    if store is self.seen and value.get('sandbox_alert'):
+                        proc_key = live_proc.get(pane)
+                        if thread is not False and (not proc_key or value['sandbox_alert'] == proc_key):
+                            self._seen_alert_misses.pop(pane, None)
+                            if thread is not None and thread != previous_thread:
+                                value['thread'] = thread
+                                changed = True
+                            continue
+                        misses = self._seen_alert_misses.get(pane, 0) + 1
+                        if misses < 2:
+                            self._seen_alert_misses[pane] = misses
+                            continue
+                        self._seen_alert_misses.pop(pane, None)
+                        del store[pane]
+                        changed = True
+                        continue
                     # The pane went away, or it now runs another conversation.
                     if thread is not False and (thread is None or thread == previous_thread):
                         continue
@@ -382,11 +542,43 @@ class Attention:
                         self.parked[previous_thread] = dict(value, parked_at=now)
                     del store[pane]
                     changed = True
+            for pane in list(self.deferred_alerts):
+                thread = live.get(pane, False)
+                value = self.deferred_alerts[pane]
+                previous_thread = value.get('thread') or None
+                proc_key = live_proc.get(pane)
+                alert_proc = value.get('process')
+                if thread is not False and (not alert_proc or not proc_key or alert_proc == proc_key):
+                    self._deferred_alert_misses.pop(pane, None)
+                    if thread is not None and thread != previous_thread:
+                        value['thread'] = thread
+                        changed = True
+                    continue
+                misses = self._deferred_alert_misses.get(pane, 0) + 1
+                if misses < 2:
+                    self._deferred_alert_misses[pane] = misses
+                    continue
+                self._deferred_alert_misses.pop(pane, None)
+                del self.deferred_alerts[pane]
+                changed = True
             for pane in self.latest.keys() - live.keys():
                 del self.latest[pane]
                 self.checked.pop(pane, None)
             for ask in self.asks.values():
                 changed = self._end_snooze(ask, now) or changed
+            for pane in list(self.deferred_alerts):
+                alert = self.deferred_alerts[pane]
+                changed = self._end_snooze(alert, now) or changed
+                if (pane in live and pane not in self._deferred_alert_misses
+                        and self._active_alert(alert, now)):
+                    self.deferred_alerts.pop(pane)
+                    previous = self.asks.get(pane)
+                    if previous and previous.get('kind') == 'reply' and previous.get('thread'):
+                        self.parked[previous['thread']] = dict(previous, parked_at=now)
+                    alert['pane'] = pane
+                    self.asks[pane] = alert
+                    self._alert_misses.pop(pane, None)
+                    changed = True
         for entry in entries:
             pane = entry['id']
             if pane not in live or live[pane] is None and entry.get('pending_conversation'):
@@ -396,7 +588,7 @@ class Attention:
             summary = needs.summary(status)
             with self.lock:
                 ask, seen = self.asks.get(pane), self.seen.setdefault(pane, {'thread': thread})
-                if not summary and ask and ask['kind'] != 'reply':
+                if not summary and ask and ask['kind'] not in ('reply', 'alert'):
                     del self.asks[pane]  # the prompt left the screen: it was answered, here or in the terminal
                     ask = None
                     changed = True
@@ -407,13 +599,28 @@ class Attention:
                     self._end_snooze(ask, now)
                     self.asks[pane] = ask
                     changed = True
+                elif not ask and pane in self.deferred_alerts:
+                    ask = self.deferred_alerts.pop(pane)
+                    self._deferred_alert_misses.pop(pane, None)
+                    ask['pane'] = pane
+                    self._end_snooze(ask, now)
+                    self.asks[pane] = ask
+                    changed = True
                 if summary:
+                    if self._active_alert(ask, now):
+                        continue
                     replaces_reply = ask and ask['kind'] == 'reply' and ask.get('later')
-                    if ask and ask['kind'] != 'reply' and (ask['next'] != summary['text'] or ask['kind'] != summary['kind']):
+                    replaces_alert = (ask and ask['kind'] == 'alert'
+                                      and seen.get('dismissed') != summary['text'] and self.quiet.get(pane, 0) <= now)
+                    if ask and ask['kind'] not in ('reply', 'alert') and (ask['next'] != summary['text'] or ask['kind'] != summary['kind']):
                         ask.update(kind=summary['kind'], next=summary['text'])
                         changed = True
-                    elif replaces_reply or (not ask and seen.get('dismissed') != summary['text'] and self.quiet.get(pane, 0) <= now):
+                    elif replaces_reply or replaces_alert or (not ask and seen.get('dismissed') != summary['text'] and self.quiet.get(pane, 0) <= now):
+                        if replaces_alert:
+                            self.deferred_alerts[pane] = ask
+                            self._deferred_alert_misses.pop(pane, None)
                         self._start(pane, thread, summary['kind'], summary['text'], now)
+                        self._alert_misses.pop(pane, None)
                         changed = True
                     continue
                 if seen.pop('dismissed', None) is not None:
@@ -433,6 +640,9 @@ class Attention:
             marker = (thread, finished, version)
             checked = self.checked.get(pane)
             if checked != marker:
+                with self.lock:
+                    if self._active_alert(self.asks.get(pane), now):
+                        continue
                 reply, turn_id = reply_of(entry)
                 occurrence = (turn_id if turn_id is not None else finished) if reply else None
                 if reply:
@@ -440,6 +650,8 @@ class Attention:
                     if turn_id is not None or live_turn_ended:
                         changed = self.note_reply(pane, thread, reply, turn_id, now, finished=finished) or changed
                 with self.lock:
+                    if self._active_alert(self.asks.get(pane), now):
+                        continue
                     self.latest[pane] = (marker, occurrence)
                     if reply:
                         self.checked[pane] = marker
@@ -629,6 +841,8 @@ class Attention:
         occurrence = turn_id if turn_id is not None else finished
         with self.lock:
             ask = self.asks.get(pane)
+            if self._active_alert(ask, now):
+                return False
             if thread and turn_id is not None:
                 previous = self.turns.get(thread)
                 history = previous['history'] if previous else []
@@ -645,10 +859,14 @@ class Attention:
             status, text = reply_ask(reply)
             if status == 'yes':
                 urgent = urgent_text(reply)
-                new_occurrence = not ask or ask.get('occ', ask.get('turn')) != occurrence
+                new_occurrence = not ask or ask['kind'] == 'alert' or ask.get('occ', ask.get('turn')) != occurrence
                 is_new_urgent = urgent and (new_occurrence or not ask.get('urgent'))
-                if not ask:
+                if not ask or ask['kind'] == 'alert':
+                    if ask and ask['kind'] == 'alert':
+                        self.deferred_alerts[pane] = ask
+                        self._deferred_alert_misses.pop(pane, None)
                     self._start(pane, thread, 'reply', urgent or text, now)
+                    self._alert_misses.pop(pane, None)
                     ask = self.asks[pane]
                 elif new_occurrence:
                     ask.update(id=secrets.token_hex(6), asked_at=now, later=None, stay=False, back_at=None)
@@ -662,7 +880,7 @@ class Attention:
                 else:
                     ask['call'] = call
                 if is_new_urgent:
-                    ask.update(ping_due=now + URGENT_GRACE, pinged=False)
+                    ask.update(ping_due=now + URGENT_GRACE, pinged=False, ping_try=None)
                 elif not urgent:
                     ask.pop('ping_due', None)
                 ask.pop('agent_send', None)
@@ -718,7 +936,7 @@ class Attention:
         return False
 
     def due_pings(self, now=None):
-        """Send due urgent pings once, after recording the attempts on disk."""
+        """Send due urgent pings. Each try is saved first; an ask counts as pinged once its ping was sent."""
         now = self.clock() if now is None else now
         notifications = []
         changed = False
@@ -727,20 +945,37 @@ class Attention:
                 due = ask.get('ping_due')
                 if due is None or due > now or ask.get('pinged'):
                     continue
+                tries, retry_at = ask.get('ping_try') or (0, 0)
+                if now < retry_at:
+                    continue
                 # Opened, snoozed or moved to Later during the grace: you already know, so no ping.
                 snoozed = (ask.get('snoozed_until') or 0) > now
                 sendable = ask.get('urgent') is True and ask.get('opened') is False and not snoozed and not ask.get('later')
-                ask['pinged'] = True
                 changed = True
-                if sendable:
-                    notifications.append(self.public(ask))
+                if sendable and tries < SEND_TRIES:
+                    ask['ping_try'] = [tries + 1, now + SEND_RETRY]
+                    notifications.append((self.public(ask), due))
+                else:
+                    ask['pinged'] = True
             if changed:
                 self._save(now)
-        for ask in notifications:
+        for ask, due in notifications:
+            finish = partial(self._ping_sent, ask['id'], due)
             try:
-                self.on_urgent(ask)
+                sent = self.on_urgent(ask) if self.on_urgent else _send_ping(ask, finish)
             except Exception:  # A notification must never stop observation.
-                pass
+                sent = False
+            if sent is not None:
+                finish(sent)
+
+    def _ping_sent(self, ask_id, due, sent):
+        """Record a ping that went out. due tells a late result from the next urgent question of the same ask."""
+        with self.lock:
+            # By id: the ask can move to another pane, or wait between panes, while its ping goes out.
+            ask = next((ask for ask in (*self.asks.values(), *self.parked.values()) if ask['id'] == ask_id), None)
+            if sent and ask and ask.get('ping_due') == due:
+                ask['pinged'] = True
+                self._save(self.clock())
 
     @contextmanager
     def agent_delivery(self, pane, thread=None, *, definitely_unsent=()):
@@ -792,10 +1027,10 @@ class Attention:
         now = self.clock()
         with self.lock:
             ask = self.asks.get(pane)
-            if ask_id is not None and (not ask or ask['id'] != ask_id or ask.get('thread') != thread):
+            if ask_id is not None and (not ask or ask['id'] != ask_id or not self._matches_thread(ask, thread)):
                 return False
             self.quiet[pane] = now + QUIET
-            if not ask or (thread is not None and (ask.get('thread') or None) != (thread or None)):
+            if not ask or (thread is not None and not self._matches_thread(ask, thread)):
                 return False
             self._forget(pane, ask)
             if save:
@@ -803,9 +1038,10 @@ class Attention:
         return True
 
     def _forget(self, pane, ask):
-        if ask['kind'] != 'reply':
+        if ask['kind'] not in ('reply', 'alert'):
             # The prompt may stay on screen a moment longer (or for good, after Handled): do not raise it again.
             self.seen.setdefault(pane, {'thread': ask.get('thread')})['dismissed'] = ask['next']
+        self._alert_misses.pop(pane, None)
         del self.asks[pane]
 
     def act(self, pane, thread, action, ask_id=None, entry_id=None, *, seconds=None):
@@ -815,7 +1051,7 @@ class Attention:
             ask = self.asks.get(pane)
             if not ask:
                 return False if ask_id is not None else None
-            if (ask.get('thread') or None) != (thread or None) or ask_id is not None and ask_id != ask['id']:
+            if not self._matches_thread(ask, thread) or ask_id is not None and ask_id != ask['id']:
                 return False
             before = ask.copy()
             seen = self.seen.get(pane)
@@ -1015,15 +1251,30 @@ class Attention:
     def digest_settings(self):
         return {'enabled': self.digest['enabled'], 'hour': self.digest['hour']}
 
-    def digest_due(self, now=None):
-        """The daily summary notification, once a day at the chosen hour (Tether time), when something waits."""
+    def digest_sent(self):
+        """The summary from digest_due(confirm=True) went out: it does not come back that day."""
+        with self.lock:
+            self.digest['sent'] = self.digest['day']
+            self._save(self.clock())
+
+    def digest_due(self, now=None, confirm=False):
+        """The daily summary notification, once a day at the chosen hour (Tether time), when something waits.
+
+        confirm: the caller calls digest_sent() after a send that worked. Until then the summary comes back, at most
+        SEND_TRIES times a day. Without confirm it counts as sent at once."""
         now = now or tether_zone.now()
         today = now.strftime('%Y-%m-%d')
         if not self.digest['enabled'] or now.hour < self.digest['hour'] or self.digest.get('sent') == today:
             return None
         epoch = self.clock()
         with self.lock:
-            self.digest['sent'] = today
+            if confirm:
+                tries = self.digest['tries'] if self.digest['day'] == today else 0
+                if tries >= SEND_TRIES or tries and epoch < self.digest['retry_at']:
+                    return None
+                self.digest.update(day=today, tries=tries + 1, retry_at=epoch + SEND_RETRY)
+            else:
+                self.digest['sent'] = today
             self._save(epoch)
         asks = self.waiting()
         review_count = 0
@@ -1035,6 +1286,8 @@ class Attention:
         except Exception:  # A lesson review must not stop the existing digest.
             pass
         if not asks and not review_count:
+            if confirm:
+                self.digest_sent()  # nothing to say today
             return None
         if asks:
             oldest = age_text(max(0, self.clock() - asks[0]['since']))

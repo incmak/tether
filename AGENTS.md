@@ -67,6 +67,8 @@ Mak approved these rules to cut agent usage. They stay after the test pause ends
   sends the task to your idle test tab instead of a new tab (B1149). Keep its conversation: do not `/clear` it. `list` shows your test tabs.
   Close them with `close --pane %N` when the item is done. A check of how Tether starts, links or closes tabs
   (first run, sign-in, review links) needs a fresh tab: start it without `--test`.
+- To find why a send failed, run `python3 server/agent_send_log_cli.py [--pane %N] [--since "2 hours ago"]`. It reads the
+  journal lines from `_log_failed_send` in `server.py` and `_wake` in `watches.py`. Code that catches a send error must log its reason.
 - Restart the backend after Python or legacy UI changes. Legacy assets load at startup; React assets come from `ui/dist`.
 
 ## Terminal screens change with each agent update

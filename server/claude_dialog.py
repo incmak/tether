@@ -71,7 +71,7 @@ def hints(text):
     return found or None
 
 
-GREYS = {(5, 246), (5, 244), (5, 245), 90}   # secondary text in Claude Code's themes
+GREYS = {(5, 248), (5, 246), (5, 244), (5, 245), 90}   # secondary text in Claude Code's themes
 MONTHS = {'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'}
 SHADES = '·░▒▓█'
 ENTRY_START = re.compile(

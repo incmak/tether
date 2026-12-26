@@ -304,6 +304,7 @@ COMPUTED_ROUTES = {
         'worktree-info',),
     # These URLs come from filesUrl, sizeUrl or the view's file URL.
     ('Chat.tsx', 'GET', 'fetch', 'url'): ('file',),
+    ('ChatPicture.tsx', 'GET', 'fetch', 'smallUrl(shot.url)'): ('file', 'message-image', 'tool-image'),
     ('CreateFields.tsx', 'GET', 'api', 'filesUrl.places()'): ('files/places',),
     ('CreateFields.tsx', 'GET', 'api', "filesUrl.list(folder, false, 'name', true)"): ('files/list',),
     ('Explorer.tsx', 'GET', 'api', 'filesUrl.stat(target.select)'): ('files/stat',),
@@ -313,6 +314,10 @@ COMPUTED_ROUTES = {
     ('Explorer.tsx', 'GET', 'api', 'filesUrl.stat(detailPath)'): ('files/stat',),
     ('Explorer.tsx', 'GET', 'api', 'filesUrl.preview(detailPath)'): ('files/preview',),
     ('Explorer.tsx', 'GET', 'api', 'filesUrl.stat(cwd)'): ('files/stat',),
+    ('Explorer.tsx', 'GET', 'api', 'filesUrl.stat(typedPath(text, cwd))'): ('files/stat',),
+    ('Explorer.tsx', 'GET', 'api', 'filesUrl.preview(stat.path)'): ('files/preview',),
+    ('ExplorerPhone.tsx', 'GET', 'api', 'filesUrl.stat(typedPath(text, cwd))'): ('files/stat',),
+    ('folderWatch.ts', 'GET', 'api', 'filesUrl.stat(path)'): ('files/stat',),
     ('ExplorerPhone.tsx', 'POST', 'api', 'filesUrl.secrets()'): ('files/secrets',),
     ('ExplorerPhone.tsx', 'GET', 'api', 'filesUrl.places()'): ('files/places',),
     ('ExplorerPhone.tsx', 'GET', 'api', 'url'): ('files/list', 'files/search'),
@@ -334,7 +339,6 @@ COMPUTED_ROUTES = {
     ('HeldNotes.tsx', 'POST', 'api', '`${PATH}/drop`'): ('friday-notes/drop',),
     ('Live.tsx', 'GET', 'api', 'BACKLOG_PATH'): ('projects/backlog',),
     ('Live.tsx', 'POST', 'api', '`${BACKLOG_PATH}-add`'): ('projects/backlog-add',),
-    ('Live.tsx', 'POST', 'api', '`${BACKLOG_PATH}-start`'): ('projects/backlog-start',),
     ('MacPairing.tsx', 'GET', 'reach', 'EXTENSION_ZIP'): ('browser/extension/download',),
     ('PersonalNotes.tsx', 'GET', 'api', 'PATH'): ('projects/personal-notes',),
     ('PersonalNotes.tsx', 'POST', 'api', 'PATH'): ('projects/personal-notes',),
@@ -1291,6 +1295,7 @@ sys.exit(verify_server.main())
         messages = json.loads(body)['messages']
         self.assertEqual([(message['role'], message.get('kind')) for message in messages], [
             ('user', None), ('user', None), ('assistant', None), ('user', None), ('assistant', None),
+            ('user', None), ('assistant', None),  # B1546: the partial audit with its Not checked list
             ('assistant', 'advisor'), ('assistant', 'actions'), ('assistant', 'advisor'), ('user', None), ('user', None),
         ])
         self.assertEqual([message['advisor']['status'] for message in messages if message.get('kind') == 'advisor'],

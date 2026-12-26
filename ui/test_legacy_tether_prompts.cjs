@@ -240,7 +240,7 @@ async function testAsks(page, answers) {
   assert.equal(await other.inputValue(), '', 'picking a radio clears custom text')
   await other.fill('  A table  ')
   assert.equal(await list.isChecked(), false)
-  await post(() => other.press('Enter'), 'answer', { answers: { 'Which layout?': 'A table' } })
+  await post(() => other.press('Enter'), 'answer', { answers: { 'Which layout?': { other: 'A table' } } })
 
   const questions = [singleQuestion, multiQuestion]
   send = await open(questions)
@@ -300,7 +300,7 @@ async function testAsks(page, answers) {
   await card.getByRole('alert').filter({ hasText: applying }).waitFor()
   assert.equal(await send.isEnabled(), true, 'a hold conflict allows retry')
   assert.equal(await extra.inputValue(), '  Dates  ')
-  await post(() => extra.press('Enter'), 'answer', { answers: { [layout]: 'Rows', [details]: 'Counts, Dates' } }, 'new-ask-nonce')
+  await post(() => extra.press('Enter'), 'answer', { answers: { [layout]: { other: 'Rows' }, [details]: { selected: ['Counts'], other: 'Dates' } } }, 'new-ask-nonce')
 
   for (const [choice, label] of [['deny', 'Chat about this'], ['handoff', 'Answer from the screen']]) {
     await open([singleQuestion])
@@ -322,10 +322,11 @@ async function testAnswerRules(page) {
   const emojiOptions = { ...singleQuestion, options: [{ label: emoji }, { label: 'List' }] }
   const notesOption = { ...multiQuestion, options: [{ label: '(notes only)' }, { label: 'Counts' }] }
   const cjk = '界'.repeat(1500)
+  // Typed text travels as { other: text }, so its wrapper takes 11 bytes of the limit.
   const cases = [
-    { name: 'ASCII below limit', fields: [[longKey, 'x'.repeat(1997)]], size: 16383 },
-    { name: 'ASCII at limit', fields: [[longKey, 'x'.repeat(1998)]], size: 16384 },
-    { name: 'ASCII above limit', fields: [[longKey, 'x'.repeat(1999)]], size: 16385, hint: tooLong },
+    { name: 'ASCII below limit', fields: [[longKey, 'x'.repeat(1986)]], size: 16383 },
+    { name: 'ASCII at limit', fields: [[longKey, 'x'.repeat(1987)]], size: 16384 },
+    { name: 'ASCII above limit', fields: [[longKey, 'x'.repeat(1988)]], size: 16385, hint: tooLong },
     { name: 'two CJK answers', fields: [[singleQuestion, cjk], [multiQuestion, cjk]], hint: tooLong },
     { name: 'emoji-heavy answer', fields: [[emojiOptions, emoji]], hint: tooLong },
     { name: 'escaped ASCII at limit', fields: [[escapedOptions, escaped]], size: 16384 },
@@ -338,7 +339,11 @@ async function testAnswerRules(page) {
   ]
   const inputs = cases.map(({ fields }) => ({
     questions: fields.map(([question]) => question),
-    answers: Object.fromEntries(fields.map(([question, value]) => [question.question, value])),
+    answers: Object.fromEntries(fields.map(([question, value, typed, picks]) => {
+      if (Array.isArray(value) || question.options.some(({ label }) => label === value)) return [question.question, value]
+      const other = typed ?? value
+      return [question.question, question.multiSelect ? { selected: picks ?? [], other } : { other }]
+    })),
   }))
   const verdicts = JSON.parse(execFileSync('python3', ['-c', `
 import json, sys
@@ -423,10 +428,15 @@ async function main() {
           state.attention = null
           return route.fulfill({ json: { status: answers.at(-1).choice === 'handoff' ? 'handoff' : 'submitted' } })
         }
+        if (endpoint === 'message') {
+          state.posts = (state.posts ?? 0) + 1
+          if (state.send === 'lost') return route.abort('connectionreset')
+          if (state.send === 'unconfirmed') return route.fulfill({ status: 503, json: { error: 'Tether pressed Enter, so delivery is unconfirmed.', code: 'delivery-unconfirmed' } })
+        }
         if (request.method() !== 'GET') return route.fulfill({ json: { accepted: true, delivery: 'queued' } })  // never a real write
         if (endpoint === 'sessions') return route.fulfill({ json: { sessions: [pane], default_thread: pane.thread } })
-        if (endpoint === 'chat') return route.fulfill({ json: { ...pane, session: pane.id, writable: state.writable ?? pane.writable,
-          messages: state.messages, busy: state.busy, earlier: 0, approval: state.approval, attention: state.attention, holdEpoch: state.holdEpoch } })
+        if (endpoint === 'chat') return route.fulfill({ json: { ...pane, session: pane.id, thread: 'thread' in state ? state.thread : pane.thread, writable: state.writable ?? pane.writable,
+          messages: state.messages, queued: state.queued ?? [], busy: state.busy, earlier: 0, approval: state.approval, attention: state.attention, holdEpoch: state.holdEpoch } })
         return route.fulfill({ json: {} })
       }
       if (url.pathname === '/mobile/chat/') return route.fulfill({ contentType: 'text/html', body: await fs.readFile(path.join(assets, 'index.html')) })
@@ -513,6 +523,55 @@ async function main() {
     state.messages = [...state.messages, user(11, words)]
     await settle(page, () => document.querySelector('#chat .pending-message') === null)
     assert.equal(await userText('Pasted by hand').count(), 1, 'your own echo confirms the send')
+
+    // B1657: when the result of a send is not known, the page checks the chat. The draft stays until the message shows.
+    const says = text => settle(page, text => document.querySelector('#notice').textContent === text, text)
+    const box = page.locator('#message')
+    for (const [send, width] of [['unconfirmed', 320], ['lost', 1280]]) {
+      Object.assign(state, { send, posts: 0, busy: true, messages: [user(1, 'Go on.')], queued: [{ text: 'Go on.', time: null }] })
+      await page.setViewportSize({ width, height: 900 })
+      await page.goto(`${origin}/mobile/chat/?session=%2521`)
+      await settle(page, () => document.getElementById('working')?.hidden === false)
+      await box.fill('Go on.')
+      await page.locator('#send').click()
+      await says('Checking delivery…')
+      if (shots) await page.screenshot({ path: path.join(shots, `legacy-checking-${width}.png`) })
+      // The equal prompt from before moves from the queue into the chat: it is not this send. A second tap sends nothing.
+      Object.assign(state, { messages: [...state.messages, user(20, 'Go on.')], queued: [] })
+      await settle(page, () => document.querySelectorAll('#chat article.message.user').length === 2)
+      await page.locator('#send').click()
+      assert.equal(await box.inputValue(), 'Go on.', `${send}: the draft stays during the check`)
+      state.messages = [...state.messages, user(21, 'Go on.')]
+      await settle(page, () => document.querySelector('#message').value === '')
+      assert.equal(await page.locator('#notice').textContent(), 'Delivered.')
+      assert.equal(state.posts, 1, `${send}: one post`)
+      // The agent stops and the chat never shows the next one.
+      state.busy = false
+      await box.fill('Never arrives.')
+      await page.locator('#send').click()
+      await says('Checking delivery…')
+      await page.waitForFunction(() => document.querySelector('#notice').textContent === 'Delivery unknown. Check the chat before you send it again.', null, { timeout: 20000 })
+      if (shots) await page.screenshot({ path: path.join(shots, `legacy-unknown-${width}.png`) })
+      assert.equal(await box.inputValue(), 'Never arrives.', `${send}: the draft stays`)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${width} px: no side scroll`)
+    }
+    // The first message of a new conversation: the thread id arrives with it.
+    Object.assign(state, { send: 'unconfirmed', posts: 0, busy: true, messages: [], thread: null })
+    await page.goto(`${origin}/mobile/chat/?session=%2521`)
+    await settle(page, () => document.getElementById('working')?.hidden === false)
+    await box.fill('First message.')
+    await page.locator('#send').click()
+    await says('Checking delivery…')
+    Object.assign(state, { thread: 'new-thread' })
+    await page.waitForTimeout(2500)
+    assert.equal(await box.inputValue(), 'First message.', 'The draft follows the new thread')
+    assert.equal(await page.locator('#notice').textContent(), 'Checking delivery…')
+    state.messages = [user(1, 'First message.')]
+    await settle(page, () => document.querySelector('#message').value === '')
+    assert.equal(state.posts, 1)
+    delete state.thread
+    Object.assign(state, { send: undefined, busy: false, queued: undefined })
+    await page.setViewportSize({ width: 320, height: 900 })
 
     // 3. The working indicator and Stop follow the latest prompt, also when Tether sent it.
     state.messages = [user(1, 'Please fix the login page.'), user(12, 'A status update.', { source: 'tether', prompt: 'status' })]

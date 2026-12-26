@@ -138,6 +138,9 @@ class AgentTabsTests(unittest.TestCase):
             owner = dict(agent_tabs.helper_tabs.new_record(caller), root_pane=caller['id'])
             yield 'gabcdef12', 'Task', owner
         self.enterContext(patch.object(agent_tabs, '_start_group', start_group))
+        self.running = self.enterContext(patch.object(agent_tabs.agents, 'running_agent', return_value=77))
+        self.enterContext(patch.object(agent_tabs, 'START_STEADY', 0))
+        self.enterContext(patch.object(agent_tabs, 'START_POLL', 0))
 
     def request(self, payload, headers=None, peer='127.0.0.1', denied=False, path=agent_tabs.PATH, hook=True):
         handler = object.__new__(server.Handler)
@@ -355,6 +358,72 @@ class AgentTabsTests(unittest.TestCase):
                                            'thread': 'ignored', 'name': 'New tab', 'cwd': str(self.root)}),
                              (201, {'pane': '%15', 'name': 'New tab'}))
 
+    def test_start_fails_when_the_agent_never_runs(self):
+        # B1077: the launcher printed an error and the shell came back, but start answered 201.
+        made = {'path': str(self.root), 'branch': 'fix-it', 'deps': []}
+        self.run.return_value = Mock(returncode=0, stdout='$ claude\ntether-claude: claude is not on PATH.\n$ \n\n')
+
+        def look(pane, run):
+            self.assertFalse(server.SEND_LOCK.locked())  # the wait must not block writes to other tabs
+            return None
+
+        self.running.side_effect = look
+        for worktree in ({}, {'worktree': 'fix-it'}):
+            with self.subTest(worktree=worktree), patch.object(agent_tabs, 'START_WAIT', 0), \
+                    patch.object(agent_tabs.worktrees, 'from_body', return_value=made), \
+                    patch.object(agent_tabs.worktrees, 'keeping', return_value=contextlib.nullcontext()), \
+                    patch.object(delegate, 'start', return_value=('%15', 'Task')) as start:
+                status, reply = self.request({'action': 'start', 'agent': 'claude', 'message': 'Go', **worktree})
+                self.assertEqual((status, reply['pane'], reply['name']), (502, '%15', 'Task'))
+                self.assertIn('claude is not running in the new tab %15', reply['error'])
+                self.assertIn('tether-claude: claude is not on PATH.', reply['error'])
+                start.assert_called_once()
+
+    def test_a_failed_review_start_removes_only_its_own_link(self):
+        made = {'path': str(self.root), 'branch': 'fix-it', 'deps': []}
+        self.run.return_value = Mock(returncode=0, stdout='$ \n')
+        for review, pair in (('new', ('%12', '%15')), ('source', ('%15', '%12')), (True, ('%15', '%12'))):
+            for worktree in ({},) if review == 'new' else ({}, {'worktree': 'fix-it'}):
+                for pid in (None, 77):
+                    def start(*_args, **_kwargs):
+                        for worker, reviewer in (pair, ('%12', '%16'), ('%17', '%12')):
+                            review_links.add(worker=worker, reviewer=reviewer, reviewer_thread=None, name='Task',
+                                             agent='claude')
+                        return '%15', 'Task'
+
+                    with self.subTest(review=review, worktree=worktree, pid=pid), \
+                            patch.object(agent_tabs, 'START_WAIT', 0.05), \
+                            patch.object(agent_tabs.worktrees, 'from_body', return_value=made), \
+                            patch.object(agent_tabs.worktrees, 'keeping', return_value=contextlib.nullcontext()), \
+                            patch.object(delegate, 'start', side_effect=start):
+                        self.running.return_value = pid
+                        status, _ = self.request({'action': 'start', 'agent': 'claude', 'message': 'Go',
+                                                  'review': review, **worktree})
+                        links = {(worker, reviewer) for worker, reviewers in review_links.reviewed_by().items()
+                                 for reviewer in reviewers}
+                        self.assertEqual(status, 201 if pid else 502)
+                        self.assertEqual(links, {('%12', '%16'), ('%17', '%12')} | ({pair} if pid else set()))
+                    for worker, reviewer in (pair, ('%12', '%16'), ('%17', '%12')):
+                        review_links.remove(worker, reviewer)
+
+    def test_an_acp_start_is_not_checked_again(self):
+        self.running.return_value = None
+        with patch.object(agent_tabs, 'START_WAIT', 0), \
+                patch.object(delegate, 'start', return_value=('%15', 'Task')) as start:
+            status, _ = self.request({'action': 'start', 'agent': 'antigravity', 'channel': 'acp', 'message': 'Go'})
+        self.assertEqual(status, 201)
+        start.assert_called_once()
+        self.running.assert_not_called()
+
+    def test_start_waits_for_a_slow_agent_and_refuses_one_that_exits_at_once(self):
+        with patch.object(agent_tabs, 'START_STEADY', 0.05), patch.object(agent_tabs, 'START_POLL', 0.01):
+            self.running.side_effect = [None, subprocess.TimeoutExpired('ps', 5), None, *[77] * 1000]
+            self.assertIsNone(agent_tabs._start_problem('%15', 'codex', self.run))
+            self.run.return_value = Mock(stdout='')
+            self.running.side_effect = [77, *[None] * 1000]
+            with patch.object(agent_tabs, 'START_WAIT', 0.1):
+                self.assertIn('It shows no output.', agent_tabs._start_problem('%15', 'codex', self.run))
+
     def mock_test_starts(self):
         for entry in self.entries:
             entry['tmux_session'] = '$1'
@@ -467,7 +536,7 @@ class AgentTabsTests(unittest.TestCase):
             self.assertEqual(self.request({'action': 'wait', 'pane': '%13'}), (200, {
                 'status': 'finished', 'pane': '%13', 'reply': self.reply.return_value, 'truncated': False}))
         self.assertEqual(self.request({'action': 'list'}), (200, {'reviewing': [], 'reviewers': [], 'tests': [
-            {'pane': '%13', 'name': 'Antigravity test', 'agent': 'antigravity'}]}))
+            {'pane': '%13', 'name': 'Antigravity test', 'agent': 'antigravity'}], 'crashed': []}))
 
     def test_vertex_test_send_refuses_a_pane_relaunched_with_consumer_sign_in(self):
         self.mock_test_starts()
@@ -1177,12 +1246,23 @@ class AgentTabsTests(unittest.TestCase):
         self.assertEqual(self.request({'action': 'list'}), (200, {
             'reviewing': [{'pane': '%13', 'name': 'Reviewer', 'held': False}],
             'reviewers': [{'pane': '%13', 'name': 'Reviewer', 'held': False},
-                          {'pane': '%14', 'name': 'Second reviewer', 'held': False}], 'tests': []}))
+                          {'pane': '%14', 'name': 'Second reviewer', 'held': False}], 'tests': [], 'crashed': []}))
         self.assertEqual(self.request({'action': 'list', 'session': '%13'}), (200, {
             'reviewing': [{'pane': '%12', 'name': 'Source', 'held': False}],
-            'reviewers': [{'pane': '%12', 'name': 'Source', 'held': False}], 'tests': []}))
+            'reviewers': [{'pane': '%12', 'name': 'Source', 'held': False}], 'tests': [], 'crashed': []}))
         self.assertEqual(read_panes.call_count, 2)
-        self.run.assert_not_called()
+        self.assertEqual({call.args[0][1] for call in self.run.call_args_list}, {'list-panes'})
+
+    @patch.object(agent_tabs.helper_tabs, 'read_panes', return_value={})
+    def test_list_names_tabs_this_tab_opened_whose_agent_exited(self, _read_panes):
+        record = json.dumps(dict(owner_pane='%12', owner_thread=THREAD, sent_at=1, kind='own'))
+        rows = {'list-panes': f'%20\t200\t0\tzsh\t\t{record}\tB9 fix\n', '-eo': '1 0 tmux\n200 1 zsh\n'}
+        self.run.side_effect = lambda argv, **_kwargs: subprocess.CompletedProcess(argv, 0, rows[argv[1]], '')
+        crashed = [{'pane': '%20', 'name': 'B9 fix'}]
+        self.assertEqual(self.request({'action': 'list'})[1]['crashed'], crashed)
+        self.assertEqual(self.request({'action': 'list', 'session': '%13'})[1]['crashed'], [])
+        self.entries[0]['thread'] = '99999999-9999-4999-8999-999999999999'  # the opener changed conversations
+        self.assertEqual(self.request({'action': 'list'})[1]['crashed'], [])
 
     @patch.object(agent_tabs.helper_tabs, 'read_panes', return_value={})
     def test_list_shows_hold_to_both_participants(self, _read_panes):
@@ -1191,9 +1271,9 @@ class AgentTabsTests(unittest.TestCase):
         self.assertEqual(self.request(dict(action='hold', worker='%12', reviewer='%13')), (200, {'held': True}))
         self.assertEqual(self.request({'action': 'list'}), (200, {'reviewing': [], 'reviewers': [
             {'pane': '%13', 'name': 'Reviewer', 'held': True},
-            {'pane': '%14', 'name': 'Second reviewer', 'held': False}], 'tests': []}))
+            {'pane': '%14', 'name': 'Second reviewer', 'held': False}], 'tests': [], 'crashed': []}))
         self.assertEqual(self.request({'action': 'list', 'session': '%13'}), (200, {
-            'reviewing': [{'pane': '%12', 'name': 'Source', 'held': True}], 'reviewers': [], 'tests': []}))
+            'reviewing': [{'pane': '%12', 'name': 'Source', 'held': True}], 'reviewers': [], 'tests': [], 'crashed': []}))
 
     def test_list_shows_only_live_owned_test_tabs_for_all_marks(self):
         self.mock_test_starts()
@@ -1208,7 +1288,7 @@ class AgentTabsTests(unittest.TestCase):
             self.mark_test_tab(entry, owner_pane='%13' if pane == '%17' else caller['id'])
         self.assertEqual(self.request({'action': 'list'}), (200, {'reviewing': [], 'reviewers': [], 'tests': [
             {'pane': '%13', 'name': 'Reviewer', 'agent': 'claude'},
-            {'pane': '%14', 'name': 'Codex test', 'agent': 'codex'}]}))
+            {'pane': '%14', 'name': 'Codex test', 'agent': 'codex'}], 'crashed': []}))
         self.test_read.assert_called_once_with(self.run)
         self.test_status.assert_not_called()
 
@@ -1602,7 +1682,7 @@ class CLITests(unittest.TestCase):
                             ('X-tether-client', 'agent-cli'), ('X-tether-pane', '%12'),
                             ('Cookie', auth.COOKIE + '=derived-credential')):
             self.assertEqual(request.get_header(name), value)
-        self.assertEqual(self.opener.open.call_args.kwargs, {'timeout': 30})
+        self.assertEqual(self.opener.open.call_args.kwargs, {'timeout': 60})
         self.assertEqual(self.build.call_args.args[0].proxies, {})
         self.token.read_text.assert_called_once_with()
         self.credential.assert_called_once_with('test-secret')

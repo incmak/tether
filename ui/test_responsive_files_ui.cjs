@@ -93,6 +93,7 @@ async function main() {
           return respond({ path: url.searchParams.get('path'), entries: rows, hits: rows, truncated: false, repo: null })
         }
         if (key === 'files/stat') return respond({ path: url.searchParams.get('path'), size: 123456, modified: NOW, git: null, owner: 'fixture', mode: '644', mime: 'text/plain' })
+        if (key === 'files/thumb') return route.fulfill({ status: 415, json: { error: 'No thumbnail.' } })
         if (key === 'files/preview') return respond({ kind: 'text', lines: ['# A heading', LONG, 'A second line.'], truncated: false })
         if (key === 'files/raw' && /\.(docx|pptx)$/.test(url.searchParams.get('path') || '')) return route.fulfill({ contentType: 'application/octet-stream', body: await fs.readFile(path.join(FIXTURES, 'responsive.' + url.searchParams.get('path').split('.').pop())) })
         if (key === 'files/raw' && url.searchParams.get('path')?.endsWith('.xlsx')) return route.fulfill({ contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', body: officeBytes })

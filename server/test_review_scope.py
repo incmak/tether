@@ -450,6 +450,75 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         path.write_text(json.dumps({'session_id': HELPER_SESSION, 'lineage': lineage}))
         return path
 
+    def hooked_git(self, *args, cwd):
+        """Git with the installed Tether hooks, as a tab of SESSION runs it."""
+        env = {**os.environ, 'TETHER_COMMIT_GATE_LOG': str(self.log), 'CLAUDECODE': '1',
+               'CLAUDE_CODE_SESSION_ID': SESSION}
+        return subprocess.run(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                               '-c', 'commit.gpgsign=false', *args],
+                              cwd=cwd, env=env, capture_output=True, check=True, text=True).stdout.strip()
+
+    def recorded_rows(self):
+        return server.review_gate_records()[0]['claude', SESSION]
+
+    def test_hooks_record_each_landing_so_no_reflog_is_needed(self):
+        self.entry['process_start'] = '1234'
+        other = self.start.parent / 'side'
+        self.git('worktree', 'add', '-qb', 'side', str(other))
+        for args in (('commit', '-qm', 'Plain', '--allow-empty'), ('commit', '-qm', 'Amended', '--amend', '--allow-empty'),
+                     ('merge', '-q', '--no-ff', '-m', 'Merge side', 'side')):
+            with self.subTest(args=args):
+                if args[0] == 'merge':
+                    self.git('commit', '-qm', 'Side', '--allow-empty', cwd=other)
+                self.hooked_git(*args, cwd=self.work)
+                self.assertEqual(self.recorded_rows()[0]['commit'], self.git('rev-parse', 'HEAD', cwd=self.work))
+        self.git('reflog', 'expire', '--expire=all', '--all', cwd=self.work)
+        with patch.object(server.commit_gate, 'record_landed') as prove:
+            self.assertEqual(server._review_target(self.entry)[0], str(self.work))
+            prove.assert_not_called()
+
+    def test_removed_worktree_of_a_recorded_landing_yields_only_to_a_folder_that_holds_the_commit(self):
+        self.hooked_git('commit', '-qm', 'Landed', '--allow-empty', cwd=self.work)
+        self.git('worktree', 'remove', str(self.work))
+        follow_up = {**self.entry, 'review_after': 100, 'review_folder': str(self.work)}
+        for entry in (self.entry, follow_up):
+            target = server._review_target(entry)[0]  # not merged: the work would be hidden
+            self.assertIsInstance(target, review_links.ScopeUnconfirmed)
+        self.git('merge', '-q', 'work')
+        for entry in (self.entry, follow_up):
+            self.assertEqual(server._review_target(entry)[0], str(self.start))
+
+    def test_moved_or_unreadable_worktree_of_a_recorded_landing_holds(self):
+        self.hooked_git('commit', '-qm', 'Landed', '--allow-empty', cwd=self.work)
+        self.git('merge', '-q', 'work')
+        lstat = os.lstat
+
+        def unreadable(path, *args, **kwargs):
+            if os.fspath(path) == str(self.work):
+                raise PermissionError(path)
+            return lstat(path, *args, **kwargs)
+
+        with (patch.object(server.commit_gate, 'cached_git_dir_matches', return_value=False),
+              patch.object(server.os, 'lstat', unreadable)):
+            self.assertIsInstance(server._review_target(self.entry)[0], review_links.ScopeUnconfirmed)
+        self.git('worktree', 'move', str(self.work), str(self.work) + ' moved')
+        self.assertIsInstance(server._review_target(self.entry)[0], review_links.ScopeUnconfirmed)
+
+    def test_landing_hooks_report_refusals_and_uninstall_errors(self):
+        hooks = self.start / '.git' / 'hooks'
+        (hooks / 'post-merge').write_text('#!/bin/sh\n')
+        message = server.commit_gate.install_hook(str(self.start))
+        self.assertIn("'' '' '' '' post-commit || true", message)
+        self.assertIn('post-commit hook', message)
+        (hooks / f'post-commit.tether-old.{os.getpid()}').write_text('')
+        with self.assertRaises(server.commit_gate.GateError):
+            server.commit_gate.install_hook(str(self.start), uninstall=True)
+
+    def test_commit_without_a_commit_msg_row_binds_nothing(self):
+        self.hooked_git('commit', '-qm', 'No row', '--no-verify', '--allow-empty', cwd=self.work)
+        self.assertEqual([json.loads(line)['event'] for line in self.log.read_text().splitlines()], ['commit'])
+        self.assertEqual(server.review_gate_records()[0], {})
+
     def test_tool_commits_bind_review_to_the_worktree_root_and_back_to_start(self):
         self.remove_commit_msg_hook()
         subdir = self.work / 'subdir'

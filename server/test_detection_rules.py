@@ -16,10 +16,10 @@ import terminal_replies
 # module, (rules file, JSON name), public attribute, original text, original flags
 ORIGINALS = [
     ('terminal_input', ('claude', 'SPINNER'), 'CLAUDE_SPINNER',
-     r"^[✻✶✽✢·*]\s+[^\W\d_](?:[^\W\d_]|[-'’ ])*…(?:\s*\((?:\d+(?:h|m|s)\b|[↑↓]\s*\d)|\s*$)", 0),
+     r"^[✻✶✽✢·*]\s+[^\W\d_](?:[^\W\d_]|[-'’ ])*…(?:\s*\((?:running [A-Za-z]+ hook(?:s… \d+/\d+)? · )?(?:\d+(?:h|m|s)\b|[↑↓]\s*\d)|\s*$)", 0),
     ('terminal_input', ('common', 'APPROVAL_QUESTION'), 'APPROVAL_QUESTION', (r'^(?:Claude has written up a plan.*Would you like to proceed|Ready to code\?|Quick safety check|'
     r'Run this command\?|Would you like to \w+|Do you want to (?:proceed|allow|approve|make this edit|create)|'
-    r'Do you trust|Trust this (?:folder|directory|project)|Allow access to|Allow this|'
+    r'Do you trust|Trust this (?:folder|directory|project|repository)|Allow access to|Allow this|'
     r'trust.{0,100}(?:folder|directory|project)|(?:folder|directory|project).{0,100}trust)'), re.I),
     ('terminal_input', ('common', 'DIALOG_FRAME'), 'DIALOG_FRAME', (r'^\s*(?:[─━═╌╍┄┅\-_]{3,}|Do you want to proceed\?)\s*$'), 0),
     ('terminal_input', ('common', 'NUMBERED_ITEM'), 'NUMBERED_ITEM', (r'^\s*[>❯›]?\s*\d+[.)]\s+\S'), 0),
@@ -45,7 +45,7 @@ ORIGINALS = [
     ('terminal_input', ('antigravity', 'AGY_PANEL_FOOTER'), 'AGY_PANEL_FOOTER',
      r'(?P<help>Keyboard: ↑/↓ Navigate ←/→ Switch View esc Close)|(?P<usage>↑/↓ Scroll · pgup/pgdown Page · ctrl\+end Bottom(?: · |\n)ctrl\+home Top · esc Close)', 0),
     ('terminal_input', ('antigravity', 'AGY_PANEL_MODEL_STATUS'), 'AGY_PANEL_MODEL_STATUS', r' {2,}\S(?:.*\S)? · [a-z]+(?: · [1-9]\d* task\(s\) · /tasks)?', 0),
-    ('terminal_input', ('antigravity', 'AGY_STATUS_ROW'), 'AGY_STATUS_ROW', r'^[⠁-⣿] {2}\S', 0),
+    ('terminal_input', ('antigravity', 'AGY_STATUS_ROW'), 'AGY_STATUS_ROW', r'^[⠁-⣿] {1,2}\S', 0),
     ('terminal_input', ('antigravity', 'AGY_STATUS_TIP'), 'AGY_STATUS_TIP', r'^└ Tip: ', 0),
     ('terminal_input', ('antigravity', 'AGY_QUEUED_LAST'), 'AGY_QUEUED_LAST', r'^▸ .*\(alt\+m to send immediately\)$', 0),
     ('terminal_input', ('antigravity', 'AGY_TASK_ROW'), 'AGY_TASK_ROW', r'^  ● \[\d{2}:\d{2}:\d{2}\] \S', 0),
@@ -502,6 +502,8 @@ class InputGuardTests(unittest.TestCase):
                     self.assertEqual(card['id'], terminal.bound_approval(entry, screen)['id'])
                     self.assertRegex(card.pop('screenPrompt'), r'^[0-9a-f]{64}$')
                     self.assertEqual(card.pop('screenKeys'), ['Up', 'Down', 'Enter'])
+                if agent == 'codex':  # B1334: a card off the composer names its screen.
+                    self.assertRegex(card.pop('screenPrompt'), r'^[0-9a-f]{64}$')
                 card['id'] = card.pop('text_id')
                 want = {key: value for key, value in expected.items() if not key.startswith('_')}
                 if agent == 'antigravity':

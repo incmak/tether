@@ -63,7 +63,7 @@ async function agentBrowserChain() {
   now = 0; timers = []
   let subscribe = null
   const react = { useEffect() {}, useRef: value => ({ current: value }), useState: value => [value, () => {}], useSyncExternalStore: (sub, get) => { subscribe = sub; return get() } }
-  const mod = load('AgentBrowser.tsx', { react, 'react-dom': {}, './api': { errorText: String }, './BrowserPanel': {}, './backNav': {} },
+  const mod = load('AgentBrowser.tsx', { react, 'react-dom': {}, './api': { errorText: String }, './answerPress': {}, './BrowserPanel': {}, './backNav': {} },
     { window: fakeWindow, document: { visibilityState: 'visible' }, clearTimeout: fakeWindow.clearTimeout, clearInterval: fakeWindow.clearInterval })
   const calls = []
   const api = (path, body, signal, method, timeout, priority) => {
@@ -112,7 +112,7 @@ async function projectMarks() {
   const effects = []
   const react = { useCallback: fn => fn, useEffect: fn => effects.push(fn), useState: init => [init, () => {}] }
   const stub = {}
-  const mod = load('Project.tsx', { react, './Skeleton': stub, './VoiceField': stub, './SelectMenu': stub, './api': { ApiError: Error, errorText: String }, './hooks': stub, './CodexLevel': stub, './CommitGate': stub, './ClaudeAdvisor': stub, './Autonomy': stub, './AdvisorLog': stub, './LevelUndo': stub, './zone': stub },
+  const mod = load('Project.tsx', { react, './Skeleton': stub, './VoiceField': stub, './SelectMenu': stub, './api': { ApiError: Error, errorText: String }, './hooks': stub, './CodexLevel': stub, './CommitGate': stub, './ClaudeAdvisor': stub, './Autonomy': stub, './AdvisorLog': stub, './LevelUndo': stub, './Outcomes': stub, './zone': stub },
     { setInterval: () => 1, clearInterval() {} })
   const seen = []
   mod.useProjectMarks((path, body, signal, method, timeout, priority) => { seen.push([path, priority]); return Promise.resolve({}) }, true)

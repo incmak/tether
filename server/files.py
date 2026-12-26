@@ -12,11 +12,14 @@ and every change uses those folder descriptors (openat-style). A symlink as the 
 to the freedesktop trash (~/.local/share/Trash) with a .trashinfo file; nothing is deleted for good.
 """
 import codecs
+import collections
 import ctypes
 import datetime
 import errno
 import fcntl
+import fnmatch
 import hashlib
+import heapq
 import json
 import mimetypes
 import os
@@ -28,11 +31,13 @@ import stat
 import sys
 import threading
 import time
+import unicodedata
 import weakref
 import zipfile
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+import file_thumbs
 import paths
 import media_files
 import prefs_sync
@@ -46,6 +51,7 @@ MAX_PATHS = 1000
 MAX_ENTRIES = 5000
 SCAN_LIMIT = 50000
 SEARCH_HITS = 500
+SEARCH_FOUND = 5000  # matches to rank before the walk stops
 SEARCH_SECONDS = 5.0
 SIZE_SECONDS = 15.0
 SECRET_WINDOW = 600
@@ -191,14 +197,14 @@ def lexical(text, root):
 def locate(text, root, allow_secret=False):
     """(lexical path, real path, is_dir, secret) for a read. A secret path passes only when allowed and the window is open."""
     lex = lexical(text, root)
-    calls = paths.CALLS_CONFIG.parent.resolve()
-    if inside(lex, calls):
+    closed = media_files.closed_folders()
+    if media_files.in_closed(lex, closed):
         raise hidden_secret()
     try:
         real = lex.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise gone() from exc
-    if inside(real, calls):
+    if media_files.in_closed(real, closed):
         raise hidden_secret()
     if not inside(real, root):
         raise outside()
@@ -272,12 +278,12 @@ def exists_at(folder, name):
 
 def claim(name, is_dir, create, *, destination=None):
     """Run create(candidate) for name, "name (2)", ... until one does not raise FileExistsError. Returns (name, result)."""
-    calls = paths.CALLS_CONFIG.parent.resolve() if destination is not None else None
+    closed = media_files.closed_folders() if destination is not None else None
     for candidate in numbered(name, is_dir):
         if len(candidate.encode()) > 255:
             break
-        if calls is not None:
-            refuse_calls_write(destination / candidate, calls)
+        if closed is not None:
+            refuse_closed_write(destination / candidate, closed)
         try:
             return candidate, create(candidate)
         except FileExistsError:
@@ -315,7 +321,7 @@ def entry_row(name, path_text, is_dir, link, st, secret):
             'git': None}
 
 
-def scan_entry(dirent, folder_lex, root, show_hidden, window, calls):
+def scan_entry(dirent, folder_lex, root, show_hidden, window, closed):
     """One list/search row for a scandir entry, or None when it is left out."""
     name = dirent.name
     if COPY_STAGE.fullmatch(name) or (name.startswith('.') and not show_hidden):
@@ -332,7 +338,7 @@ def scan_entry(dirent, folder_lex, root, show_hidden, window, calls):
             st = dirent.stat(follow_symlinks=False)
     except (OSError, RuntimeError):
         return None
-    if inside(target, calls):
+    if media_files.in_closed(target, closed):
         return None
     is_dir = stat.S_ISDIR(st.st_mode)
     secret = is_secret(folder_lex / name, root, is_dir) or is_secret(target, root, is_dir)
@@ -354,9 +360,9 @@ def git_info(folder, root):
         return shown(top, root), None, {}
     branch, changes = repo_panel.parse_status(out)
     states, top_parts = {}, parts_of(top, root)
-    calls = paths.CALLS_CONFIG.parent.resolve()
+    closed = media_files.closed_folders()
     for path, item in changes.items():
-        if (inside(top / path, calls) or in_copy_stage(top / path, root)
+        if (media_files.in_closed(top / path, closed) or in_copy_stage(top / path, root)
                 or secret_parts(top_parts + Path(path).parts, path.endswith('/'))):
             continue  # a badge must not reveal a hidden file
         if rel:
@@ -375,10 +381,15 @@ def git_info(folder, root):
     return shown(top, root), branch.get('branch'), states
 
 
+def natural(name):
+    """A sort key that puts "shot 2" before "shot 10"."""
+    return [int(part) if at % 2 else part for at, part in enumerate(re.split(r'(\d+)', name.lower()))], name
+
+
 def sort_entries(entries, sort, order):
     if sort not in ('name', 'modified', 'size', 'kind') or order not in ('asc', 'desc'):
         raise invalid('Sort by name, modified, size or kind; order asc or desc.')
-    by_name = lambda item: (item['name'].lower(), item['name'])
+    by_name = lambda item: natural(item['name'])
     keys = {'name': by_name, 'modified': lambda item: (item['modified'], by_name(item)),
             'size': lambda item: (item['size'] or 0, by_name(item)), 'kind': lambda item: (item['kind'], by_name(item))}
     folders = sorted((item for item in entries if item['dir']), key=keys['name' if sort in ('size', 'kind') else sort],
@@ -395,7 +406,7 @@ def list_folder(text='~', hidden=False, sort='name', order='asc', root=None):
     if not is_dir:
         raise invalid('That is not a folder.')
     window = window_open()
-    calls = paths.CALLS_CONFIG.parent.resolve()
+    closed = media_files.closed_folders()
     entries, leases, truncated = [], [], False
     try:
         with os.scandir(real) as items:
@@ -406,7 +417,7 @@ def list_folder(text='~', hidden=False, sort='name', order='asc', root=None):
                 if dirent.name.endswith(COPY_LEASE_SUFFIX) and COPY_STAGE.fullmatch(dirent.name):
                     leases.append(dirent.name)
                     continue
-                row = scan_entry(dirent, lex, root, hidden, window, calls)
+                row = scan_entry(dirent, lex, root, hidden, window, closed)
                 if row:
                     entries.append(row)
     except OSError as exc:
@@ -496,6 +507,41 @@ def preview(text, root=None):
             'truncated': truncated, 'size': size}
 
 
+def plain_text(text):
+    """Text to compare: one form for composed and decomposed accents, no upper case."""
+    return (text if text.isascii() else unicodedata.normalize('NFC', text)).lower()
+
+
+def search_rank(q):
+    """A function (name, its folder below the searched one) -> rank, or None when a word of q does not match. 0 is best.
+
+    Each word must match, in any order. * and ? are wildcards for the full name. A word with "/" matches the path."""
+    words = plain_text(q).split()
+    if not words:
+        return None
+    phrase = ' '.join(words)
+    # fnmatch builds a pattern that cannot backtrack for long, whatever the word holds.
+    globs = {word: re.compile(fnmatch.translate(word.replace('[', '[[]'))) for word in words if '*' in word or '?' in word}
+    starts = {word: re.compile(r'(?:^|[\W_])' + re.escape(word)) for word in words}
+
+    def rank(name, below):
+        name = plain_text(name)
+        worst = 0
+        for word in words:
+            text = plain_text(below) + name if '/' in word else name
+            if word in globs:
+                if not globs[word].match(text):
+                    return None
+                continue
+            at = text.find(word)
+            if at < 0:
+                return None
+            worst = max(worst, 1 if at == 0 else 2 if starts[word].search(text) else 3)
+        return 0 if phrase in (name, os.path.splitext(name)[0]) else worst
+
+    return rank
+
+
 def search(text='~', q='', hidden=False, root=None):
     root = files_root(root)
     if not isinstance(q, str) or not 1 <= len(q) <= 200:
@@ -503,34 +549,49 @@ def search(text='~', q='', hidden=False, root=None):
     lex, real, is_dir, _ = locate(text or '~', root, allow_secret=False)
     if not is_dir:
         raise invalid('That is not a folder.')
-    needle, hits, truncated, timed_out = q.lower(), [], False, False
+    rank = search_rank(q)
+    if not rank:
+        raise invalid('Type 1 to 200 characters to search.')
+    found, truncated, timed_out, secret = [], False, False, 0
+    # Secret folders have dot names. With hidden files off and the secret window closed they are left out as hidden.
+    tell = hidden or secrets_state()['on']
     started = time.monotonic()
-    calls = paths.CALLS_CONFIG.parent.resolve()
-    queue = [(lex, real)]
-    while queue and not truncated:
-        folder_lex, folder_real = queue.pop(0)
+    closed = media_files.closed_folders()
+    shut = {str(folder) for folder in closed}
+
+    def walks(dirent):
+        """May the walk go into this child? The same rules as scan_entry, on text: a big home has tens of thousands of folders."""
+        name = dirent.name
+        return ((hidden or not name.startswith('.')) and dirent.is_dir(follow_symlinks=False) and name not in SEARCH_SKIP
+                and name not in media_files.PRIVATE and not COPY_STAGE.fullmatch(name) and dirent.path not in shut)
+
+    queue = collections.deque([(str(real), '', 0)])
+    while queue and not truncated and not timed_out:
+        folder, below, depth = queue.popleft()
         try:
-            with os.scandir(folder_real) as items:
-                children = list(items)
+            with os.scandir(folder) as children:
+                for dirent in children:
+                    if time.monotonic() - started > SEARCH_SECONDS:
+                        timed_out = True
+                        break
+                    score = rank(dirent.name, below)
+                    # Every hit passes the full check, whatever the walk did.
+                    row = scan_entry(dirent, lex / below, root, hidden, False, closed) if score is not None else None
+                    if tell and not row and dirent.name in media_files.PRIVATE and dirent.name not in SEARCH_SKIP and dirent.is_dir(follow_symlinks=False):
+                        secret += 1
+                    if row:
+                        found.append(((score, depth, natural(row['name']), row['path']), row))
+                        if len(found) >= SEARCH_FOUND:
+                            truncated = True
+                            break
+                    if walks(dirent):
+                        queue.append((dirent.path, below + dirent.name + '/', depth + 1))
         except OSError:
-            continue
-        for dirent in sorted(children, key=lambda item: item.name.lower()):
-            if time.monotonic() - started > SEARCH_SECONDS:
-                timed_out = True
-                break
-            row = scan_entry(dirent, folder_lex, root, hidden, False, calls)
-            if not row:
-                continue
-            if needle in row['name'].lower():
-                hits.append(row)
-                if len(hits) >= SEARCH_HITS:
-                    truncated = True
-                    break
-            if row['dir'] and not row['link'] and row['name'] not in SEARCH_SKIP:
-                queue.append((folder_lex / row['name'], folder_real / row['name']))
-        if timed_out:
-            break
-    return {'path': shown(lex, root), 'q': q, 'hits': hits, 'truncated': truncated, 'timed_out': timed_out}
+            continue  # a folder that cannot be read has no hits
+    best = heapq.nsmallest(SEARCH_HITS, found, key=lambda item: item[0])
+    return {'path': shown(lex, root), 'q': q, 'hits': [row for _, row in best],
+            'truncated': truncated or len(found) > SEARCH_HITS, 'timed_out': timed_out,
+            'skipped': {'secret': secret}, 'secrets': secrets_state()}
 
 
 def places(session_rows=(), root=None):
@@ -583,7 +644,7 @@ def zip_tops(texts, root):
 
 def walk_tree(real, root, counts, deadline=None):
     """(relative parts, is_dir, stat, folder fd, name) for everything below folder `real`. No symlinks, no secrets."""
-    calls = paths.CALLS_CONFIG.parent.resolve()
+    closed = media_files.closed_folders()
     for dirpath, dirnames, filenames, dirfd in os.fwalk(real, follow_symlinks=False):
         base = Path(dirpath)
         keep = []
@@ -603,7 +664,7 @@ def walk_tree(real, root, counts, deadline=None):
                 counts['links'] += 1
                 continue
             is_dir = stat.S_ISDIR(st.st_mode)
-            if inside(base / name, calls) or is_secret(base / name, root, is_dir):
+            if media_files.in_closed(base / name, closed) or is_secret(base / name, root, is_dir):
                 counts['secret'] += 1
                 continue
             if not is_dir and not stat.S_ISREG(st.st_mode):
@@ -775,6 +836,43 @@ def send_raw(handler, text, download, root):
 
 # ---- writes ----
 
+def send_thumb(handler, text, size, root):
+    """A small WebP of a picture, for the grid and the details pane. The same path checks as send_raw, so no secret files.
+    415 'no-thumb' means that nothing here can shrink this picture (SVG, or no encoder); the page then uses the file itself."""
+    side = file_thumbs.SIDES.get(size)
+    if not side:
+        raise invalid('Size is small or large.')
+    _, real, is_dir, _ = locate(text, root, allow_secret=False)
+    if is_dir or kind_of(real.name, False) != 'image':
+        raise FilesError(415, 'no-thumb', 'That is not a picture.')
+    with os.fdopen(open_read(root, real), 'rb') as stream:
+        st = os.fstat(stream.fileno())
+        if st.st_size > IMAGE_LIMIT:
+            raise FilesError(413, 'too-large', 'That picture is too large for a preview.')
+        name = file_thumbs.name_of(real, st, side)
+        tag = f'"{name}"'
+        data = None
+        if handler.headers.get('If-None-Match') != tag:
+            data = file_thumbs.get(name, side, lambda: stream.read(IMAGE_LIMIT + 1))
+            if not data:
+                raise FilesError(415, 'no-thumb', 'Tether cannot make a small copy of that picture.')
+    handler.send_response(200 if data else 304)
+    if data:
+        handler.send_header('Content-Type', 'image/webp')
+        handler.send_header('Content-Length', str(len(data)))
+    handler.send_header('ETag', tag)
+    # The browser asks each time, so a signed-out page or a file that became secret gets no picture.
+    handler.send_header('Cache-Control', 'private, no-cache')
+    handler.send_header('X-Content-Type-Options', 'nosniff')
+    handler.send_header('Content-Security-Policy', 'sandbox')
+    handler.end_headers()
+    if data:
+        try:
+            handler.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
 class Item:
     """An existing item a write changes: its folder descriptor and name. Close it when done."""
 
@@ -795,9 +893,9 @@ def refuse_share_write(path, ancestors=False):
         raise FilesError(403, 'share', 'Use Share to change files in its managed folder.')
 
 
-def refuse_calls_write(path, calls):
-    """Also protect ancestors from being moved, trashed or copied with the credentials."""
-    if inside(path, calls) or inside(calls, path):
+def refuse_closed_write(path, closed):
+    """Also protect ancestors from being moved, trashed or copied with a closed folder inside."""
+    if media_files.in_closed(path, closed) or any(inside(folder, path) for folder in closed):
         raise hidden_secret()
 
 
@@ -815,15 +913,15 @@ def write_item(text, root):
     lex = lexical(text, root)
     if lex == root:
         raise invalid('Tether does not change the home folder itself.')
-    calls = paths.CALLS_CONFIG.parent.resolve()
-    refuse_calls_write(lex, calls)
+    closed = media_files.closed_folders()
+    refuse_closed_write(lex, closed)
     try:
         parent = lex.parent.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise gone() from exc
     real = parent / lex.name
-    refuse_calls_write(real, calls)
-    refuse_calls_write(real.resolve(), calls)
+    refuse_closed_write(real, closed)
+    refuse_closed_write(real.resolve(), closed)
     if not inside(parent, root):
         raise outside()
     if in_copy_stage(parent, root):
@@ -846,7 +944,7 @@ def write_item(text, root):
 
 
 def refuse_secret_target(folder_lex, folder_real, name, is_dir, root):
-    refuse_calls_write(folder_real / name, paths.CALLS_CONFIG.parent.resolve())
+    refuse_closed_write(folder_real / name, media_files.closed_folders())
     refuse_share_write(folder_real / name, ancestors=True)
     if secret_parts(parts_of(folder_lex, root) + (name,), is_dir) or secret_parts(parts_of(folder_real, root) + (name,), is_dir):
         raise hidden_secret()
@@ -1410,6 +1508,59 @@ def delete(texts, root=None):
     return {'done': done, 'failed': failed}
 
 
+def restore_one(trash_name, text, files_fd, info_fd, root):
+    """Move one trashed item back to where it was. Its .trashinfo file must name the same place."""
+    check_name(trash_name)
+    lex = lexical(text, root)
+    if lex == root:
+        raise invalid('Tether does not change the home folder itself.')
+    folder_lex, folder_real, folder = write_folder(shown(lex.parent, root), root)
+    try:
+        try:
+            st = os.stat(trash_name, dir_fd=files_fd, follow_symlinks=False)
+            with os.fdopen(os.open(trash_name + '.trashinfo', READ_FLAGS, dir_fd=info_fd), 'rb') as info:
+                lines = info.read(16384).decode('ascii', 'replace').splitlines()
+        except FileNotFoundError as exc:
+            raise FilesError(404, 'missing', 'That item is not in the trash any more.') from exc
+        if stat.S_ISLNK(st.st_mode) or 'Path=' + quote(str(folder_real / lex.name), safe='/') not in lines:
+            raise invalid('The trash does not hold that item.')
+        refuse_secret_target(folder_lex, folder_real, lex.name, stat.S_ISDIR(st.st_mode), root)
+        try:
+            rename_noreplace(trash_name, lex.name, src_dir_fd=files_fd, dst_dir_fd=folder)
+        except FileExistsError as exc:
+            raise FilesError(409, 'exists', 'An item with that name is already here.') from exc
+        try:
+            os.unlink(trash_name + '.trashinfo', dir_fd=info_fd)
+        except OSError:
+            pass  # the item is back; a leftover info file only shows as an empty trash entry
+    finally:
+        os.close(folder)
+    return shown(lex, root)
+
+
+def restore(items, root=None):
+    """Undo a delete: items are the {from, trash_name} rows that delete returned."""
+    root = files_root(root)
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_PATHS or not all(
+            isinstance(item, dict) and isinstance(item.get('from'), str) for item in items):
+        raise invalid('Send the items to restore.')
+    done, failed = [], []
+    try:
+        files_fd, info_fd = trash_folders(root)
+    except OSError as exc:
+        raise FilesError(500, 'failed', 'Tether could not open the trash folder.') from exc
+    try:
+        for item in items:
+            try:
+                done.append({'from': item['from'], 'path': restore_one(item.get('trash_name'), item['from'], files_fd, info_fd, root)})
+            except (OSError, FilesError) as exc:
+                failed.append({'path': item['from'], 'error': str(disk_error(exc) if isinstance(exc, OSError) else exc)})
+    finally:
+        os.close(files_fd)
+        os.close(info_fd)
+    return {'done': done, 'failed': failed}
+
+
 # ---- HTTP ----
 
 def answer_error(handler, exc):
@@ -1434,6 +1585,8 @@ def serve_get(handler, path, session_rows=None):
             handler.respond(200, preview(one('path'), root))
         elif action == 'raw':
             send_raw(handler, one('path'), one('download') == '1', root)
+        elif action == 'thumb':
+            send_thumb(handler, one('path'), one('size', 'small'), root)
         elif action == 'size':
             handler.respond(200, size_of(query.get('path', []), root))
         elif action == 'zip':
@@ -1463,7 +1616,7 @@ def serve_post(handler, path):
                 handler.close_connection = True  # the body may be unread
                 raise
             return
-        if action not in ('mkdir', 'rename', 'duplicate', 'copy', 'move', 'delete', 'secrets'):
+        if action not in ('mkdir', 'rename', 'duplicate', 'copy', 'move', 'delete', 'restore', 'secrets'):
             handler.respond(404, {'error': 'Not found', 'code': 'missing'})
             return
         try:
@@ -1489,6 +1642,8 @@ def serve_post(handler, path):
             result = transfer(body.get('paths'), body.get('to'), action == 'move', root)
         elif action == 'delete':
             result = delete(body.get('paths'), root)
+        elif action == 'restore':
+            result = restore(body.get('items'), root)
         else:
             result = set_secrets(body.get('on'))
         handler.respond(200, result)

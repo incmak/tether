@@ -1,0 +1,11 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Probe agent 7
+  general-purpose · 11s · 21.5k tokens · 1 tool · Haiku 5.5
+
+  Progress
+  › Bash(sleep 900)
+
+  Prompt
+  Use Bash with command "sleep 900" in the foreground with timeout 600000, then reply done.
+
+  ← to go back · x to stop · f to foreground · enter/space to close · ctrl+x ctrl+k to stop all agents · esc to close

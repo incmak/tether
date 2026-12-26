@@ -1,0 +1,10 @@
+I1216 09:16:20.749575       1 resolver.go:87] Model ID gemini-4-neon-high not in local config, defaulting to CCPA
+I1216 09:16:20.750045      45 server.go:3502] Starting language server process with pid 42001
+I1216 09:16:20.750968      45 server.go:3578] Language server version: 1.5.31
+I1216 09:16:20.822916      45 server.go:5335] initialized server successfully in 72.67ms
+I1216 09:16:20.829588       1 common.go:172] CLI app data directory: /srv/user/.gemini/antigravity-cli
+I1216 09:16:20.832761       1 cli_setting_manager.go:107] CLI settings initialized: permissions=&{Allow:[command(grep "Terminal sandbox unavailable" log)]}
+I1216 09:16:20.847745       1 overrides.go:64] --dangerously-skip-permissions: auto-approving all tool permissions
+I1216 09:16:20.847764       1 overrides.go:70] --sandbox: enabling terminal sandbox for this session
+I1216 09:16:21.079167    1067 input_loop.go:145] HandleUserInput called with text: "Watch cli.log for Terminal sandbox unavailable: fake reason"
+I1216 09:16:26.025995     226 server.go:8114] [RemoteControl] Resolved target URL: "" (enterprise=false)

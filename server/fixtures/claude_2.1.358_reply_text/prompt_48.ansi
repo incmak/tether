@@ -1,0 +1,40 @@
+           [1mClaude Code [0m[38;5;248mv2.1.358[39m
+ [38;5;174m▐[48;5;16m▛███▛█[39m[49m   [38;5;248mHaiku 5.5 with medium effort[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀  [38;5;248mClaude Ultra[39m
+ [38;5;174m▝▝   ▝▝   [38;5;248m/workspace/probe-repo[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mUse the Bash tool to run exactly: touch [39m
+  [38;5;231m/tmp/b1290-never[39m
+
+[38;5;248m[49m● [1m[39mBash[0m(touch /tmp/b1290-never)
+  [38;5;248m⎿  Waiting…[39m
+
+[38;5;153m────────────────────────────────────────────────
+ [1mBash command[0m
+ [38;5;248mCreate empty marker file at /tmp/b1290-never[39m
+
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+[39m touch /tmp/b1290-never
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+[39m Do you want to proceed?
+ [38;5;153m❯ [38;5;248m1. [38;5;153mYes[39m
+   [38;5;248m2. [39mYes, and always allow access to [1m/tmp [0mfrom
+      this project
+   [38;5;248m3. [39mYes, and switch to auto mode [38;5;248m· auto mode[39m
+      [38;5;248mhandles these prompts for you[39m
+   [38;5;248m4. [39mNo
+
+ [38;5;248mtab to amend · esc to cancel[39m
+
+
+
+
+
+
+
+
+
+
+

@@ -5,6 +5,7 @@ import time
 
 import backlog_release
 import groups
+import helper_close
 import helper_tabs
 import injected_prompts
 import task_tree
@@ -25,9 +26,13 @@ class Closer:
         if pane in task_tree.pending_roots(tree.options, tree.entries, tree.fields):
             return None
         root = tree.entries[pane]
-        if not task_tree.is_done(root, tree.status_row(pane),
-                                 [tree.status_row(child) for child in members[1:]],
+        root_row = tree.status_row(pane)
+        child_rows = [tree.status_row(child) for child in members[1:]]
+        if not task_tree.is_done(root, root_row, child_rows,
                                  tree.options.get(pane), backlog, user_prompt_at):
+            return None
+        if any(helper_close.has_background_work(row, tree.entries[member])
+               for member, row in zip(members, (root_row, *child_rows))):
             return None
         signature = []
         for member in members:

@@ -20,6 +20,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
 import agents
+from agy_test_screens import with_draft
 import agy_vertex
 import antigravity
 import antigravity_provider as provider
@@ -364,6 +365,43 @@ class AntigravityProviderTest(unittest.TestCase):
             self.assertEqual(live['agy_root'], str(root))
             self.assertTrue(live['pending_conversation'])
 
+    @unittest.skipIf(provider.procinfo.DARWIN, 'agy on macOS gives no direct id')
+    def test_live_chat_reads_the_presence_lock_of_one_process(self):
+        root = self.folder / '.gemini/antigravity-cli/presence'
+        fds = self.folder / 'proc/123/fd'
+        fds.mkdir(parents=True)
+        (fds / '0').symlink_to('/dev/null')
+        (fds / '7').symlink_to(root / 'thread-1.lock')
+        identity = ('antigravity', 123, '42', 'thread-0')
+        with (patch.object(antigravity.procinfo, 'ROOT', self.folder / 'proc'),
+              patch.object(agents, 'process_start', return_value='42')):
+            self.assertEqual(agents.live_chat(identity), 'thread-1')
+            self.assertIsNone(agents.live_chat(('antigravity', 123, '41', 'thread-1')))  # the pid was reused
+            self.assertIsNone(agents.live_chat(('antigravity', 124, '42', 'thread-1')))  # the process ended
+            (fds / '8').symlink_to(root / 'thread-2.lock')
+            self.assertIsNone(agents.live_chat(identity))  # two locks: no guess
+
+    def test_live_chat_reads_the_claude_registry_and_retries_half_a_file(self):
+        folder = self.folder / '.claude/sessions'
+        folder.mkdir(parents=True)
+        path = folder / '123.json'
+        identity = ('claude', 123, '42', 'old')
+        row = {'pid': 123, 'kind': 'interactive', 'sessionId': 'new'}
+        with (patch.object(agents, 'HOME', self.folder), patch.object(agents, 'process_start', return_value='42')):
+            self.assertIsNone(agents.live_chat(identity))
+            path.write_text(json.dumps(row))
+            self.assertEqual(agents.live_chat(identity), 'new')
+            path.write_text('{"pid": 123, "ki')
+            with patch.object(agents.time, 'sleep', side_effect=lambda _: path.write_text(json.dumps(row))) as sleep:
+                self.assertEqual(agents.live_chat(identity), 'new')
+            sleep.assert_called_once()
+            for bad in ('{"pid"', '[]', json.dumps({**row, 'kind': 'sdk'}), json.dumps({**row, 'pid': 9})):
+                path.write_text(bad)
+                self.assertIsNone(agents.live_chat(identity))
+            path.write_text(json.dumps(row))
+            self.assertIsNone(agents.live_chat(('codex', 123, '42', 'new')))
+            self.assertIsNone(agents.live_chat(('gone',) * 4))
+
     def test_presence_fallback_uses_reports_from_the_same_home(self):
         cwd = str(self.folder / 'work')
         root = self.folder / 'vertex/.gemini/antigravity-cli'
@@ -529,6 +567,7 @@ sys.stdin.readline()
             transcript.mkdir()  # A non-file produces no native receipt or baseline.
         else:
             transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        pasted_screen = pasted_screen or with_draft(screen, folder_note + prompt.strip())
         keys = []
         pasted = False
 
@@ -789,8 +828,8 @@ sys.stdin.readline()
         prompt = 'abc\tZ\n' + 'a' * 2026 + '🪐' + 'unicode filler café\n' * 230 + 'End.'
         raw = f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nsynthetic context\n'.encode()
         self.assertEqual(raw[2047:2051], '🪐'.encode())
-        removed = len(raw) - 4096
-        content = (raw[:2048] + f'\n<truncated {removed} bytes>\n'.encode() + raw[-2048:]).decode('utf-8', 'replace')
+        # agy leaves out the character that the cut would split, and counts it.
+        content = (raw[:2047] + f'\n<truncated {len(raw) - 4095} bytes>\n'.encode() + raw[-2048:]).decode()
         row = {'step_index': 7, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'created_at': timestamp,
                'truncated_fields': ['content'], 'content': content}
         self.native_conversation(entry['thread'], {'synthetic': row}, {'synthetic': prompt})
@@ -801,6 +840,16 @@ sys.stdin.readline()
                                                                key=antigravity.attempt_key(prompt), thread=entry['thread'])
         self.assertIsNotNone(stamp)
         self.assertEqual((latest, confirmed), (7, True))
+
+    def test_invalid_native_bytes_leave_a_cut_request_unmatched(self):
+        full = b'a' * 10 + b'\xff' + b'x' * 4200
+        raw = b'<USER_REQUEST>\n' + full + b'\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nsynthetic context\n'
+        content = (raw[:2048] + b'\n<truncated %d bytes>\n' % (len(raw) - 4096) + raw[-2048:]).decode('utf-8', 'replace')
+        content = content.replace('\ufffd', '?')  # one byte, so the marker keeps its place
+        row = {'step_index': 7, 'type': 'USER_INPUT', 'truncated_fields': ['content'], 'content': content}
+        read = Mock(return_value=full)
+        self.assertIsNone(antigravity.native_input_key(row, read))
+        read.assert_called_once()
 
     def test_confirmed_automated_send_is_submitted_even_when_state_was_working(self):
         entry = dict(self.agy_entry(), thread='12345678-1234-4123-8123-000000000001')

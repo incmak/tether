@@ -14,14 +14,14 @@
 .history-answer .history-words { color: var(--text); opacity: .86; }
 .history-failed { color: var(--error); }
 .history-delete { display: inline-grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 1px solid transparent; border-radius: var(--radius); background: none; color: var(--muted); cursor: pointer; }
-.history-delete:hover { border-color: var(--line); color: var(--error); }
+@media (hover: hover) { .history-delete:hover { border-color: var(--line); color: var(--error); } }
 .history-delete:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .history-ask { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; padding: 8px 10px; border: 1px solid color-mix(in srgb, var(--error) 45%, var(--line)); border-radius: var(--radius); font-size: 13px; }
 .history-ask > span { flex: 1 1 12em; font-weight: 500; }
 .history-ask button { min-height: 34px; }
 .history-ask .error { flex-basis: 100%; margin: 0; }
 
-.history-dialog { width: min(460px, calc(100vw - 32px)); }
+.history-dialog { width: min(460px, calc(100vw - 32px)); overscroll-behavior: contain; }
 .history-dialog .error { color: var(--error); margin: 0; }
 .history-modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; margin: 0; padding: 0; border: 0; }
 .history-modes legend { grid-column: 1 / -1; margin-bottom: 4px; padding: 0; font-weight: 600; font-size: 13px; }

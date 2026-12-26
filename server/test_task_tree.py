@@ -3,11 +3,13 @@ import unittest_isolated  # noqa: F401
 from contextlib import nullcontext
 import io
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -879,6 +881,32 @@ class Routes(unittest.TestCase):
                     task_tree.manual_mark(self.root, options, server.task_user_prompt_at)
                 append_prompt(self.root, 'A real reply', '2026-11-21T00:03:00Z')
                 self.assertFalse(task_tree.manual_mark(self.root, options, server.task_user_prompt_at))
+
+    def test_quiet_transcript_is_read_once_until_it_changes(self):
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent), patch.dict(server.TASK_PROMPT_AT, clear=True), \
+                    patch.dict(server.TASK_USER_AT, clear=True), \
+                    patch.object(server, 'notification_records', wraps=server.notification_records) as read:
+                self.mark_for_unreadable_prompt(agent)
+
+                def add(text, when, age):
+                    append_prompt(self.root, text, when)
+                    os.utime(self.root['transcript'], (time.time() - age,) * 2)
+
+                add('First', '2026-11-21T00:02:00Z', 5)
+                self.assertEqual([server.task_user_prompt_at(self.root) for _ in range(2)], [1795219320] * 2)
+                self.assertEqual(read.call_count, 2)  # a recent write: its receipt can still come
+                add('Second', '2026-11-21T00:03:00Z', 100)
+                self.assertEqual([server.task_user_prompt_at(self.root) for _ in range(3)], [1795219380] * 3)
+                self.assertEqual(read.call_count, 3)
+                server.TASK_USER_AT['%1'] = (self.root['thread'], 1795219999)
+                self.assertEqual(server.task_user_prompt_at(self.root), 1795219999)
+                self.assertEqual(read.call_count, 3)
+                add('Relay\n\n[Tether id 0123456789abcdef]', '2026-11-21T00:04:00Z', 90)
+                for _ in range(2):  # an unknown sender is never saved
+                    with self.assertRaises(injected_prompts.ProvenanceUnknown):
+                        server.task_user_prompt_at(self.root)
+                self.assertEqual(read.call_count, 5)
 
     def test_unknown_prompt_does_not_hide_a_confirmed_reopen(self):
         for agent in ('claude', 'codex'):

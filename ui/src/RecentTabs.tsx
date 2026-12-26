@@ -9,6 +9,7 @@ import type { Session } from './Sidebar'
 import { anchorOf } from './hooks'
 import type { Anchor } from './hooks'
 import { tagDot } from './Organize'
+import { focusTab } from './tabsKeyboard'
 import { wheelSideways } from './wheelSideways'
 import { taskChildren, taskState, taskStateLabel } from './taskTree'
 import { WorkspaceTabCell, WorkspaceTabContent, WorkspaceTabIcon } from './WorkspaceTab'
@@ -297,7 +298,10 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, onReor
       return
     }
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-    const focus = (at: number) => buttons.current.get(orderedPanes[at].id)?.focus()
+    const focus = (at: number) => {
+      const chip = buttons.current.get(orderedPanes[at].id)
+      if (chip) focusTab(chip)
+    }
     switch (event.key) {
       case 'ArrowRight': focus((index + 1) % orderedPanes.length); break
       case 'ArrowLeft': focus((index - 1 + orderedPanes.length) % orderedPanes.length); break

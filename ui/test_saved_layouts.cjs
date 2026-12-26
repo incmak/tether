@@ -12,7 +12,7 @@ function load(file, modules = {}) {
   return exports
 }
 const search = load('src/search.ts')
-const sidebar = { paneTitle: pane => pane.pane_name }
+const sidebar = { paneTitle: pane => pane.pane_name || pane.agent_name || 'Claude' }
 const saved = load('src/savedLayouts.ts', { './search': search, './Sidebar': sidebar, react: {} })
 const { tabsOf, resolveSaved, suggestName, clashOf, tabNames, layoutScore, cleanName } = saved
 const plain = value => JSON.parse(JSON.stringify(value))
@@ -53,6 +53,19 @@ result = resolveSaved(layout(), [pane('%1', '$1', 'Alpha'), pane('%2', '$1', 'Be
 assert.deepEqual(plain(result.snap.panes), ['%1', '%2', '%3'])
 // ... but not when another agent now runs there.
 result = resolveSaved(layout(), [pane('%1', '$1', 'Alpha'), { ...pane('%2', '$1', 'Beta', '/srv/a', 'tNew'), agent: 'codex' }])
+assert.deepEqual(plain(result.snap.panes), ['%1'])
+// A tmux restart gave %1 to a new chat in the same folder and Alpha's chat is closed: Alpha is closed, not that chat (B1245).
+result = resolveSaved(layout(), [pane('%1', '$1', 'Other', '/srv/a', 'tX'), pane('%2', '$1', 'Beta')])
+assert.deepEqual(plain(result.snap.panes), ['%2'])
+assert.deepEqual(plain(result.missing.map(tab => tab.name)), ['Alpha', 'Gamma'])
+// Unnamed chats all show the agent's name, or the session's: neither says that it is the saved chat.
+for (const name of ['Claude', '$1 label']) {
+  const unnamed = layout({ tabs: tabsOf(snap, live).map((tab, at) => at ? tab : { ...tab, name }) })
+  result = resolveSaved(unnamed, [pane('%1', '$1', undefined, '/srv/a', 'tX'), pane('%2', '$1', 'Beta')])
+  assert.deepEqual(plain(result.snap.panes), ['%2'])
+}
+// A cleared chat that has no thread yet keeps its pane under any name.
+result = resolveSaved(layout(), [pane('%1', '$1', 'New chat', '/srv/a', null)])
 assert.deepEqual(plain(result.snap.panes), ['%1'])
 // A saved tab whose old id now holds another saved tab's chat does not take that pane: the thread match comes first.
 result = resolveSaved(layout(), [pane('%1', '$1', 'Beta', '/srv/a', 't2')])

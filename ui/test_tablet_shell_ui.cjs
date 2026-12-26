@@ -17,7 +17,7 @@ const pane = (id, name, state) => ({
 const PANES = [pane(1, 'Release notes', 'Idle'), pane(2, 'Deploy check', 'Working'), pane(3, 'Review result', 'Approval')]
 const EMPTY_BOARD = { revision: 1, projects: [], items: [], stages: [] }
 const IDLE_BROWSER = { enabled: true, available: true, reason: '', agents: [], asks: [] }
-const windowReport = percent => ({ windows: [{ label: '7d', percent, resets_at: null }], reported_at: null })
+const windowReport = percent => ({ windows: [{ label: '7d', percent, resets_at: null }], reported_at: NOW })
 const fixture = {
   'autonomy/review': emptyApiFixtures['autonomy/review'],
   'friday-notes': emptyApiFixtures['friday-notes'],
@@ -240,7 +240,7 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
     const { width, height } = item.getBoundingClientRect()
     return [item.lastElementChild.textContent, width, height]
   }))
-  assert.deepEqual(sizes, ['Home', 'Chats', 'Files', 'Terminals', 'More', 'Backlog', 'Reminders', 'Board', 'Running', 'Used', 'Settings'].map(label => [label, 56, 46]))
+  assert.deepEqual(sizes, ['Home', 'Chats', 'Files', 'Terminals', 'More', 'Backlog', 'Reminders', 'Board', 'Factory', 'Running', 'Used', 'Settings'].map(label => [label, 56, 46]))
   assert.equal(await usage.locator('.tablet-rail-attention').textContent(), '84%')
   await assertFocusRings(page, rail.locator('button'))
 
@@ -1135,7 +1135,7 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
   await measureWhen(strip, ({ node }) => node.scrollLeft === 0)
   await strip.getByRole('tab').last().focus()
   await measureWhen(strip, ({ node }) => node.contains(document.activeElement) && node.scrollLeft > 0)
-  await visible(narrowChat.locator(':scope > .chat-header + .task-chips + .opened-by'))
+  await visible(narrowChat.locator(':scope > .chat-header + .task-chip-row + .opened-by'))
   assert.deepEqual(narrow.errors, [])
   await context.close()
 })
@@ -1206,6 +1206,13 @@ test('tablet rotation keeps the draft, the panel preference, and the saved bubbl
 
   await rail.getByRole('button', { name: 'Files', exact: true }).tap()
   await visible(page.getByRole('region', { name: 'Files', exact: true }))
+  // Files has controls down the whole right edge, so the agents bubble stays off it. The pinned chats stay.
+  await visible(page.locator('.app-shell > .side-pin-bubble'))
+  assert.equal(await bubbles.count(), 1)
+
+  await rail.locator('[data-ui=More]').tap()
+  await page.getByRole('menuitem', { name: 'Share' }).tap()
+  await visible(page.getByRole('region', { name: 'Share', exact: true }))
   await assertDocks({ width: 1200, height: 768, left: 60 })
   await toggle.tap()
   await visible(page.locator('#tablet-sessions'))
@@ -1218,10 +1225,6 @@ test('tablet rotation keeps the draft, the panel preference, and the saved bubbl
   await page.keyboard.press('Escape')
   await hidden(agents)
 
-  await rail.locator('[data-ui=More]').tap()
-  await page.getByRole('menuitem', { name: 'Share' }).tap()
-  await visible(page.getByRole('region', { name: 'Share', exact: true }))
-  await assertDocks({ width: 1200, height: 768, left: 60 })
   await bubbles.last().tap()
   const pins = page.getByRole('dialog', { name: 'Pinned chats' })
   await measureWhen(pins, ({ node }) => node.getBoundingClientRect().left >= 60)

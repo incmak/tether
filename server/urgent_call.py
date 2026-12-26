@@ -55,7 +55,9 @@ def _valid(data):
             return False
         ids.add(call_id)
         if outcome is None:
-            if live is not None or not panes.keys() <= data['asks'].keys():
+            shared = call.get('shared', {})  # startup frees these slots, so a bad record must not stop the server
+            if (live is not None or not panes.keys() <= data['asks'].keys() or not isinstance(shared, dict)
+                    or not shared.keys() <= panes.keys() or not all(isinstance(slots, list) for slots in shared.values())):
                 return False
             live = call_id
     return live == data['live'] and all(
@@ -118,6 +120,34 @@ class Planner:
                 return call['pending']
         # Step 2 wrote bare UUID4 hex reservations before it had a placement driver.
         return bool(re.fullmatch(r'[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}', call_id))
+
+    @staticmethod
+    def _give_back(ask, slots):
+        for slot in slots:
+            if slot == 'hold':
+                ask['hold_slot'] = 'pending'
+            elif slot in ask['decided']:
+                ask['decided'].remove(slot)
+
+    def _lose(self, call):
+        """Close a call whose end Tether did not see. A slot that only shared the call never rang, so free it."""
+        call['outcome'], self.state['live'] = 'lost', None
+        for ask_id, slots in call.pop('shared', {}).items():
+            self._give_back(self.state['asks'][ask_id], slots)
+
+    def lose_live(self):
+        """At startup no session can still run the saved call, so its record must not take in new asks."""
+        with self.lock:
+            call = self._call(self.state['live'])
+            if self.broken or call is None:
+                return
+            self._lose(call)
+            self._dirty = True
+            try:
+                self._save()
+            except OSError:
+                self.log('save_failed')  # The next tick saves again.
+        self.log('outcome', call_id=call['id'], outcome='lost')
 
     def _call(self, call_id):
         return next((call for call in self.state['calls'] if call['id'] == call_id), None)
@@ -241,8 +271,7 @@ class Planner:
             before = deepcopy(self.state)
             live = self._call(self.state['live'])
             if live is not None and live['at'] < now - CALL_MAX:
-                live['outcome'] = 'lost'
-                self.state['live'] = None
+                self._lose(live)
                 events.append(('outcome', dict(call_id=live['id'], outcome='lost')))
                 live = None
             self.state['calls'] = [call for call in self.state['calls'] if call['at'] >= now - 48 * 3600]
@@ -250,6 +279,7 @@ class Planner:
             if live is not None:
                 # A slot that comes due for an ask already on the live call is used by that call.
                 for candidate, ask, slots in eligible:
+                    live.setdefault('shared', {}).setdefault(candidate['id'], []).extend(slots)
                     if candidate['id'] in live['panes']:
                         decide(candidate, ask, slots, 'on_call')
                 targets = [item for item in eligible if item[0]['id'] not in live['panes']]
@@ -293,11 +323,7 @@ class Planner:
                     self.state['live'] = None
                     for _, ask, slots in targets:
                         ask['calls'] -= 1
-                        for slot in slots:
-                            if slot == 'hold':
-                                ask['hold_slot'] = 'pending'
-                            else:
-                                ask['decided'].remove(slot)
+                        self._give_back(ask, slots)
                 self._dirty = True
                 self.log('save_failed')
                 return dict(placed=None, blocked=None, joined=[])

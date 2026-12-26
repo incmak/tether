@@ -11,11 +11,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
 from unittest import mock
+from urllib.parse import quote
 
+import file_thumbs
 import files
 import prefs_sync
 
@@ -48,6 +51,11 @@ class FakeHandler:
 
     def end_headers(self):
         pass
+
+
+def webp(width, height):
+    """The header of a WebP picture: enough for the size check."""
+    return b'RIFF\0\0\0\0WEBPVP8X' + bytes(8) + (width - 1).to_bytes(3, 'little') + (height - 1).to_bytes(3, 'little')
 
 
 class Reader:
@@ -91,6 +99,7 @@ class FilesTests(unittest.TestCase):
         self.now = 1_000_000.0
         patches = [mock.patch.object(files, 'clock', lambda: self.now),
                    mock.patch.object(prefs_sync, 'FILE', base / 'prefs.json'),
+                   mock.patch.object(file_thumbs.paths, 'FILE_THUMBS', base / 'thumbs'),
                    mock.patch.dict(os.environ, {'MOBILE_TMUX_FILES_ROOT': str(self.root)})]
         for patch in patches:
             patch.start()
@@ -170,6 +179,7 @@ class FilesTests(unittest.TestCase):
         self.assertEqual(state, {'on': True, 'expires_at': self.now + 600})
         listing = files.list_folder('~', hidden=True)
         self.assertEqual(listing['secrets'], state)
+        self.assertEqual(files.search('~', 'config')['secrets'], state)
         ssh = next(entry for entry in listing['entries'] if entry['name'] == '.ssh')
         self.assertTrue(ssh['secret'])
         self.assertIn('.env', self.names('~/proj'))
@@ -217,6 +227,36 @@ class FilesTests(unittest.TestCase):
             self.assertCode('secret', files.rename, '~/config-link.json', 'new.json')
             self.assertCode('secret', files.rename, '~/config', 'new')
             self.assertCode('secret', files.duplicate, '~/config')
+
+    def test_kept_thumbs_stay_hidden_after_their_picture_becomes_secret(self):
+        folder = self.root / '.cache/tether/thumbs'
+        (self.root / 'proj' / 'shot.png').write_bytes(b'one')
+        with mock.patch.object(file_thumbs.paths, 'FILE_THUMBS', folder), \
+                mock.patch.object(file_thumbs.image_shrink, 'thumbnail', side_effect=lambda data, side: webp(side, 1)):
+            self.assertEqual(self.thumb('~/proj/shot.png').status, 200)
+            name = next(item.name for item in folder.iterdir() if item.name != file_thumbs.MARK)
+            (self.root / 'proj' / 'shot.png').rename(self.root / 'proj' / 'secret-shot.png')
+            (self.root / 'alias').symlink_to(folder)
+            self.assertEqual(self.thumb('~/proj/secret-shot.png').answer['code'], 'secret')
+            for window in (False, True):
+                files.set_secrets(window)
+                for path in ('~/.cache/tether/thumbs/' + name, '~/alias/' + name):
+                    with self.subTest(path=path, window=window):
+                        for read in (files.stat_path, files.preview):
+                            self.assertCode('secret', read, path)
+                        self.assertCode('secret', files.send_raw, FakeHandler(), path, True, self.root)
+                        self.assertCode('secret', files.zip_tops, [path], self.root)
+                        self.assertCode('secret', files.duplicate, path)
+                        self.assertEqual(self.thumb(path).answer['code'], 'secret')
+                        with self.assertRaises(ValueError):
+                            files.media_files.resolve(path.replace('~', str(self.root)), None, self.root)
+                self.assertCode('secret', files.list_folder, '~/alias')
+                self.assertNotIn('thumbs', self.names('~/.cache/tether', hidden=True))
+                self.assertEqual(files.search('~', name[:12], hidden=True)['hits'], [])
+                self.assertEqual(files.size_of(['~/.cache'])['files'], 0)
+                # A move of a parent would take the copies out of the closed folder.
+                self.assertCode('secret', files.rename, '~/.cache/tether', 'open')
+                self.assertCode('secret', files.transfer, ['~/.cache/tether'], '~/proj', True)
 
     def test_secret_paths_stay_blocked_for_raw_zip_and_writes_inside_the_window(self):
         files.set_secrets(True)
@@ -941,6 +981,31 @@ files.duplicate(sys.argv[1], sys.argv[2])
         self.assertEqual(files.delete(['~/proj/sub'])['done'][0]['trash_name'], 'sub')
         self.assertTrue((trash / 'files' / 'sub' / 'id_rsa').exists())  # moved with its folder, never read
 
+    def test_restore_undoes_a_delete(self):
+        trash = self.root / '.local' / 'share' / 'Trash'
+        moved = files.delete(['~/proj/app.py', '~/proj/sub'])['done']
+        result = files.restore(moved)
+        self.assertEqual(result, {'done': [{'from': '~/proj/app.py', 'path': '~/proj/app.py'},
+                                           {'from': '~/proj/sub', 'path': '~/proj/sub'}], 'failed': []})
+        self.assertTrue((self.root / 'proj' / 'app.py').exists())
+        self.assertTrue((self.root / 'proj' / 'sub' / 'id_rsa').exists())
+        self.assertEqual((list((trash / 'files').iterdir()), list((trash / 'info').iterdir())), ([], []))
+        self.assertIn('not in the trash', files.restore(moved)['failed'][0]['error'])
+
+    def test_restore_refuses_other_places_and_never_overwrites(self):
+        moved = files.delete(['~/proj/app.py'])['done']
+        name = moved[0]['trash_name']
+        for wrong in ('~/other.py', '~/.ssh/app.py', '~/../app.py'):
+            result = files.restore([{'from': wrong, 'trash_name': name}])
+            self.assertEqual((result['done'], len(result['failed'])), ([], 1), wrong)
+        self.assertEqual(files.restore([{'from': '~/proj/app.py', 'trash_name': '../info/x'}])['done'], [])
+        (self.root / 'proj' / 'app.py').write_text('newer')
+        self.assertIn('already here', files.restore(moved)['failed'][0]['error'])
+        self.assertEqual((self.root / 'proj' / 'app.py').read_text(), 'newer')
+        self.assertTrue((self.root / '.local' / 'share' / 'Trash' / 'files' / name).exists())
+        self.assertCode('invalid', files.restore, [])
+        self.assertCode('invalid', files.restore, [{'trash_name': name}])
+
     # ---- upload ----
 
     def test_upload_streams_in_chunks(self):
@@ -1010,6 +1075,150 @@ files.duplicate(sys.argv[1], sys.argv[2])
         self.assertEqual((handler.status, handler.wfile.getvalue(), handler.sent['Content-Disposition']), (206, b'bc', 'inline'))
         self.assertEqual(handler.sent['Content-Type'], 'text/plain; charset=utf-8')
 
+    def thumb(self, path, size='small', headers=None, action='thumb'):
+        handler = FakeHandler(f'/mobile/api/files/{action}?path={quote(path)}&size={size}', headers)
+        files.serve_get(handler, f'/mobile/api/files/{action}')
+        return handler
+
+    def test_thumb_is_small_kept_and_revalidated(self):
+        picture = self.root / 'proj' / 'shot.png'
+        picture.write_bytes(b'one')
+        with mock.patch.object(file_thumbs.image_shrink, 'thumbnail', side_effect=lambda data, side: webp(side, len(data))) as make:
+            first = self.thumb('~/proj/shot.png')
+            self.assertEqual((first.status, first.wfile.getvalue()), (200, webp(256, 3)))
+            self.assertEqual(first.sent['Content-Type'], 'image/webp')
+            self.assertEqual(first.sent['Cache-Control'], 'private, no-cache')
+            self.assertEqual(self.thumb('~/proj/shot.png').wfile.getvalue(), webp(256, 3))
+            self.assertEqual(make.call_count, 1)
+            again = self.thumb('~/proj/shot.png', headers={'If-None-Match': first.sent['ETag']})
+            self.assertEqual((again.status, again.wfile.getvalue()), (304, b''))
+            self.assertEqual(self.thumb('~/proj/shot.png', 'large').wfile.getvalue(), webp(1024, 3))
+            picture.write_bytes(b'other')
+            changed = self.thumb('~/proj/shot.png', headers={'If-None-Match': first.sent['ETag']})
+            self.assertEqual((changed.status, changed.wfile.getvalue()), (200, webp(256, 5)))
+        kept = [item for item in file_thumbs.paths.FILE_THUMBS.iterdir() if item.name != file_thumbs.MARK]
+        self.assertEqual(len(kept), 3)
+        self.assertEqual({stat.S_IMODE(item.stat().st_mode) for item in kept}, {0o600})
+
+    def test_thumb_refuses_what_raw_refuses(self):
+        (self.root / '.ssh' / 'shot.png').write_bytes(b'x')
+        (self.root / 'proj' / 'sub' / 'big.png').write_bytes(b'x' * 20)
+        (self.outside / 'out.png').write_bytes(b'x')
+        files.set_secrets(True)
+        with mock.patch.object(file_thumbs.image_shrink, 'thumbnail', return_value=None) as make, \
+                mock.patch.object(files, 'IMAGE_LIMIT', 10):
+            for path, code in (('~/.ssh/shot.png', 'secret'), ('~/ssh-link/shot.png', 'secret'), ('~/escape/out.png', 'outside'),
+                               ('~/proj', 'no-thumb'), ('~/proj/app.py', 'no-thumb'), ('~/proj/sub/big.png', 'too-large')):
+                with self.subTest(path=path):
+                    self.assertEqual(self.thumb(path).answer['code'], code)
+            self.assertEqual(self.thumb('~/proj/app.py', 'huge').answer['code'], 'invalid')
+            make.assert_not_called()
+            (self.root / 'proj' / 'logo.svg').write_text('<svg/>')
+            answer = self.thumb('~/proj/logo.svg')
+        self.assertEqual((answer.status, answer.answer['code']), (415, 'no-thumb'))
+
+    def test_two_requests_for_one_picture_encode_it_once(self):
+        gate, calls = threading.Event(), []
+
+        def make(data, side):
+            calls.append(side)
+            gate.wait(5)
+            return webp(side, 1)
+        found = []
+        with mock.patch.object(file_thumbs.image_shrink, 'thumbnail', side_effect=make):
+            workers = [threading.Thread(target=lambda: found.append(file_thumbs.get('same', 256, lambda: b'x'))) for _ in range(3)]
+            for worker in workers:
+                worker.start()
+            gate.set()
+            for worker in workers:
+                worker.join(5)
+        self.assertEqual((calls, found), ([256], [webp(256, 1)] * 3))
+        self.assertEqual(file_thumbs._running, {})
+
+    def test_kept_thumbs_stay_under_the_limit(self):
+        folder = file_thumbs.paths.FILE_THUMBS
+        names = [f'{at:040x}' for at in range(9)] + [f'{9:040x}.0123abcd.part']
+        for at, name in enumerate(names):
+            file_thumbs._write(name, b'x' * 100)
+            os.utime(folder / name, (at + 1, at + 1))
+        # Not Tether's copies: they do not count and they stay, also when they are older and larger.
+        others = [folder / 'holiday.webp', folder / ('a' * 41), folder / ('b' * 40), folder / file_thumbs.MARK]
+        for other in others[:2]:
+            other.write_bytes(b'x' * 5000)
+        others[2].mkdir()
+        for other in others:
+            os.utime(other, (0, 0))
+        kept = lambda: sorted(item.name for item in folder.iterdir() if item not in others)
+        file_thumbs.prune(1000)
+        self.assertEqual(kept(), names)
+        file_thumbs.prune(900)
+        self.assertEqual(kept(), names[3:])
+        self.assertTrue(all(other.exists() for other in others))
+
+    def test_thumbs_never_touch_a_folder_with_other_files(self):
+        folder, name = file_thumbs.paths.FILE_THUMBS, 'c' * 40
+        folder.mkdir(parents=True)
+        (folder / name).write_bytes(b'not a picture')
+        make = mock.patch.object(file_thumbs.image_shrink, 'thumbnail', side_effect=lambda data, side: webp(side, 1))
+        with make:
+            self.assertEqual(file_thumbs.get('d' * 40, 256, lambda: b'x'), webp(256, 1))
+        file_thumbs.prune(0)
+        self.assertEqual([item.name for item in folder.iterdir()], [name])
+        (folder / name).unlink()
+        with make:  # an empty folder is fine
+            file_thumbs.get('d' * 40, 256, lambda: b'x')
+        self.assertEqual({item.name for item in folder.iterdir()}, {'d' * 40, file_thumbs.MARK})
+
+    def test_kept_copy_is_read_only_from_a_marked_folder_and_a_small_regular_file(self):
+        folder, name, good = file_thumbs.paths.FILE_THUMBS, 'c' * 40, webp(256, 1)
+        file_thumbs._write(name, good)
+        self.assertEqual(file_thumbs._read(name), good)
+        with mock.patch.object(file_thumbs, 'COPY_BYTES', len(good) - 1):
+            self.assertIsNone(file_thumbs._read(name))
+            file_thumbs._write('d' * 40, good)
+        self.assertFalse((folder / ('d' * 40)).exists())
+        (self.outside / 'copy').write_bytes(good)
+        (folder / ('e' * 40)).symlink_to(self.outside / 'copy')
+        self.assertIsNone(file_thumbs._read('e' * 40))
+        os.mkfifo(folder / ('f' * 40))
+        self.assertIsNone(file_thumbs._read('f' * 40))
+        mark = folder / file_thumbs.MARK
+        mark.unlink()
+        self.assertIsNone(file_thumbs._read(name))
+        (self.outside / 'mark').write_bytes(b'')
+        mark.symlink_to(self.outside / 'mark')
+        self.assertIsNone(file_thumbs._read(name))
+        file_thumbs._write('d' * 40, good)
+        file_thumbs.prune(0)
+        self.assertFalse((folder / ('d' * 40)).exists())
+        self.assertTrue((folder / name).exists())
+
+    def test_a_link_at_the_cache_name_is_not_used_and_closes_nothing_else(self):
+        link = self.root / 'cache/file-thumbs'
+        link.parent.mkdir()
+        (self.root / 'proj' / 'shot.png').write_bytes(b'one')
+        for target in (self.root / 'proj', self.root):
+            with self.subTest(target=target.name), mock.patch.object(file_thumbs.paths, 'FILE_THUMBS', link), \
+                    mock.patch.object(file_thumbs.image_shrink, 'thumbnail', side_effect=lambda data, side: webp(side, 1)):
+                link.symlink_to(target)
+                before = self.names('~/proj')
+                self.assertEqual(self.thumb('~/proj/shot.png').status, 200)
+                self.assertEqual(self.names('~/proj'), before)
+                self.assertEqual(files.preview('~/proj/app.py')['kind'], 'text')
+                self.assertEqual(files.media_files.resolve('app.py', self.root / 'proj', self.root)[0], self.root / 'proj/app.py')
+                self.assertFalse((target / file_thumbs.MARK).exists())
+                self.assertCode('secret', files.list_folder, '~/cache/file-thumbs')
+                link.unlink()
+
+    def test_thumb_is_served_when_the_disk_refuses_every_write(self):
+        (self.root / 'proj' / 'shot.png').write_bytes(b'one')
+        refuse = PermissionError(13, 'Permission denied')
+        with mock.patch.object(file_thumbs.image_shrink, 'thumbnail', side_effect=lambda data, side: webp(side, 1)), \
+                mock.patch.object(file_thumbs.os, 'replace', side_effect=refuse), \
+                mock.patch.object(file_thumbs.os, 'unlink', side_effect=refuse):
+            answer = self.thumb('~/proj/shot.png')
+        self.assertEqual((answer.status, answer.wfile.getvalue()), (200, webp(256, 1)))
+
     def test_search_limits(self):
         for number in range(30):
             (self.root / 'proj' / ('match-%02d.txt' % number)).write_text('')
@@ -1022,6 +1231,43 @@ files.duplicate(sys.argv[1], sys.argv[2])
         self.assertNotIn('match-deep.txt', [hit['name'] for hit in result['hits']])
         self.assertEqual(result['hits'][0]['path'], '~/proj/match-00.txt')
         self.assertCode('invalid', files.search, '~', '')
+
+    def test_search_ranks_the_best_name_first(self):
+        deep = self.root / 'proj' / 'docs' / 'old'
+        deep.mkdir(parents=True)
+        for name in ('my-report.txt', 'unreported.txt', 'report', 'report 10.txt', 'report 2.txt'):
+            (self.root / 'proj' / 'docs' / name).write_text('')
+        (deep / 'report.md').write_text('')
+        names = lambda q: [hit['name'] for hit in files.search('~', q)['hits']]
+        self.assertEqual(names('report'), ['report', 'report.md', 'report 2.txt', 'report 10.txt', 'my-report.txt', 'unreported.txt'])
+        self.assertEqual(names('txt my'), ['my-report.txt'])  # every word, in any order
+        self.assertEqual(names('report*.txt'), ['report 2.txt', 'report 10.txt'])
+        self.assertEqual(names('old/rep'), ['report.md'])
+        self.assertEqual(names('[a'), [])
+        self.assertCode('invalid', files.search, '~', '   ')
+
+    def test_search_counts_the_secret_folders_it_left_out(self):
+        for folder in ('proj/.aws', 'proj/.git', 'proj/sub/.ssh'):
+            (self.root / folder).mkdir(parents=True, exist_ok=True)
+            (self.root / folder / 'needle').write_text('')
+        skipped = lambda *args: files.search('~/proj', *args)['skipped']['secret']
+        self.assertEqual(skipped('needle'), 0)  # hidden files are off: these folders are left out as hidden
+        self.assertEqual(skipped('needle', True), 2)  # .git is no place for a search, like node_modules
+        self.assertEqual(skipped('ssh', True), 2)
+        self.assertEqual(files.search('~/proj', 'needle', True)['hits'], [])
+        with mock.patch.object(files, 'secrets_state', return_value={'on': True, 'expires_at': 0}):
+            self.assertEqual(skipped('needle'), 2)
+            self.assertEqual(files.search('~/proj', 'needle')['hits'], [])
+
+    def test_search_matches_accents_in_either_form(self):
+        (self.root / 'proj' / 're\u0301sume\u0301.pdf').write_text('')
+        self.assertEqual(len(files.search('~', 'r\u00e9sum\u00e9')['hits']), 1)
+
+    def test_names_sort_by_number(self):
+        for number in (10, 2, 1):
+            (self.root / 'proj' / ('shot %d.png' % number)).write_bytes(b'')
+        names = [entry['name'] for entry in files.list_folder('~/proj')['entries'] if entry['kind'] == 'image']
+        self.assertEqual(names, ['shot 1.png', 'shot 2.png', 'shot 10.png'])
 
     def test_places(self):
         prefs_sync.save({'files.pinned': ['~/proj', '~/gone', '~/.ssh', '~/../elsewhere']})

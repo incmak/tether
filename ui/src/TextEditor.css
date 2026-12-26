@@ -42,14 +42,16 @@
 .text-edit-note p { margin: 0; }
 
 .source-editor { flex: 1; min-height: 0; }
+.source-editor:has(.cm-content:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
 .source-editor .cm-editor { height: 100%; }
+.source-editor .cm-scroller { overscroll-behavior: contain; }
 
 .rich-editor { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .rich-toolbar { position: relative; display: flex; align-items: center; gap: 2px; padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--surface); overflow-x: auto; scrollbar-width: none; }
 .rich-toolbar::-webkit-scrollbar { display: none; }
 .rich-gap { flex: none; width: 1px; height: 20px; margin: 0 6px; background: var(--line); }
 .rich-tool { flex: none; display: inline-grid; place-items: center; width: 32px; height: 32px; border-radius: var(--radius-sm); color: var(--muted); }
-.rich-tool:not(:disabled):hover { background: var(--hover); color: var(--text); }
+@media (hover: hover) { .rich-tool:not(:disabled):hover { background: var(--hover); color: var(--text); } }
 .rich-tool[aria-pressed="true"] { background: var(--hover); color: var(--text); box-shadow: inset 0 0 0 1px var(--line); }
 .rich-tool:disabled { opacity: .4; }
 .rich-tool:focus-visible, .rich-block:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -65,7 +67,8 @@
 .rich-link p { margin: 0; color: var(--error); font-size: 13px; }
 .rich-link-actions { display: flex; justify-content: flex-end; gap: 6px; }
 
-.rich-body { flex: 1; min-height: 0; overflow: auto; background: var(--bg); padding-bottom: env(safe-area-inset-bottom); }
+.rich-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; background: var(--bg); padding-bottom: env(safe-area-inset-bottom); }
+.rich-body:has(.rich-doc:focus-visible) { outline: 2px solid var(--accent); outline-offset: -2px; }
 .rich-doc { min-height: 100%; outline: none; caret-color: var(--text); }
 .rich-doc ul[data-type="taskList"] { list-style: none; padding-left: 4px; }
 .rich-doc ul[data-type="taskList"] li { display: flex; gap: 8px; align-items: flex-start; }

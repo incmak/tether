@@ -28,7 +28,7 @@ const fixture = {
 async function main() {
   let browser, page, server, failed = 0
   const pageErrors = [], applied = [], optionBodies = []
-  let optionReads = 0, nextApply = null, holdOptions = null, holdApply = null
+  let optionReads = 0, nextApply = null, nextOptions = null, holdOptions = null, holdApply = null
   const check = (name, ok, why = '') => { if (ok) console.log(`ok ${name}`); else { failed++; console.log(`FAIL ${name} ${why}`) } }
   try {
     await fs.mkdir(SHOTS, { recursive: true })
@@ -60,7 +60,7 @@ async function main() {
         if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
-        if (endpoint === 'model-options') { optionReads++; optionBodies.push(route.request().postDataJSON()); if (holdOptions) await holdOptions }
+        if (endpoint === 'model-options') { optionReads++; optionBodies.push(route.request().postDataJSON()); if (holdOptions) await holdOptions; if (nextOptions) { const answer = nextOptions; nextOptions = null; return route.fulfill(answer) } }
         if (endpoint === 'model') {
           applied.push(route.request().postDataJSON())
           const answer = nextApply ?? { json: { message: 'Model changed.' } }
@@ -162,15 +162,20 @@ async function main() {
     check('error keeps the current model', await row('Sonnet 5.5').getAttribute('aria-current') === 'true' && await row('Haiku 5.5').getAttribute('aria-current') !== 'true')
     await close()
 
-    // Reopen: the cached list opens at once, and the live footer (not the cache) marks the model and effort.
+    // Reopen: the saved list shows at once while a new one is read, and the live footer marks the model and effort.
     const reads = optionReads
+    let release
+    holdOptions = new Promise(done => { release = done })
+    fixture['model-options'] = { ...OPTIONS, current_effort: 'max' }
     fixture.footer = { ...fixture.footer, model: 'Opus 5.5', effort: 'max' }
     await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
     await pill.filter({ hasText: 'max' }).waitFor({ state: 'attached' })
     await openPicker()
-    check('cached list: no terminal read on reopen', optionReads === reads, `${optionReads} vs ${reads}`)
+    check('reopen: the saved list shows during one new read', optionReads === reads + 1 && optionBodies.at(-1).refresh === false, `${optionReads} vs ${reads}`)
     check('footer wins over the cache: Opus 5.5 checked', await row('Opus 5.5').getAttribute('aria-current') === 'true')
     check('footer wins over the cache: Max pressed', await effort('Max').getAttribute('aria-pressed') === 'true')
+    holdOptions = null; release()
+    await picker.locator('.model-pop-refresh:not(:disabled)').waitFor()
     // A model with no effort hides the effort control.
     nextApply = { json: { message: 'Set model to Haiku 5.5 for this session only' } }
     await row('Haiku 5.5').click()
@@ -193,9 +198,9 @@ async function main() {
     check('stale cache: effort pick sends the live model', applied.at(-1).model === 'fable' && applied.at(-1).label === 'Fable 5.2', JSON.stringify(applied.at(-1)))
 
     // A refresh that finishes after the footer moved on: the newer footer marks the model.
-    let release
     holdOptions = new Promise(done => { release = done })
     await picker.getByRole('button', { name: 'Refresh model list' }).click()
+    check('refresh asks for a new read', optionBodies.at(-1).refresh === true, JSON.stringify(optionBodies.at(-1)))
     fixture.footer = { ...fixture.footer, model: 'Sonnet 5.5', effort: 'medium' }
     await page.locator('button.pill', { hasText: 'Sonnet 5.5' }).first().waitFor({ state: 'attached', timeout: 15000 })
     holdOptions = null; release()
@@ -212,7 +217,7 @@ async function main() {
 
     // Plain "Opus 5.5" is not "Opus 5.5 with 1M context": a live model outside the list marks no row, and an effort
     // pick refuses instead of sending another model's id.
-    fixture['model-options'] = { ...OPTIONS, models: OPTIONS.models.filter(item => item.id !== 'opus').map(item => ({ ...item, current: item.id === 'opus1m' })) }
+    fixture['model-options'] = { ...OPTIONS, models: OPTIONS.models.filter(item => item.id !== 'opus').map(item => ({ ...item, current: false })) }
     fixture.footer = { ...fixture.footer, model: 'Opus 5.5', effort: 'medium' }
     await page.evaluate(() => localStorage.removeItem('tether.models.claude'))
     await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
@@ -225,6 +230,63 @@ async function main() {
     await close()
     fixture['model-options'] = OPTIONS
     await page.evaluate(() => localStorage.removeItem('tether.models.claude'))
+
+    // Each row has its own levels. Ultracode: on, unknown with the reason, and none for a model without Xhigh.
+    const note = picker.locator('#model-ultracode-note')
+    const claudeRows = OPTIONS.models.map(item => ({ ...item, efforts: item.id === 'haiku' ? [] : item.id === 'sonnet' ? ['low', 'high'] : OPTIONS.efforts }))
+    fixture['model-options'] = { ...OPTIONS, models: claudeRows, ultracode: { supported: true, state: null, reason: 'Not known: test reason.' } }
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 800 })
+      await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
+      await openPicker()
+      await note.filter({ hasText: 'Not known: test reason.' }).waitFor()
+      check(`ultracode ${width}: unknown presses nothing`, await effort('On').getAttribute('aria-pressed') === null && await effort('Off').getAttribute('aria-pressed') === null)
+      check(`ultracode ${width}: no sideways scroll`, await picker.evaluate(node => node.scrollWidth <= node.clientWidth + 1))
+      await page.screenshot({ path: path.join(SHOTS, `ultracode-${width}.png`) })
+      if (width === 320) await picker.getByRole('button', { name: 'Close' }).click()
+    }
+    nextApply = { json: { message: 'Ultracode on (this session only).', ultracode: true } }
+    await effort('On').click()
+    await picker.getByText('Ultracode on (this session only).').waitFor()
+    check('ultracode: On sends only the switch', JSON.stringify(applied.at(-1)) === JSON.stringify({ session: '%1', thread: 't1', holdEpoch: 'boot:2', ultracode: true }), JSON.stringify(applied.at(-1)))
+    check('ultracode: On pressed, no reason left', await effort('On').getAttribute('aria-pressed') === 'true' && !(await note.textContent()).includes('Not known'))
+    const readsBefore = optionReads
+    nextApply = { json: { message: 'Set model to Sonnet 5.5 for this session only with high effort' } }
+    await row('Sonnet 5.5').click()
+    await picker.getByText('with high effort').waitFor()
+    check('model switch: the levels of the new model, no Ultracode, no new read', await effort('Xhigh').count() === 0 && await effort('High').getAttribute('aria-pressed') === 'true' && await note.count() === 0 && optionReads === readsBefore)
+    await close()
+    // A switch before the first read ends drops that read: the block must stay.
+    fixture.footer = { ...fixture.footer, model: 'Haiku 5.5' }
+    await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
+    await pill.filter({ hasText: 'Haiku 5.5' }).waitFor({ state: 'attached' })
+    holdOptions = new Promise(done => { release = done })
+    await pill.filter({ hasText: 'Haiku 5.5' }).click()
+    nextApply = { json: { message: 'Set model to Opus 5.5 for this session only with high effort' } }
+    await row('Opus 5.5').click()
+    await picker.getByText('Set model to Opus 5.5').waitFor()
+    holdOptions = null; release()
+    await picker.locator('.model-pop-refresh:not(:disabled)').waitFor()
+    check('model switch during the first read keeps the Ultracode block', (await note.allTextContents()).join().includes('Not known after this change'))
+    fixture.footer = { ...fixture.footer, model: 'Opus 5.5' }
+    await close()
+    check('ultracode is not saved', !(await page.evaluate(() => localStorage.getItem('tether.models.claude'))).includes('ultracode'))
+
+    // During a turn the menu opens and says why nothing can change.
+    fixture.chat = { ...fixture.chat, state: 'Working', busy: true }
+    await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
+    await openPicker()
+    await picker.getByRole('status').filter({ hasText: 'You can change this when the turn ends.' }).waitFor()
+    const sent = applied.length
+    for (const button of [row('Haiku 5.5'), effort('Low'), effort('On')]) await button.click({ force: true }) // aria-disabled: Playwright would wait
+    nextOptions = { status: 502, json: { error: 'Claude did not answer.' } }
+    await picker.getByRole('button', { name: 'Refresh model list' }).click()
+    await picker.getByRole('status').filter({ hasText: /Claude did not answer\..*You can change this when the turn ends\./ }).waitFor()
+    check('working: no change is sent', applied.length === sent && await row('Haiku 5.5').getAttribute('aria-disabled') === 'true')
+    await page.screenshot({ path: path.join(SHOTS, 'working-1280.png') })
+    await close()
+    fixture.chat = { ...fixture.chat, state: 'Idle', busy: false }
+    fixture['model-options'] = OPTIONS
 
     await page.setViewportSize({ width: 320, height: 700 })
     fixture.footer = { ...fixture.footer, model: 'Opus 5.5', effort: 'medium' }
@@ -259,13 +321,13 @@ async function main() {
     }))
     await page.screenshot({ path: path.join(SHOTS, 'switch-toast-320.png') })
 
-    // Codex: six levels (Max and Ultra too) fit one track at both widths, and an Ultra pick reads its level from the
-    // Codex receipt ("… gpt-6.2-sol ultra for this session only").
+    // Codex: the server never offers Max or Ultra, but a tab that runs at Max shows it. The live model is a slug
+    // ("gpt-6.2-sol") and the row has the drawn name. A pick reads its level from the Codex receipt.
     owner.agent = 'codex'
     // Codex reads its footer from the chat reply, not from the footer route.
     fixture.chat = { ...fixture.chat, agent: 'codex', footer: { model: 'gpt-6.2-sol', effort: 'max' } }
-    fixture['model-options'] = { agent: 'codex', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], current_effort: 'max',
-      models: [{ id: '1', label: 'gpt-6.2-sol', current: true }, { id: '2', label: 'gpt-6.2-mini', current: false }] }
+    fixture['model-options'] = { agent: 'codex', efforts: [], current_effort: 'max',
+      models: ['GPT-6.2 Sol', 'GPT-6.2 Mini'].map((label, at) => ({ id: String(at + 1), label, current: false, efforts: ['low', 'medium', 'high', 'xhigh'] })) }
     for (const width of [320, 1280]) {
       await page.setViewportSize({ width, height: 800 })
       await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
@@ -275,21 +337,22 @@ async function main() {
       await picker.locator('.model-rows').waitFor()
       check(`codex ${width}: Max pressed from the footer`, await effort('Max').getAttribute('aria-pressed') === 'true')
       const pop = await picker.boundingBox()
-      for (const name of ['Low', 'Medium', 'High', 'Xhigh', 'Max', 'Ultra']) {
+      check(`codex ${width}: Ultra is not offered`, await effort('Ultra').count() === 0)
+      for (const name of ['Low', 'Medium', 'High', 'Xhigh', 'Max']) {
         const chip = effort(name), size = await chip.boundingBox()
         const whole = await chip.evaluate(node => node.scrollWidth <= node.clientWidth + 1)
         check(`codex ${width}: ${name} whole, at least 24 px tall, inside the picker`, whole && size && pop && size.height >= 24 && size.x >= pop.x && size.x + size.width <= pop.x + pop.width + 1, JSON.stringify({ size, pop, whole }))
       }
-      check(`codex ${width}: Ultra says it uses limits faster`, await effort('Ultra').getAttribute('title') === 'Uses usage limits faster')
+      check(`codex ${width}: Max says it uses limits faster`, await effort('Max').getAttribute('title') === 'Uses usage limits faster')
       await page.screenshot({ path: path.join(SHOTS, `model-codex-${width}.png`) })
       if (width === 1280) {
-        nextApply = { json: { message: 'Model changed to gpt-6.2-sol ultra for this session only' } }
-        await effort('Ultra').click()
-        await picker.getByText('ultra for this session only').waitFor()
-        check('codex: Ultra pick sends the active model', JSON.stringify(applied.at(-1)) === JSON.stringify({ session: '%1', thread: 't1', model: '1', label: 'gpt-6.2-sol', active: true, effort: 'ultra' }), JSON.stringify(applied.at(-1)))
-        check('codex: the receipt presses Ultra', await effort('Ultra').getAttribute('aria-pressed') === 'true' && await effort('Max').getAttribute('aria-pressed') === 'false')
+        nextApply = { json: { message: 'Model changed to gpt-6.2-sol high for this session only' } }
+        await effort('High').click()
+        await picker.getByText('high for this session only').waitFor()
+        check('codex: an effort pick sends the active model', JSON.stringify(applied.at(-1)) === JSON.stringify({ session: '%1', thread: 't1', model: '1', label: 'GPT-6.2 Sol', active: true, effort: 'high' }), JSON.stringify(applied.at(-1)))
+        check('codex: the receipt presses High', await effort('High').getAttribute('aria-pressed') === 'true' && await effort('Max').count() === 0)
         nextApply = { json: { message: 'Model changed to gpt-6.2-mini for this session only' } }
-        await row('gpt-6.2-mini').click()
+        await row('GPT-6.2 Mini').click()
         await picker.getByText('gpt-6.2-mini for this session only').waitFor()
         check('codex: a model pick is not marked active', applied.at(-1).active === false && applied.at(-1).effort === null, JSON.stringify(applied.at(-1)))
         await close()
@@ -339,7 +402,7 @@ async function main() {
         check(`antigravity ${channel} ${width}: fetched Carbon wins over stale usage Neon`,
           await row('Gemini 4 Carbon').getAttribute('aria-current') === 'true'
           && await row('Gemini 4 Neon').getAttribute('aria-current') !== 'true')
-        const beforeApply = applied.length
+        const beforeApply = applied.length, readsNow = optionReads
         nextApply = { json: { message: 'Model changed to Gemini 4 Neon.' } }
         await row('Gemini 4 Neon').click()
         await picker.getByText('Model changed to Gemini 4 Neon.').waitFor()
@@ -350,6 +413,10 @@ async function main() {
           && applied.at(-1).active === false,
           JSON.stringify(applied.at(-1)))
         if (width === 1280) {
+          await close()
+          await pill.click()
+          await picker.locator('.model-pop-refresh:not(:disabled)').waitFor()
+          check(`antigravity ${channel}: a second open reads the terminal list no more`, optionReads === readsNow + (channel === 'acp' ? 1 : 0))
           await close()
         } else {
           await picker.getByRole('button', { name: 'Close' }).click()

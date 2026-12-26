@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, AudioLines, BookOpenText, Check, ChevronDown, GripHorizontal, Maximize2, Mic, MicOff, Minimize2, Minus, PhoneOff, Square } from 'lucide-react'
 import { chatMessages, errorText, prefixedErrorText, SESSION_NAME, type Api, type Approval, type ChatData, type Choice, type Pane, type SessionsData } from './api'
+import { beginAnswerPress, clearAnswerPress, takeAnswerPress } from './answerPress'
 import { audioLevel } from './audioLevel'
 import type { Command } from './CommandMenu'
 import { agentNames, groupSessions, paneTitle, type Session } from './Sidebar'
@@ -25,13 +26,14 @@ import { HeldNotes, type HeldDraftRequest } from './HeldNotes'
 import { LiveRelay } from './LiveRelay'
 import { askToClose, createThinkWatch, thinkClose, thinkRead, thinkSay, thinkStart } from './fridayThink'
 import { parseBacklog, type Item } from './backlogItems'
-import { itemPrompt } from './backlogSend'
+import { itemPrompt, chatOwner, chatUnsent, claimAndSend, ClaimRefused } from './backlogSend'
 import { reportVoice } from './voiceLog'
 import { ASSISTANT } from './assistant'
 import { answered, heard, remember, type Hero, type Line, type Spoken } from './liveHistory'
 import './Live.css'
 import { zoneParts } from './zone'
 import { shownWorking } from './paneState'
+import { postMessage } from './delivery'
 
 // Live mode: talk to the agents hands-free. The orb listens, the words go to the target pane,
 // and the reply comes back as one or two spoken sentences. Colors come from the Settings color scheme.
@@ -85,6 +87,7 @@ const answerRow = (approval: Approval, id: number | null | undefined, label: Reg
   ? null : approval.options?.find(option => !option.free && Number(option.id) === id && label.test(option.text)) ?? null
 const yesOption = (approval: Approval) => answerRow(approval, approval.answers?.approve, /^yes\b/i)
 const noOption = (approval: Approval) => answerRow(approval, approval.answers?.reject, /^no\b/i)
+const UNCONFIRMED_NOTE = 'Not confirmed yet. Do not send it again. Check the chat first.'
 // Voice and Friday cannot show the whole request: Approve for a card that must be read whole is a tap on the card.
 const NEEDS_THE_CARD = 'Read the whole request on the card, then tap Approve.'
 // eslint-disable-next-line react-refresh/only-export-components -- The approval selector is exported for unit tests.
@@ -314,6 +317,7 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
   const [muted, setMuted] = useState(false)
   const [awake, setAwake] = useState(false)
   const [problem, setProblem] = useState('')
+  const [typed, setTyped] = useState('')
   const [attempt, setAttempt] = useState(0)  // Start again after a start that gave up runs the start effect again
   const [stopped, setStopped] = useState(false)
   const notes = useHeldNotes(api)
@@ -507,22 +511,33 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
       await flow.current.send(target, text)
     },
     /** Type the words into the pane, then watch it for the reply. */
-    async deliver(pane: Pane, text: string, thread?: string) {
+    async deliver(
+      pane: Pane,
+      text: string,
+      thread?: string,
+      auth?: { confirm_token?: string; op_id?: string; backlog_item?: string },
+    ) {
       const before = await live.current.api<ChatData>(`chat?session=${encodeURIComponent(pane.id)}&limit=4`).catch(() => null)
       const targetThread = thread ?? before?.thread ?? pane.thread ?? null
       const holdEpoch = before?.thread === targetThread ? before.holdEpoch : pane.holdEpoch
-      const sent = await live.current.api<{ delivery?: string }>('message', {
+      // Friday waits 30 seconds for a tool, so look for a lost reply only briefly.
+      const delivery = await postMessage(live.current.api, {
         session: pane.id, thread: targetThread, holdEpoch, message: text,
-      })
+        ...(auth?.confirm_token ? { confirm_token: auth.confirm_token } : {}),
+        ...(auth?.op_id ? { op_id: auth.op_id } : {}),
+        ...(auth?.backlog_item ? { backlog_item: auth.backlog_item } : {}),
+      }, { wait: 5000 })
       watches.current.set(pane.id, { lastId: before ? lastReply(before)?.id ?? null : null, since: Date.now(), name: paneTitle(pane) })
       setWatching(watches.current.size)
       // 'queued': the agent was busy, so the prompt waits in its input queue until the current step ends.
-      return sent?.delivery === 'queued' ? 'queued' as const : 'submitted' as const
+      // 'unconfirmed': Tether pressed Enter, but the agent has not shown the message yet.
+      return delivery
     },
     async send(pane: Pane, text: string) {
       go('sending')
       try {
-        await flow.current.deliver(pane, text)
+        const delivery = await flow.current.deliver(pane, text)
+        if (delivery === 'unconfirmed') { await flow.current.say(ASSISTANT, 'Sent, but not confirmed yet.'); return }
         voice.current?.cue('sent')
         showReply({ who: name(pane), text: '' })
         flow.current.listenOrWork()
@@ -532,8 +547,20 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
     },
     /** After a send: keep the floor open for the next command while the agent works. */
     listenOrWork() { flow.current.rest() },
-    async answer(pane: Pane, thread: Pane['thread'], approvalId: Approval['id'], option: Choice, holdEpoch?: string) {
-      await live.current.api('approval', { session: pane.id, thread, holdEpoch, approval: approvalId, choice: option.id })
+    async answer(
+      pane: Pane,
+      thread: Pane['thread'],
+      approvalId: Approval['id'],
+      option: Choice,
+      holdEpoch?: string,
+      auth?: { confirm_token?: string; op_id?: string; decision?: 'approve' | 'deny' },
+    ) {
+      await live.current.api('approval', {
+        session: pane.id, thread, holdEpoch, approval: approvalId, choice: option.id,
+        ...(auth?.confirm_token ? { confirm_token: auth.confirm_token } : {}),
+        ...(auth?.op_id ? { op_id: auth.op_id } : {}),
+        ...(auth?.decision ? { decision: auth.decision } : {}),
+      })
       if (!watches.current.has(pane.id)) watches.current.set(pane.id, { lastId: null, since: Date.now(), name: paneTitle(pane) })
       setWatching(watches.current.size)
     },
@@ -609,14 +636,20 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
       const { agents, panes, target, attention, home, groups } = live.current
       return { ...chatList(agents, panes, target, attention, home, groups, typeof session === 'string' && session.trim() ? session : undefined) }
     },
-    send_to_chat: async ({ chat, prompt, pane: paneId, thread }) => {
+    send_to_chat: async ({ chat, prompt, pane: paneId, thread, confirm_token, op_id }) => {
       const bound = boundSend(live.current.agents, paneId, thread, String(chat ?? ''))
       if ('error' in bound) return bound
       if (!String(prompt ?? '').trim()) return { error: 'The prompt is empty.' }
-      const delivery = await flow.current.deliver(bound.pane, String(prompt), bound.thread)
-      return { ok: true, chat: paneTitle(bound.pane), delivery }
+      const auth = (typeof confirm_token === 'string' && confirm_token) || (typeof op_id === 'string' && op_id)
+        ? {
+            ...(typeof confirm_token === 'string' && confirm_token ? { confirm_token } : {}),
+            ...(typeof op_id === 'string' && op_id ? { op_id } : {}),
+          }
+        : undefined
+      const delivery = await flow.current.deliver(bound.pane, String(prompt), bound.thread, auth)
+      return { ok: true, chat: paneTitle(bound.pane), delivery, ...(delivery === 'unconfirmed' && { note: UNCONFIRMED_NOTE }) }
     },
-    answer_approval: async ({ chat, decision, pane: paneId, ticket }) => {
+    answer_approval: async ({ chat, decision, pane: paneId, ticket, confirm_token, op_id }) => {
       const bound = boundApproval(live.current.agents, epochs.current, paneId, ticket, String(chat ?? ''))
       if ('error' in bound) return bound
       const { pane, approval, id, thread, holdEpoch } = bound
@@ -624,7 +657,14 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
       if (approve && approval.showWhole) return { error: NEEDS_THE_CARD }
       const option = approve ? yesOption(approval) : noOption(approval)
       if (!option) return { error: `This request has no ${approve ? 'Approve' : 'Deny'}. Answer it in the tab.` }
-      await flow.current.answer(pane, thread, id, option, holdEpoch)
+      const auth = (typeof confirm_token === 'string' && confirm_token) || (typeof op_id === 'string' && op_id)
+        ? {
+            ...(typeof confirm_token === 'string' && confirm_token ? { confirm_token } : {}),
+            ...(typeof op_id === 'string' && op_id ? { op_id } : {}),
+            decision: approve ? 'approve' as const : 'deny' as const,
+          }
+        : undefined
+      await flow.current.answer(pane, thread, id, option, holdEpoch, auth)
       return { ok: true, chat: paneTitle(pane), decision: approve ? 'approve' : 'deny' }
     },
     read_last_reply: async ({ chat, offset, reply_id }) => {
@@ -684,7 +724,7 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
       const made = await live.current.api<{ ref: string }>(`${BACKLOG_PATH}-add`, { text: String(text) })
       return { ok: true, id: made.ref }
     },
-    backlog_send: async ({ item: wanted, chat, pane: paneId, thread }) => {
+    backlog_send: async ({ item: wanted, chat, pane: paneId, thread, confirm_token, op_id, backlog_item }) => {
       const bound = boundSend(live.current.agents, paneId, thread, String(chat ?? ''))
       if ('error' in bound) return bound
       const { pane } = bound
@@ -698,10 +738,22 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
       if (found.length > 1) return { error: `Several items match: ${found.slice(0, 3).map(item => item.ref).join(', ')}. Ask which one.` }
       const item = found[0]
       if (item.waiting?.length) return { error: `${item.ref} waits on ${item.waiting.join(', ')}, which ${item.waiting.length === 1 ? 'is' : 'are'} not done. Send another item.` }
-      const delivery = await flow.current.deliver(pane, itemPrompt(item, data.command), bound.thread)
-      const who = [pane.agent, `pane ${pane.id}`, `chat ${bound.thread}`].join(' · ')
-      await live.current.api(`${BACKLOG_PATH}-start`, { item: item.ref, who }).catch(() => null)
-      return { ok: true, item: item.ref, chat: paneTitle(pane), delivery }
+      const auth = (typeof confirm_token === 'string' && confirm_token) || (typeof op_id === 'string' && op_id)
+        ? {
+            ...(typeof confirm_token === 'string' && confirm_token ? { confirm_token } : {}),
+            ...(typeof op_id === 'string' && op_id ? { op_id } : {}),
+            backlog_item: typeof backlog_item === 'string' && backlog_item.trim() ? backlog_item.trim() : item.ref,
+          }
+        : undefined
+      let delivery: Awaited<ReturnType<typeof flow.current.deliver>>
+      try {
+        delivery = await claimAndSend(live.current.api, item, chatOwner(pane, bound.thread),
+          async () => ({ value: await flow.current.deliver(pane, itemPrompt(item, data.command), bound.thread, auth) }), chatUnsent)
+      } catch (failure) {
+        if (failure instanceof ClaimRefused) return { error: failure.message }
+        throw failure
+      }
+      return { ok: true, item: item.ref, chat: paneTitle(pane), delivery, ...(delivery === 'unconfirmed' && { note: UNCONFIRMED_NOTE }) }
     },
     reminder_add: async ({ reminders: asked }) => addReminders(live.current.api, asked),
     reminder_list: async () => listReminders(live.current.api),
@@ -1092,12 +1144,48 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
   const approvalHint = !approval ? '' : !approvalYes && !approvalNo ? 'Answer it in the tab.'
     : approval.showWhole && approvalYes ? 'Read the whole request, then tap.'
     : approvalYes && approvalNo ? 'Say approve or deny, or tap.' : approvalNo ? 'Say deny, or tap.' : 'Say approve, or tap.'
+  const liveApprovalKey = approval && approvalPane
+    ? `${approvalPane.id}:${approvalPane.thread ?? ''}:${approvalPane.holdEpoch ?? ''}:${approval.id}`
+    : ''
+  const livePressId = (yes: boolean) => `live:${liveApprovalKey}:${yes ? 'approve' : 'deny'}`
+  function beginApprovalPress(yes: boolean, target: EventTarget) {
+    if (!approval || !approvalPane || !liveApprovalKey) return
+    const option = yes ? approvalYes : approvalNo
+    if (!option) return
+    beginAnswerPress(target, livePressId(yes), { pane: approvalPane, approval, option, yes })
+  }
+  function clearApprovalPress(target: EventTarget) {
+    clearAnswerPress(target)
+  }
   function tapApproval(yes: boolean) {
+    const taken = takeAnswerPress<{ pane: Pane; approval: Approval; option: Choice; yes: boolean }>(livePressId(yes))
+    if (!taken.ok) return
+    if (taken.payload) {
+      const { pane: targetPane, approval: targetApproval, option, yes: approved } = taken.payload
+      voice.current?.stopSpeaking()
+      void flow.current.choose(targetPane, targetApproval, option, approved ? 'Approved.' : 'Denied.')
+      return
+    }
     if (!approval || !approvalPane) return
-    const option = yes ? yesOption(approval) : noOption(approval)
+    const option = yes ? approvalYes : approvalNo
     if (!option) return
     voice.current?.stopSpeaking()
     void flow.current.choose(approvalPane, approval, option, yes ? 'Approved.' : 'Denied.')
+  }
+
+  function submitTyped(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const text = typed.trim()
+    if (!text || stopped || phase === 'starting') return
+    setTyped('')
+    setProblem('')
+    showSaid(text)
+    if (agent.current) {
+      agent.current.sendText(text)
+      return
+    }
+    voice.current?.stopSpeaking()
+    void flow.current.act(text, live.current.agents)
   }
 
   // Space talks. Esc steps down: full screen to window, window to bubble. Only End stops the call.
@@ -1195,24 +1283,64 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
         {behind && <button type="button" className="live-latest" data-no-drag onClick={toLatest}><ArrowDown size={14} aria-hidden="true" />Latest</button>}
       </div>
 
-      {approval && approvalPane && <div className="live-approval" data-no-drag role="group" aria-label={`${paneTitle(approvalPane)} needs your OK`}>
+      {approval && approvalPane && <div key={liveApprovalKey} className="live-approval" data-no-drag role="group" aria-label={`${paneTitle(approvalPane)} needs your OK`}>
         <h4>Needs your OK <span>{name(approvalPane)}</span></h4>
         {approval.showWhole ? <p className="live-whole">{approval.text}</p> : <p>{shortText(approval.text, 220)}</p>}
         {/* Small windows hide the hint beside buttons; a card with no button keeps it: it is the only direction. */}
         <small data-only={!approvalYes && !approvalNo || undefined}>{approvalHint}</small>
-        {(approvalYes || approvalNo) && <div className="live-row">
-          {approvalNo && <button type="button" className="live-deny" onClick={() => tapApproval(false)}>Deny</button>}
-          {approvalYes && <button type="button" className="live-approve" onClick={() => tapApproval(true)}>Approve</button>}
+        {(approvalYes || approvalNo) && <div key={liveApprovalKey} className="live-row">
+          {approvalNo && <button key={`${liveApprovalKey}:deny:${approvalNo.id}`} type="button" className="live-deny"
+            onPointerDown={event => beginApprovalPress(false, event.currentTarget)}
+            onPointerCancel={event => clearApprovalPress(event.currentTarget)}
+            onBlur={event => clearApprovalPress(event.currentTarget)}
+            onKeyDown={event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) beginApprovalPress(false, event.currentTarget) }}
+            onClick={() => tapApproval(false)}>Deny</button>}
+          {approvalYes && <button key={`${liveApprovalKey}:approve:${approvalYes.id}`} type="button" className="live-approve"
+            onPointerDown={event => beginApprovalPress(true, event.currentTarget)}
+            onPointerCancel={event => clearApprovalPress(event.currentTarget)}
+            onBlur={event => clearApprovalPress(event.currentTarget)}
+            onKeyDown={event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) beginApprovalPress(true, event.currentTarget) }}
+            onClick={() => tapApproval(true)}>Approve</button>}
         </div>}
       </div>}
 
-      <div className="live-controls">
-        <div className="live-ctl"><button type="button" className="live-round" aria-pressed={muted} aria-label={agentOn ? 'Mute microphone' : muted ? 'Resume listening' : 'Pause listening'} onClick={togglePause} disabled={phase === 'starting' || stopped}>{muted ? <MicOff size={22} aria-hidden="true" /> : <Mic size={22} aria-hidden="true" />}</button><span>{agentOn ? (muted ? 'Unmute' : 'Mute') : muted ? 'Paused' : 'Pause'}</span></div>
-        <div className="live-ctl live-talk"><button ref={talkButton} type="button" className="live-pill" aria-label={talkLabel} onClick={talk} disabled={agentOn ? !interruptable : phase === 'starting'}>
-          {mode !== 'bubble' && <i ref={lit} className="live-lit" aria-hidden="true" />}
-          {phase === 'speaking' || (agentOn && interruptable) ? <Square size={20} fill="currentColor" aria-hidden="true" /> : agentOn ? null : phase === 'listening' ? <ArrowUp size={24} aria-hidden="true" /> : phase === 'paused' ? <Mic size={22} aria-hidden="true" /> : <AudioLines size={24} aria-hidden="true" />}
-        </button><span>{talkLabel} <kbd>Space</kbd></span></div>
-        <div className="live-ctl live-end"><button type="button" className="live-round" aria-label="End Live mode" onClick={onClose}><PhoneOff size={22} aria-hidden="true" /></button><span>End</span></div>
+      <div className="live-footer">
+        <form className="live-type" data-no-drag onSubmit={submitTyped}>
+          <label className="sr-only" htmlFor="live-type-input">Type a message to {ASSISTANT}</label>
+          <input
+            id="live-type-input"
+            type="text"
+            className="live-type-input"
+            value={typed}
+            onChange={event => setTyped(event.target.value)}
+            onKeyDown={event => {
+              if (event.key === 'Escape') {
+                event.stopPropagation()
+                if (typed) setTyped('')
+                else event.currentTarget.blur()
+              }
+            }}
+            placeholder={`Type to ${ASSISTANT}…`}
+            autoComplete="off"
+            disabled={stopped || phase === 'starting'}
+          />
+          <button
+            type="submit"
+            className="live-type-send"
+            aria-label={`Send typed message to ${ASSISTANT}`}
+            disabled={!typed.trim() || stopped || phase === 'starting'}
+          >
+            <ArrowUp size={16} aria-hidden="true" />
+          </button>
+        </form>
+        <div className="live-controls">
+          <div className="live-ctl"><button type="button" className="live-round" aria-pressed={muted} aria-label={agentOn ? 'Mute microphone' : muted ? 'Resume listening' : 'Pause listening'} onClick={togglePause} disabled={phase === 'starting' || stopped}>{muted ? <MicOff size={22} aria-hidden="true" /> : <Mic size={22} aria-hidden="true" />}</button><span>{agentOn ? (muted ? 'Unmute' : 'Mute') : muted ? 'Paused' : 'Pause'}</span></div>
+          <div className="live-ctl live-talk"><button ref={talkButton} type="button" className="live-pill" aria-label={talkLabel} onClick={talk} disabled={agentOn ? !interruptable : phase === 'starting'}>
+            {mode !== 'bubble' && <i ref={lit} className="live-lit" aria-hidden="true" />}
+            {phase === 'speaking' || (agentOn && interruptable) ? <Square size={20} fill="currentColor" aria-hidden="true" /> : agentOn ? null : phase === 'listening' ? <ArrowUp size={24} aria-hidden="true" /> : phase === 'paused' ? <Mic size={22} aria-hidden="true" /> : <AudioLines size={24} aria-hidden="true" />}
+          </button><span>{talkLabel} <kbd>Space</kbd></span></div>
+          <div className="live-ctl live-end"><button type="button" className="live-round" aria-label="End Live mode" onClick={onClose}><PhoneOff size={22} aria-hidden="true" /></button><span>End</span></div>
+        </div>
       </div>
     </section>
   </div>

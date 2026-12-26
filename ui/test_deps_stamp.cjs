@@ -5,13 +5,13 @@ const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const ts = require('typescript')
 
-function loadConfig() {
+function loadConfig(fakes = {}) {
   const exports = {}
   const source = ts.transpileModule(readFileSync(join(__dirname, 'vite.config.ts'), 'utf8').replaceAll('import.meta.url', '__filename'),
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
   const stub = () => ({ default: () => ({}) })
-  const modules = { vite: () => ({ defineConfig: value => value }), '@vitejs/plugin-react': stub, '@tailwindcss/vite': stub }
-  new Function('exports', 'require', '__filename', source)(exports, name => modules[name] ? modules[name]() : require(name), join(__dirname, 'vite.config.ts'))
+  const modules = { './uiNames': () => ({ uiNames: () => ({}) }), vite: () => ({ defineConfig: value => value }), '@vitejs/plugin-react': stub, '@tailwindcss/vite': stub }
+  new Function('exports', 'require', '__filename', source)(exports, name => fakes[name] || (modules[name] ? modules[name]() : require(name)), join(__dirname, 'vite.config.ts'))
   return exports
 }
 
@@ -61,7 +61,17 @@ esac
   assert.equal(existsSync(stamp), false, 'a missing pnpm must remove the previous stamp')
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /^pnpm store status failed:/)
-  console.log('B779 dependency stamp: 3 cases passed')
+
+  // B1765: a check that hits the time limit says so.
+  const timedOut = loadConfig({ 'node:child_process': { spawnSync: () => ({ status: null, stdout: '', stderr: '',
+    error: Object.assign(new Error('spawnSync pnpm ETIMEDOUT'), { code: 'ETIMEDOUT' }) }) } }).depsVerified
+  warnings = []
+  timedOut.configResolved({ root })
+  timedOut.buildStart()
+  timedOut.writeBundle.call({ warn: message => warnings.push(message) }, { dir })
+  assert.equal(existsSync(stamp), false)
+  assert.match(warnings[0], /^pnpm store status failed: not finished after 120 s/)
+  console.log('B779 dependency stamp: 4 cases passed')
 } finally {
   if (originalPath === undefined) delete process.env.PATH
   else process.env.PATH = originalPath

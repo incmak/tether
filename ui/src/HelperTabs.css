@@ -3,7 +3,7 @@
 .opened-by > svg { flex: none; }
 .opened-by > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .opened-by-link { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 2px 0; border: 0; background: none; font: inherit; color: var(--text); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 2px; cursor: pointer; }
-.opened-by-link:hover { text-decoration-color: currentColor; }
+@media (hover: hover) { .opened-by-link:hover { text-decoration-color: currentColor; } }
 .opened-by-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
 @media (pointer: coarse) { .opened-by-link { min-height: 24px; } }
 
@@ -30,16 +30,17 @@
 .pane-children .task-row > .task-row-main:has(.task-from) > .task-dot { align-self: flex-start; margin-top: 4px; }
 .task-row.needs .task-role { color: color-mix(in srgb, var(--muted) 75%, var(--text)); }
 
-.task-chips { display: flex; flex: none; gap: 18px; position: relative; min-width: 0; overflow-x: auto; scrollbar-width: none;
+.task-chips { display: flex; flex: none; gap: 18px; position: relative; min-width: 0; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none;
   padding-inline: 16px; border-bottom: 1px solid var(--line); }
 .task-chips > button { display: inline-flex; align-items: center; gap: 6px; flex: none; min-height: max(36px, var(--control));
   max-width: 100%; color: var(--muted); font-size: 13px; border-bottom: 2px solid transparent; }
-.task-chips > button:hover, .task-chips > [aria-selected="true"] { color: var(--text); }
-.task-chips > [aria-selected="true"] { border-color: var(--accent); }
+.task-chips > [aria-selected="true"] { color: var(--text); border-color: var(--accent); }
+@media (hover: hover) { .task-chips > button:hover { color: var(--text); } }
 .task-chips > button > span:not(.task-dot) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-chips > button > svg { color: var(--muted); flex: none; }
 .task-chips > button:focus-visible, .pane-tabs [role="tab"]:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: -2px; }
-.task-phone-stack, .task-phone-title { display: none; }
+.task-chip-row { display: contents; }
+.task-phone-stack, .task-phone-title, .task-chip-add { display: none; }
 
 .task-list { list-style: none; margin: 0; padding: 0; }
 .task-row { display: flex; align-items: center; position: relative; border-radius: var(--radius); min-width: 0; margin-left: 20px; }
@@ -48,7 +49,8 @@
 .pane-children .task-row > .task-row-main { flex: 1; min-width: 0; gap: 5px; padding: 0 4px 0 6px; color: var(--text); }
 .task-row.child .task-row-text { min-width: 6ch; }
 .task-row.needs.child { background: color-mix(in srgb, var(--attention) 13%, var(--sidebar)); }
-.pane-children .task-row.child .task-row-main.selected:not(.picked, :hover) { background: transparent; font-weight: 600; }
+.pane-children .task-row.child .task-row-main.selected:not(.picked) { background: transparent; font-weight: 600; }
+@media (hover: hover) { .pane-children .task-row.child .task-row-main.selected:not(.picked):hover { background: var(--hover); } }
 .pane-children .task-row.done > .task-row-main { color: var(--muted); }
 .task-row.task-drop { box-shadow: inset 0 0 0 2px var(--accent-ink); }
 .task-row-control, .pane-children .task-row .task-row-control, .pane-children .task-row .row-close {
@@ -56,7 +58,7 @@
 }
 .pane-children .task-row .row-close { position: static; margin: 0; }
 .task-row-actions { border-radius: var(--radius-sm); }
-.task-row-actions:hover { background: var(--hover); color: var(--text); }
+@media (hover: hover) { .task-row-actions:hover { background: var(--hover); color: var(--text); } }
 .task-helper-dots { display: flex; flex: 0 1 auto; align-items: center; flex-wrap: wrap; max-width: 40%; padding-inline: 2px; }
 .task-helper-dots > span { display: grid; place-items: center; width: 11px; height: 18px; }
 .task-helper-dots .task-dot { width: 6px; height: 6px; }
@@ -102,7 +104,7 @@
 .task-answer-who strong { color: var(--text); font-weight: 600; }
 .task-answer .task-answer-open { display: inline-flex; flex: none; align-items: center; gap: 4px; min-height: 28px; margin-right: -4px; padding: 0 8px;
   border: 0; border-radius: var(--radius-sm); background: none; color: var(--muted); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }
-.task-answer .task-answer-open:hover { background: var(--hover); color: var(--text); }
+@media (hover: hover) { .task-answer .task-answer-open:hover { background: var(--hover); color: var(--text); } }
 .task-question { color: var(--text); white-space: pre-wrap; }
 .task-draft-change:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; }
 .task-answer-field { display: flex; min-width: 0; align-items: center; gap: 4px; padding: 3px 3px 3px 0;
@@ -132,6 +134,10 @@
   .chat-panel .task-phone-title { display: inline; }
   .chat-panel .task-desktop-title, .chat-panel .chat-title .group-crumb, .chat-panel .chat-title .group-crumb + .header-separator,
   .chat-panel[data-task-tree] > :is(.group-strip, .pane-tabs) { display: none; }
+  .task-chip-row { display: flex; flex: none; min-width: 0; border-bottom: 1px solid var(--line); }
+  .task-chip-row > .task-chips { flex: 1; border-bottom: 0; }
+  .task-chip-add { display: grid; place-items: center; flex: none; width: 44px; margin-right: env(safe-area-inset-right); color: var(--muted); }
+  .task-chip-add:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: -2px; }
   .task-destination { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .task-answer-field input { font-size: 16px; }
 }
@@ -148,7 +154,7 @@
 .wait-rows, .wait-watches { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; min-width: 0; margin: 0; padding: 0; list-style: none; }
 .wait-rows > button, .wait-watches > li { display: flex; align-items: center; gap: 8px; width: 100%; min-height: var(--control); padding: 6px 10px;
   border-radius: 8px; font-size: 13.5px; line-height: 1.35; text-align: left; color: var(--text); }
-.wait-rows > button:hover { background: var(--hover); }
+@media (hover: hover) { .wait-rows > button:hover { background: var(--hover); } }
 .wait-rows > button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .wait-rows + .wait-watches { margin-top: 2px; padding-top: 3px; border-top: 1px solid var(--line); }
 .wait-watches > li { flex-wrap: wrap; column-gap: 8px; row-gap: 0; }

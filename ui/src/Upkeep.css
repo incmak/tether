@@ -1,4 +1,5 @@
 /* Upkeep.tsx: the clean-up sheet, the postmortem sheet and the daily ops report in Settings. Rows reuse the lesson styles. */
+.upkeep-sheet .review-body { overscroll-behavior: contain; }
 .upkeep-sheet .review-actions { flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .upkeep-remove { color: var(--error); }
 .upkeep-empty { margin: 20px 0 8px; }

@@ -78,8 +78,13 @@ export function TextViewer({ file, close, onShow }: { file: TextFile | null; clo
   const unsaved = !!edit && (dirty || edit.carried)
   // A check for an old file or editor must not seed a new editor.
   useLayoutEffect(() => () => { ++editRequest.current }, [file?.url, edit])
+  // One editing of one file, from Edit to Done. A save that ends later must not touch the next one.
+  const session = useRef(0)
+  const isEditing = !!edit
+  useLayoutEffect(() => () => { ++session.current }, [file?.url, isEditing])
   const leave = (then: () => void) => {
-    if (unsaved && !confirm('Discard unsaved changes?')) return
+    // Ask the editor: its dirty report can be late.
+    if ((unsaved || (edit && handle.current?.dirty())) && !confirm('Discard unsaved changes?')) return
     ++editRequest.current
     setEditing(null); setDirty(false); setSave({ status: 'idle' }); then()
   }
@@ -144,7 +149,8 @@ export function TextViewer({ file, close, onShow }: { file: TextFile | null; clo
     if (edit.view === view) return
     // Unchanged text keeps its seed, so a look at Rich and back does not restyle the file.
     const editorText = handle.current?.text() ?? edit.seed
-    const text = dirty ? editorText : edit.seed
+    const changed = handle.current?.dirty() ?? false
+    const text = changed ? editorText : edit.seed
     const choice = view === 'rich' ? await chooseEditView(view, text) : sourceView
     if (request !== editRequest.current) return
     if (view === 'rich' && (handle.current?.text() ?? edit.seed) !== editorText) return
@@ -152,23 +158,30 @@ export function TextViewer({ file, close, onShow }: { file: TextFile | null; clo
       setEditing({ ...edit, ...choice })
       return
     }
-    setEditing({ ...edit, ...choice, seed: text, mount: edit.mount + 1, carried: edit.carried || dirty })
+    setEditing({ ...edit, ...choice, seed: text, mount: edit.mount + 1, carried: edit.carried || changed })
     setDirty(false)
   }
   const store = async (base: string) => {
     if (!file || !edit || !handle.current || save.status === 'saving') return
     ++editRequest.current
-    const text = handle.current.text()
+    const editor = handle.current, text = editor.text(), current = session.current
     setSave({ status: 'saving' })
     try {
       const next = await saveText(file.path, sessionOf(file.url), text, base)
-      handle.current?.saved()
       const bytes = new TextEncoder().encode(text)
-      setState({ url: file.url, text, lines: split(text), bytes, editable: true })
-      setEditing(value => value && { ...value, base: next, seed: text, carried: false })
-      setDirty(false)
+      setState(old => old?.url === file.url ? { url: file.url, text, lines: split(text), bytes, editable: true } : old)
+      if (current !== session.current) return
+      if (handle.current === editor) {
+        setEditing(value => value && { ...value, base: next, seed: text, carried: false })
+        editor.saved(text)
+      } else {
+        // The view changed during the save. The new editor started from its own seed.
+        setEditing(value => value && { ...value, base: next, carried: value.seed !== text })
+        setDirty(handle.current?.dirty() ?? false)
+      }
       setSave({ status: 'saved' })
     } catch (failure) {
+      if (current !== session.current) return
       if (failure instanceof SaveError && failure.code === 'changed') setSave({ status: 'conflict' })
       else setSave({ status: 'error', message: failure instanceof Error ? failure.message : 'Save failed. Try again.' })
     }
@@ -176,10 +189,15 @@ export function TextViewer({ file, close, onShow }: { file: TextFile | null; clo
   // Conflict: Keep mine saves over the disk version; Load disk version drops the edits.
   const keepMine = async () => {
     if (!file) return
+    // The last action wins: Done, a view switch or Load disk version while this reads the disk cancels it.
+    const request = ++editRequest.current
     let base: string
     try { base = await sha256Hex((await load(file.url)).bytes) }
-    catch { setSave({ status: 'error', message: `Cannot reach ${host}. Your edits are still here. Try again.` }); return }
-    await store(base)
+    catch {
+      if (request === editRequest.current) setSave({ status: 'error', message: `Cannot reach ${host}. Your edits are still here. Try again.` })
+      return
+    }
+    if (request === editRequest.current) await store(base)
   }
   const loadDisk = async () => {
     if (!file || !edit) return

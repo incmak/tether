@@ -1,10 +1,12 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import re
 import contextlib
 import datetime
 import io
 from itertools import count
 from functools import partial
 import json
+import re
 """Checks for session creation, shell input, and pre-conversation trust dialogs."""
 import os
 import shlex
@@ -25,6 +27,58 @@ import terminal_input as terminal
 import terminal_input
 from own_time import own_time
 from test_tmux_isolation import private_tmux
+
+
+class ClaudeStashLabelTests(unittest.TestCase):
+    def test_the_stash_label_is_gone_on_real_restored_screens(self):
+        """B1732, B1771: after a submit brought a stashed draft back, no footer says "draft stashed". The
+        behind-notice screens have no "draft restored" yet: that notice waits behind the ctrl+y one."""
+        files = sorted((Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash_restored').glob('*.ansi'))
+        self.assertEqual(len(files), 5)
+        for file in files:
+            with self.subTest(file=file.name), patch.object(terminal, 'capture', return_value=file.read_text()):
+                draft = terminal.prompt_draft({'id': '%1', 'agent': 'claude'})
+                self.assertEqual((any(draft), draft.stash_waits, draft.stash_gone), (True, False, True))
+        for file in sorted((Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash').glob('*.ansi')):
+            rows = terminal.ANSI_SGR.sub('', file.read_text()).splitlines()
+            rule = max(i for i, row in enumerate(rows) if '\u2500' * 8 in row)
+            with self.subTest(file=file.name):  # A stash waits on every one of these.
+                self.assertFalse(terminal._claude_stash_gone(rows[rule + 1:]))
+        self.assertFalse(terminal._claude_stash_gone(['', '  ']))  # No footer on screen proves nothing.
+        # A stash waits on these too, but a "/" or "@" menu covers the footer, or the label wraps under 20 columns.
+        files = sorted((Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash_refused').glob('*.ansi'))
+        self.assertEqual(len(files), 4)
+        for file in files:
+            with self.subTest(file=file.name), patch.object(terminal, 'capture', return_value=file.read_text()):
+                self.assertFalse(terminal.prompt_draft({'id': '%1', 'agent': 'claude'}).stash_gone)
+
+    def test_only_the_captures_with_a_hidden_stash_report_one(self):
+        # B1690: real 2.1.358 captures. Claude keeps the label under the box for as long as the stash waits.
+        fixtures = Path(__file__).parent / 'fixtures'
+        waiting = set()
+        for path in fixtures.rglob('*.ansi'):
+            if 'claude' in str(path.relative_to(fixtures)):
+                rows = terminal.ANSI_SGR.sub('', path.read_text(errors='replace')).split('\n')
+                rules = [index for index, row in enumerate(rows) if row.startswith('──')]
+                if rules and terminal._claude_stash_waits(rows[rules[-1] + 1:]):
+                    waiting.add(path.relative_to(fixtures).as_posix())
+        folder = fixtures / 'claude_2.1.358_stash'  # every capture there holds a stash (B1690, B1731)
+        self.assertEqual(waiting, {path.relative_to(fixtures).as_posix() for path in folder.glob('*.ansi')})
+
+    def test_the_empty_box_carries_the_label_to_the_send(self):
+        entry = {'id': '%1', 'agent': 'claude'}
+        for name in ('hidden-stash-120.ansi', 'stashed-40.ansi'):
+            screen = (Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash' / name).read_text()
+            with self.subTest(name=name), patch.object(terminal, 'capture', return_value=screen):
+                draft = terminal.prompt_draft(entry)
+                self.assertEqual((any(draft), draft.stash_waits), (False, True))
+
+    def test_the_label_survives_a_pane_that_tether_resizes_first(self):
+        screen = (Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash' / 'hidden-stash-120.ansi').read_text()
+        with patch.object(terminal, 'capture', side_effect=['too small\n', screen]), \
+                patch.object(terminal, 'small_pane_reason', return_value='The pane is too small.'), \
+                patch.object(terminal.window_size, 'apply'), patch.object(terminal.time, 'sleep'):
+            self.assertTrue(terminal.prompt_draft({'id': '%1', 'agent': 'claude'}).stash_waits)
 
 
 class ReviewDraftTests(unittest.TestCase):
@@ -1168,6 +1222,49 @@ class ShellPromptTests(unittest.TestCase):
         self.assertEqual([argv[-1] for argv, _ in calls if 'send-keys' in argv], ['Enter'])
 
 
+class BufferCleanupTests(unittest.TestCase):
+    """A failed tmux delete-buffer never replaces the result of a send (B1225)."""
+    entry = {'id': '%1', 'agent': 'shell'}
+
+    def tmux(self, paste_error=None, cleanup_error=subprocess.TimeoutExpired('tmux delete-buffer', 5)):
+        def run(argv, **_):
+            if argv[1] == 'paste-buffer' and paste_error:
+                raise paste_error
+            if argv[1] == 'delete-buffer':
+                raise cleanup_error
+            return subprocess.CompletedProcess(argv, 0, stdout='')
+        return Mock(side_effect=run)
+
+    def send(self, kind, run):
+        command = 'pwd' if kind == 'shell' else 'claude'
+        prompts = ['user@host:~$'] * 2 + ['user@host:~$ ' + command]
+        with patch.object(terminal, 'foreground_program', return_value=False), \
+                patch.object(terminal, 'shell_prompt', side_effect=prompts if kind == 'launch' else ['user@host:~$'] * 3), \
+                own_time(terminal, sleep=Mock()):
+            if kind == 'shell':
+                terminal.shell_submit(self.entry, command, run=run)
+            else:
+                terminal.start_agent(self.entry, command, run=run)
+
+    def test_a_delivered_command_is_not_reported_as_failed(self):
+        for kind in ('shell', 'launch'):
+            with self.subTest(kind=kind):
+                run = self.tmux()
+                self.send(kind, run)
+                self.assertEqual(run.call_args_list[-1].args[0][-1], 'Enter')
+
+    def test_the_send_error_survives_a_failed_cleanup(self):
+        for kind in ('shell', 'launch'):
+            for cleanup in (subprocess.TimeoutExpired('tmux delete-buffer', 5), OSError('no tmux')):
+                with self.subTest(kind=kind, cleanup=type(cleanup).__name__):
+                    paste = subprocess.TimeoutExpired('tmux paste-buffer', 5)
+                    run = self.tmux(paste, cleanup)
+                    with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                        self.send(kind, run)
+                    self.assertIs(caught.exception, paste)
+                    self.assertIn('delete-buffer', [call.args[0][1] for call in run.call_args_list])
+
+
 class FakeClaudePane:
     """Stateful stand-in for tmux: tracks the text in Claude's input box."""
     def __init__(self, text='', swallow_enters=0, ghost=False, card=False, placeholder=None):
@@ -1435,7 +1532,7 @@ class TranscriptParsingTests(unittest.TestCase):
         entry = {'transcript': self.write(rows), 'thread': 'none-thread', 'id': 'x', 'writable': True}
         messages = antigravity.snapshot(entry, server.display_text, agents.records, agents.usage)['messages']
         self.assertEqual([(m.get('kind'), m['text']) for m in messages], [
-            (None, 'go'), ('actions', 'view_file'), ('notice', 'Context compacted.'), ('notice', 'Error: The stream was interrupted.')])
+            (None, 'go'), ('actions', 'Read /x.md'), ('notice', 'Context compacted.'), ('notice', 'Error: The stream was interrupted.')])
 
 
 class ActionGroupTests(unittest.TestCase):
@@ -1544,6 +1641,9 @@ class ShellLogTests(unittest.TestCase):
             self.shell_log.run('%3', '   ', '/tmp')
 
 
+CLOSED = '─' * 80 + '\n❯ \n' + '─' * 80 + '\n'  # the input box: what follows an answered menu
+
+
 class FakePicker:
     """Claude's AskUserQuestion picker as seen on 1 Nov 2026 (v2.1.316): arrows move, digits on the own-answer row type text."""
     ROWS = ['Push now (Recommended)', 'Wait', None, 'Chat about this']
@@ -1552,6 +1652,8 @@ class FakePicker:
         self.at, self.typed, self.keys = at, typed, []
 
     def screen(self):
+        if 'Enter' in self.keys:
+            return CLOSED
         rows = []
         for index, text in enumerate(self.ROWS):
             label = text if text is not None else (self.typed or 'Type something.')
@@ -1750,17 +1852,19 @@ class AttentionTests(unittest.TestCase):
         sent = []
         run = lambda argv, **kwargs: sent.append(argv[3:])
         # B1170: Codex text is checked against the folder trust card first; this screen is a plain composer.
-        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', return_value='› \n'):
+        composer = (Path(__file__).parent / 'fixtures' / 'codex_0.177.3_composer' / 'idle-120.ansi').read_text()
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', return_value=composer + 'tether-width=120\n'):
             for enter in (True, False):  # B695: unbound text on a Claude screen can answer a prompt
                 with self.assertRaises(terminal.ScreenPromptChanged):
                     terminal.type_text(self.CLAUDE, 'my answer', enter=enter, run=run)
             codex = dict(self.CLAUDE, agent='codex')
             terminal.type_text(codex, 'my answer', run=run)
-            terminal.type_text(codex, 'my answer', enter=True, run=run)
+            with self.assertRaisesRegex(terminal.MenuChanged, 'did not press Enter'):  # B1334
+                terminal.type_text(codex, 'my answer', enter=True, run=run)
             for bad in ('', 'x' * 501, 'a\x1bb', None):
                 with self.assertRaises(ValueError):
                     terminal.type_text(self.CLAUDE, bad, run=run)
-        self.assertEqual(sent, [['%a', '-l', '--', 'my answer'], ['%a', '-l', '--', 'my answer'], ['%a', 'Enter']])
+        self.assertEqual(sent, [['%a', '-l', '--', 'my answer'], ['%a', '-l', '--', 'my answer']])
 
 
 class PanelAndProgramTests(unittest.TestCase):
@@ -2394,10 +2498,38 @@ class CodexMetricsTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.rates = patch.object(server, 'RATES_FILE', Path(self.directory.name) / 'rates.json')
         self.rates.start()
+        self.cache = patch.object(paths, 'CACHE', Path(self.directory.name) / 'cache')  # the live plan-usage report
+        self.cache.start()
 
     def tearDown(self):
+        self.cache.stop()
         self.rates.stop()
         self.directory.cleanup()
+
+    def test_a_newer_live_check_replaces_an_old_saved_figure(self):
+        # Recent turns ran under a model's own limit, so the saved file is days old and from the last weekly period.
+        # The app-server check behind the sidebar is newer: the tab rings must show it too.
+        now = time.time()
+        old = [{'label': '168h', 'percent': 80.0, 'resets_at': now + 86400}]
+        server.RATES_FILE.write_text(json.dumps({'windows': old, 'reported_at': '2026-11-10T02:35:00Z'}))
+        live = {'windows': [{'label': '5h', 'percent': 4.0, 'resets_at': now + 3600, 'period': 'five_hour'},
+                            {'label': '7d', 'percent': 12.0, 'resets_at': now + 86400, 'period': 'weekly'}],
+                'reported_at': now, 'source': 'live'}
+        (paths.CACHE / 'plan-usage').mkdir(parents=True)
+        (paths.CACHE / 'plan-usage' / 'codex.json').write_text(json.dumps(live))
+        with patch.object(server, 'capture', return_value=''):
+            idle = server.codex_metrics({'id': '%1'}, ({'percent': 30.0}, old, '2026-11-09T00:00:00Z'))
+            fresh = server.codex_metrics({'id': '%2'}, None)
+        for report in (idle, fresh):
+            self.assertEqual((report['five_hour']['percent'], report['weekly']['percent']), (4.0, 12.0))
+            self.assertTrue(report['allowance_inherited'])
+        self.assertEqual(idle['context']['percent'], 30.0)
+        # A tab whose own turn is newer than the live check keeps its own figure.
+        mine = [{'label': '168h', 'percent': 13.0, 'resets_at': now + 86400}]
+        with patch.object(server, 'capture', return_value=''):
+            report = server.codex_metrics({'id': '%3'}, ({'percent': 5.0}, mine, now + 60))
+        self.assertEqual(report['weekly']['percent'], 13.0)
+        self.assertFalse(report.get('allowance_inherited'))
 
     def test_fresh_session_reads_context_from_the_footer_and_reuses_saved_allowances(self):
         future = time.time() + 3600
@@ -2941,7 +3073,7 @@ class ModelPickerTests(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 0, stdout=after if keys else before)
 
                 with patch.object(model_picker, 'open_picker'):
-                    self.assertEqual(model_picker.apply(entry, '5', run=run, sleep=lambda _: None),
+                    self.assertEqual(model_picker.apply(entry, '5', label='Haiku 5.5', run=run, sleep=lambda _: None),
                                      {'applied': True, 'message': receipt})
                 self.assertEqual(model_picker.confirmation_lines(model_picker.recent(after)), [receipt])
                 self.assertEqual(keys, ['s'])
@@ -3065,7 +3197,7 @@ class ModelPickerTests(unittest.TestCase):
         fable = unmarked.replace('   3.', ' ❯ 3.')
         low = fable.replace('Medium effort', 'Low effort')
         receipt = 'Set model to Fable 5.2 for this session only with low effort'
-        for label, matches in (('Sonnet 5.5', False), ('Fable', False), ('  fABLE\t5.2  ', True)):
+        for label, matches in (('Fable', False), ('Fable 5.1', False), ('  fABLE\t5.2  ', True)):
             with self.subTest(label=label), patch.object(model_picker, 'open_picker'):
                 if matches:
                     run, keys = self.replay_picker(models, sonnet, fable, low, f'⎿ {receipt}\n❯\n')
@@ -3073,10 +3205,13 @@ class ModelPickerTests(unittest.TestCase):
                     self.assertEqual(result, {'applied': True, 'message': receipt})
                     self.assertEqual(keys, ['Up', 'Up', 'Left', 's'])
                 else:
-                    run, keys = self.replay_picker(models, sonnet, fable, '❯\n')
-                    with self.assertRaisesRegex(model_picker.PickerError, r'^The model list changed\. Refresh the list, then try again\.$'):
-                        model_picker.apply(entry, '3', 'low', label=label, run=run, sleep=lambda _: None)
-                    self.assertEqual(keys, ['Up', 'Up', 'Escape'])
+                    # One lap looks for the name, then the picker closes: no slider key and no choosing key.
+                    more = self.screen(self.CLAUDE_MORE)
+                    lap = [unmarked.replace(f'   {row}.', f' ❯ {row}.') for row in (1, 2, 3, 4)]
+                    run, keys = self.replay_picker(models, more, *lap, '❯\n')
+                    with self.assertRaisesRegex(model_picker.ModelNotShown, f'Claude shows no single "{label}"'):
+                        model_picker.apply(entry, '', 'low', label=label, run=run, sleep=lambda _: None)
+                    self.assertEqual(keys, ['Down'] * 5 + ['Escape'])
 
     def test_codex_apply_rejects_a_stale_label_before_enter(self):
         import model_picker
@@ -3108,13 +3243,12 @@ class ModelPickerTests(unittest.TestCase):
         import model_picker
         entry = {'id': '%1', 'agent': 'claude'}
         models = self.screen(self.CLAUDE_MODEL)
-        sonnet = models.replace('❯ 5.', '  5.').replace('   4.', ' ❯ 4.')
         message = 'Set model to Haiku 5.5 for this session only with low effort'
         with patch.object(model_picker, 'open_picker'):
-            run, keys = self.replay_picker(models, sonnet, '❯\n')
+            run, keys = self.replay_picker(models, '❯\n')
             with self.assertRaisesRegex(model_picker.PickerError, 'The active model changed'):
                 model_picker.apply(entry, '4', 'low', label='Sonnet 5.5', active=True, run=run, sleep=lambda _: None)
-            self.assertEqual(keys, ['Up', 'Escape'])
+            self.assertEqual(keys, ['Escape'])
 
             low = models.replace('Medium effort', 'Low effort')
             run, keys = self.replay_picker(models, low, f'⎿ {message}\n❯\n')
@@ -3561,7 +3695,7 @@ class ModelPickerTests(unittest.TestCase):
                 self.assertIsNone(model_picker.antigravity_panel(changed))
                 replay, keys = self.replay_picker(frame, changed, frame.split('Switch Model', 1)[0])
                 run = Mock(side_effect=replay)
-                with self.assertRaisesRegex(model_picker.PickerError, r'did not finish redrawing.*1\.5\.29'):
+                with self.assertRaisesRegex(model_picker.PickerError, 'did not finish redrawing.*' + re.escape(terminal_input.AGY_CHECKED_VERSION)):
                     model_picker.apply(entry, 'Gemini 3.8 Flash', run=run, sleep=lambda _: None)
                 self.assertEqual(keys, ['Down', 'Escape'])
                 self.assertEqual([call.args[0][1] for call in run.call_args_list[-3:]],
@@ -3816,199 +3950,62 @@ class ModelPickerTests(unittest.TestCase):
         self.assertEqual([row['id'] for row in result['rows'] if row['selected']], ['5'])
         self.assertEqual(keys, ['Up'])
 
-    def test_claude_traversal_refuses_a_cycle_or_an_oversized_list(self):
+    def test_claude_apply_follows_the_pane(self):
         import model_picker
-        entry = {'id': '%1', 'agent': 'claude'}
-        for reported, actual, presses in ((2, 2, 2), (13, 13, 13), (13, 2, 2), (31, 2, 0)):
-            with self.subTest(reported=reported, actual=actual):
-                keys, selected = [], 1
 
-                def run(argv, **kwargs):
-                    nonlocal selected
-                    if argv[1] == 'send-keys':
-                        keys.append(argv[-1])
-                        selected = selected % actual + 1
-                    last = max(2, selected)
-                    rows = ''.join(f'{"❯" if row == selected else " "} {row}. Model {row}\n' for row in (last - 1, last))
-                    heading = '… +35 models\nSelect model\n' if '-S' in argv or last == 2 else ''
-                    above = f'↑ {last - 2} more\n' if last > 2 else ''
-                    below = f'↓ {reported - last} more\n' if last < reported else ''
-                    text = heading + above + rows + below + self.CLAUDE_HINT
-                    return subprocess.CompletedProcess(argv, 0, stdout=text)
+        now, ready_at, phase = 0, 0, 'idle'
+        selected, effort = 1, 'medium'
+        keys = []
+        old = '⎿ Model set to First\n'
 
-                if reported == actual:
-                    result = model_picker.claude_options(entry, run, lambda _: None)
-                    self.assertEqual([row['id'] for row in result['models']], [str(i) for i in range(1, actual + 1)])
-                    self.assertEqual(selected, 1)
+        def sleep(seconds):
+            nonlocal now
+            now = round(now + seconds, 8)
+
+        def run(argv, **kwargs):
+            nonlocal phase, ready_at, selected, effort
+            if argv[1] == 'send-keys':
+                key = argv[-1]
+                keys.append(key)
+                self.assertGreaterEqual(now, ready_at)
+                if key == '/model':
+                    phase, ready_at = 'command', now + 0.05
+                elif key == 'Enter':
+                    self.assertEqual(phase, 'command')
+                    phase = 'picker'
+                elif key in ('Up', 'Down'):
+                    selected = 3 - selected
+                elif key == 'Left':
+                    effort = 'low'
+                elif key == 'Right':
+                    effort = 'medium'
+                elif key == 's':
+                    phase, ready_at = 'applied', round(now + 0.05, 8)
+                elif key == 'Escape':
+                    phase = 'idle'
                 else:
-                    with self.assertRaises(model_picker.PickerError):
-                        model_picker.claude_options(entry, run, lambda _: None)
-                self.assertEqual(keys, ['Down'] * presses)
+                    self.fail(f'Unexpected key {key}')
+            text = old + '❯\n'
+            if phase == 'command' and now >= ready_at:
+                text = old + '❯ /model\n'
+            elif phase == 'picker':
+                mark = '❯' if selected == 1 else ' '
+                text = old + f'Select model\n{mark} 1. First ✔\n'
+                mark = '❯' if selected == 2 else ' '
+                text += f'{mark} 2. Second\n'
+                text += f'{effort} effort ←/→ to adjust\n' + self.CLAUDE_HINT
+            elif phase == 'applied' and now >= ready_at:
+                text = old + '⎿ Model set to Second\n❯\n'
+            return subprocess.CompletedProcess(argv, 0, stdout=text)
 
-    def test_claude_options_walks_the_more_models_row_and_probes_from_the_start_model(self):
-        import model_picker
         entry = {'id': '%1', 'agent': 'claude'}
-        levels = ['low', 'medium', 'high', 'xhigh', 'max']
-        for model_count, start in ((5, 5), (2, 1), (2, 3)):
-            with self.subTest(model_count=model_count, start=start):
-                more = model_count + 1
-                probe_model = model_count if start == more else start
-                selected, effort, keys = start, 1, []
-
-                def run(argv, **kwargs):
-                    nonlocal selected, effort
-                    if argv[1] == 'send-keys':
-                        key = argv[-1]
-                        keys.append(key)
-                        if key == 'Down':
-                            selected = selected % more + 1
-                        elif key == 'Up':
-                            selected = (selected - 2) % more + 1
-                        elif key in ('Left', 'Right'):
-                            self.assertEqual(selected, probe_model)
-                            effort += 1 if key == 'Right' else -1
-                        elif key == 'Escape':
-                            selected = None
-                        else:
-                            self.fail(f'Unexpected key {key}')
-                    text = '❯\n'
-                    if selected is not None:
-                        rows = ''.join(f'  {"❯" if row == selected else " "} {row}.  Model {row}'
-                                       f'{" ✔" if row == model_count else ""}\n'
-                                       for row in range(1, more))
-                        mark = '❯' if selected == more else ' '
-                        text = f'Select model\n{rows}  {mark} ▸   More models\n'
-                        if selected == more:
-                            text += '\nEnter to expand · Esc to cancel\n'
-                        else:
-                            text += f'\n◐ {levels[effort]} effort ←/→ to adjust\n'
-                            text += '\ns to use this session only · Enter to save · Esc to cancel\n'
-                    return subprocess.CompletedProcess(argv, 0, stdout=text)
-
-                with patch.object(model_picker, 'open_picker'):
-                    result = model_picker.options(entry, run=run, sleep=lambda _: None)
-                self.assertEqual([row['id'] for row in result['models']], [str(row) for row in range(1, more)])
-                self.assertEqual(result['efforts'], levels)
-                self.assertEqual(result['current_effort'], None if start == more else 'medium')
-                back_to_model = ['Up'] if start == more else []
-                self.assertEqual(keys, ['Down'] * more + back_to_model + ['Left'] + ['Right'] * 4 + ['Escape'])
-
-    def test_claude_apply_refuses_the_more_models_position(self):
-        import model_picker
-        entry = {'id': '%1', 'agent': 'claude'}
-        frame = self.screen(self.CLAUDE_MODEL)
-        for target in ('6', 'more-models'):
-            with self.subTest(target=target):
-                keys = []
-
-                def run(argv, **kwargs):
-                    if argv[1] == 'send-keys':
-                        keys.append(argv[-1])
-                    return subprocess.CompletedProcess(argv, 0, stdout='❯\n' if keys else frame)
-
-                with patch.object(model_picker, 'open_picker'):
-                    with self.assertRaisesRegex(model_picker.PickerError, 'That choice is not in the list'):
-                        model_picker.apply(entry, target, run=run, sleep=lambda _: None)
-                self.assertEqual(keys, ['Escape'])
-
-    def test_claude_options_and_apply_follow_the_pane(self):
-        import model_picker
-
-        for action, model_count in (('options', 1), ('options', 2), ('apply', 2)):
-            with self.subTest(action=action, model_count=model_count):
-                now, ready_at, phase = 0, 0, 'idle'
-                selected, effort = 1, 'medium'
-                keys = []
-                old = '⎿ Model set to First\n'
-
-                def sleep(seconds):
-                    nonlocal now
-                    now = round(now + seconds, 8)
-
-                def run(argv, **kwargs):
-                    nonlocal phase, ready_at, selected, effort
-                    if argv[1] == 'send-keys':
-                        key = argv[-1]
-                        keys.append(key)
-                        self.assertGreaterEqual(now, ready_at)
-                        if key == '/model':
-                            phase, ready_at = 'command', now + 0.05
-                        elif key == 'Enter':
-                            self.assertEqual(phase, 'command')
-                            phase = 'picker'
-                        elif key in ('Up', 'Down'):
-                            if model_count > 1:
-                                selected = 3 - selected
-                        elif key == 'Left':
-                            effort = 'low'
-                        elif key == 'Right':
-                            effort = 'medium'
-                        elif key == 's':
-                            phase, ready_at = 'applied', round(now + 0.05, 8)
-                        elif key == 'Escape':
-                            phase = 'idle'
-                        else:
-                            self.fail(f'Unexpected key {key}')
-                    text = old + '❯\n'
-                    if phase == 'command' and now >= ready_at:
-                        text = old + '❯ /model\n'
-                    elif phase == 'picker':
-                        mark = '❯' if selected == 1 else ' '
-                        text = old + f'Select model\n{mark} 1. First ✔\n'
-                        if model_count > 1:
-                            mark = '❯' if selected == 2 else ' '
-                            text += f'{mark} 2. Second\n'
-                        text += f'{effort} effort ←/→ to adjust\n' + self.CLAUDE_HINT
-                    elif phase == 'applied' and now >= ready_at:
-                        text = old + '⎿ Model set to Second\n❯\n'
-                    return subprocess.CompletedProcess(argv, 0, stdout=text)
-
-                entry = {'id': '%1', 'agent': 'claude'}
-                with patch.object(terminal, 'verify'), patch.object(terminal, 'empty_prompt'), \
-                        patch.object(terminal, 'live_status', return_value={'state': 'Idle'}), \
-                        own_time(model_picker, monotonic=lambda: now):
-                    if action == 'options':
-                        result = model_picker.options(entry, run=run, sleep=sleep)
-                        self.assertEqual([row['label'] for row in result['models']], ['First', 'Second'][:model_count])
-                        self.assertEqual((result['current_effort'], result['efforts']), ('medium', ['low', 'medium']))
-                        steps = ['Down', 'Down'] if model_count > 1 else []
-                        self.assertEqual(keys, ['/model', 'Enter', *steps, 'Left', 'Right', 'Right', 'Escape'])
-                        self.assertAlmostEqual(now, 1.675 + 0.025 * len(steps))  # medium is not always an end: the full redraw wait
-                    else:
-                        result = model_picker.apply(entry, '2', 'low', run=run, sleep=sleep)
-                        self.assertEqual(result, {'applied': True, 'message': 'Model set to Second'})
-                        self.assertEqual(keys, ['/model', 'Enter', 'Down', 'Left', 's'])
-                        self.assertAlmostEqual(now, 0.2 + model_picker.POLL_INTERVAL)  # confirm the stable redraw
-
-    def test_effort_probe_survives_a_slow_slider_redraw(self):
-        import model_picker
-        levels = ['low', 'medium', 'high', 'xhigh', 'max']
-        entry = {'id': '%1', 'agent': 'claude'}
-        for status_changes in (False, True):
-            with self.subTest(status_changes=status_changes):
-                now, at, shown, shown_at, keys = 0, 1, 1, 0, []
-
-                def sleep(seconds):
-                    nonlocal now
-                    now = round(now + seconds, 8)
-
-                def run(argv, **kwargs):
-                    nonlocal at, shown, shown_at
-                    if argv[1] == 'send-keys':
-                        keys.append(argv[-1])
-                        at = max(0, at - 1) if argv[-1] == 'Left' else min(len(levels) - 1, at + 1)
-                        shown_at = now + 0.5
-                    if now >= shown_at:
-                        shown = at
-                    status = f'Status update {len(keys)}\n' if status_changes else ''
-                    text = f'{status}Select model\n❯ 1. First ✔\n◐ {levels[shown].capitalize()} effort ←/→ to adjust\n'
-                    return subprocess.CompletedProcess(argv, 0, stdout=text + self.CLAUDE_HINT)
-
-                with own_time(model_picker, monotonic=lambda: now):
-                    row = {'id': '1', 'label': 'First'}
-                    self.assertEqual(model_picker.probe_levels(entry, 'medium', run, sleep, model_row=row), levels)
-                # No press at an end that is always an end: low and max.
-                self.assertEqual(keys, ['Left', 'Right', 'Right', 'Right', 'Right'])
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'empty_prompt'), \
+                patch.object(terminal, 'live_status', return_value={'state': 'Idle'}), \
+                own_time(model_picker, monotonic=lambda: now):
+            result = model_picker.apply(entry, '2', 'low', label='Second', run=run, sleep=sleep)
+            self.assertEqual(result, {'applied': True, 'message': 'Model set to Second'})
+            self.assertEqual(keys, ['/model', 'Enter', 'Down', 'Left', 's'])
+            self.assertAlmostEqual(now, 0.2 + model_picker.POLL_INTERVAL)  # confirm the stable redraw
 
     def test_claude_effort_apply_checks_the_live_model_and_level_before_left(self):
         import model_picker
@@ -4033,31 +4030,8 @@ class ModelPickerTests(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 0, stdout=before if reads <= stable_reads else frame)
 
                 with self.assertRaises(model_picker.PickerError):
-                    model_picker.claude_apply(entry, '5', 'low', run, lambda _: None)
+                    model_picker.claude_apply(entry, '5', 'low', run, lambda _: None, label='Haiku 5.5')
                 self.assertEqual(keys, [])
-
-    def test_claude_effort_probe_rechecks_the_row_before_next_key(self):
-        import model_picker
-        entry = {'id': '%1', 'agent': 'claude'}
-        before = 'Select model\n❯ 1. First ✔\nMedium effort ←/→ to adjust\n' + self.CLAUDE_HINT
-        low = before.replace('Medium effort', 'Low effort')
-        wrong_model = low.replace('First ✔', 'Second ✔')
-        reads, keys = 0, []
-
-        def run(argv, **kwargs):
-            nonlocal reads
-            if argv[1] == 'send-keys':
-                keys.append(argv[-1])
-            elif keys:
-                reads += 1
-            frame = before
-            if keys:
-                frame = low if reads <= 2 else wrong_model
-            return subprocess.CompletedProcess(argv, 0, stdout=frame)
-
-        with self.assertRaises(model_picker.PickerError):
-            model_picker.claude_options(entry, run, lambda _: None)
-        self.assertEqual(keys, ['Left'])
 
     def test_claude_apply_rechecks_the_model_and_requested_effort_before_s(self):
         import model_picker
@@ -4084,7 +4058,7 @@ class ModelPickerTests(unittest.TestCase):
                 with patch.object(model_picker, 'open_picker'), \
                         patch.dict(model_picker.APPLY, claude=apply_then_change_selection):
                     with self.assertRaises(model_picker.PickerError):
-                        model_picker.apply(entry, '3', 'medium', run=run, sleep=lambda _: None)
+                        model_picker.apply(entry, '3', 'medium', label='Model 3', run=run, sleep=lambda _: None)
                 self.assertEqual(keys, ['Escape'])
 
     def test_claude_apply_checks_the_model_named_in_the_confirmation(self):
@@ -4106,10 +4080,10 @@ class ModelPickerTests(unittest.TestCase):
 
                 with patch.object(model_picker, 'open_picker'):
                     if matches:
-                        self.assertTrue(model_picker.apply(entry, '1', run=run, sleep=lambda _: None)['applied'])
+                        self.assertTrue(model_picker.apply(entry, '1', label='Sonnet 5.5', run=run, sleep=lambda _: None)['applied'])
                     else:
                         with self.assertRaises(model_picker.PickerError):
-                            model_picker.apply(entry, '1', run=run, sleep=lambda _: None)
+                            model_picker.apply(entry, '1', label='Sonnet 5.5', run=run, sleep=lambda _: None)
                 self.assertEqual(keys, ['s'])
 
     def switch_frames(self, width):
@@ -4128,7 +4102,7 @@ class ModelPickerTests(unittest.TestCase):
                 picker, dialog, receipt = self.switch_frames(width)
                 effort_frames = (picker.replace('Medium effort (default)', 'High effort'),) if effort else ()
                 run, keys = self.replay_picker(picker, *effort_frames, dialog, receipt)
-                self.assertEqual(model_picker.apply(entry, '3', effort, run=run, sleep=lambda _: None), {
+                self.assertEqual(model_picker.apply(entry, '3', effort, label='Fable 5.2', run=run, sleep=lambda _: None), {
                     'applied': True,
                     'message': 'Set model to Fable 5.2 for this session only',
                     'note': 'Claude re-reads the whole conversation on the next reply.',
@@ -4149,7 +4123,7 @@ class ModelPickerTests(unittest.TestCase):
                 dialog = live.replace('Sonnet 5.5', 'Fable 5.2')
                 self.assertIn('  enter to confirm · esc to cancel', dialog)
                 run, keys = self.replay_picker(picker, dialog, receipt)
-                self.assertEqual(model_picker.apply(entry, '3', run=run, sleep=lambda _: None), {
+                self.assertEqual(model_picker.apply(entry, '3', label='Fable 5.2', run=run, sleep=lambda _: None), {
                     'applied': True,
                     'message': 'Set model to Fable 5.2 for this session only',
                     'note': 'Claude re-reads the whole conversation on the next reply.',
@@ -4165,6 +4139,58 @@ class ModelPickerTests(unittest.TestCase):
                          ['Set model to Opus 5.5 (default) for this session only', 'Kept model as Opus 5.5 (default)'])
         self.assertTrue(model_picker.confirmation_matches(
             'claude', model_picker.claude_receipt_output(records[0]), 'Default (recommended)'))
+
+    def built_in_list_frames(self, width):
+        # Live on 2.1.352 with no served model list: the label is "Sonnet", the second column starts with "Sonnet 5.5".
+        folder = Path(__file__).with_name('fixtures') / 'claude_2.1.352_model_switch'
+        return [terminal.ANSI_SGR.sub('', (folder / f'{name}-{width}.ansi').read_text())
+                for name in ('picker', 'switch', 'receipt')]
+
+    def test_claude_built_in_list_confirms_the_exact_name_beside_a_short_label(self):
+        # B1543, canary model-120 on 2.1.352: the row said "Haiku", the receipt "Haiku 5.5". Tether refused a switch
+        # that worked.
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.352'}
+        for width, label in ((120, 'Sonnet'), (60, 'Sonnet'), (120, 'Sonnet 5.5'), (60, 'Sonnet 5.5')):  # the page sends the full name
+            with self.subTest(width=width, label=label), patch.object(model_picker, 'open_picker'):
+                run, keys = self.replay_picker(*self.built_in_list_frames(width))
+                self.assertEqual(model_picker.apply(entry, '4', run=run, sleep=lambda _: None, label=label), {
+                    'applied': True,
+                    'message': 'Set model to Sonnet 5.5 for this session only',
+                    'note': 'Claude re-reads the whole conversation on the next reply.',
+                })
+                self.assertEqual(keys, ['s', 'Enter'])
+
+    def test_claude_switch_question_under_a_thin_rule(self):
+        # Live on 2.1.358: this dialog moved to a thin rule, so a switch in a chat with history was never confirmed.
+        import model_picker
+        frame = Path(__file__).with_name('fixtures') / 'claude_2.1.358_model_switch/switch-120.ansi'
+        self.assertEqual(model_picker.claude_switch_model(frame.read_text()), 'Opus 5.6')
+
+    def test_claude_built_in_list_refuses_another_version_or_a_cut_name(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.352'}
+        picker, dialog, receipt = self.built_in_list_frames(120)
+        old_dialog = dialog.replace('Sonnet 5.5', 'Sonnet 4.5')
+        row = 'Sonnet 5.5 · Most efficient for simpler tasks'
+        self.assertIn(row, picker)
+        cancelled = ['s', 'Escape', 'Escape']
+        for shown, asked, named, message in (
+                (picker, old_dialog, 'Sonnet 4.5', 'not Sonnet 5.5'),
+                (picker.replace(row, 'Sonnet 5.…'), dialog, 'Sonnet 5.5', 'not Sonnet 5.…'),
+                (picker.replace(row, 'Sonnet'), dialog, 'Sonnet 5.5', 'not Sonnet'),
+                (picker.replace(row, 'Most efficient for simpler tasks'), dialog, 'Sonnet 5.5', 'not Sonnet')):
+            with self.subTest(message=message), patch.object(model_picker, 'open_picker'):
+                run, keys = self.replay_slow_escape(shown, asked, stale_reads=0)
+                with self.assertRaises(model_picker.PickerError) as error:
+                    model_picker.apply(entry, '4', label='Sonnet', run=run, sleep=lambda _: None)
+                self.assertEqual(str(error.exception), f'Claude asked to switch to {named}, {message}. Nothing changed.')
+                self.assertEqual(keys, cancelled)
+        run, keys = self.replay_picker(picker, dialog, receipt.replace('Sonnet 5.5', 'Sonnet 4.5'))
+        with patch.object(model_picker, 'open_picker'), self.assertRaisesRegex(
+                model_picker.PickerError, 'The terminal confirmed a different model'):
+            model_picker.apply(entry, '4', label='Sonnet', run=run, sleep=lambda _: None)
+        self.assertEqual(keys, ['s', 'Enter'])
 
     def replay_slow_escape(self, picker, dialog, stale_reads):
         """Frames by key count, except that the dialog stays drawn for `stale_reads` reads after the first Escape."""
@@ -4191,7 +4217,7 @@ class ModelPickerTests(unittest.TestCase):
         # reads. The picker must be closed after it shows, not left open.
         run, keys = self.replay_slow_escape(picker, dialog.replace('Fable 5.2', 'Opus 5.5'), stale_reads=3)
         with patch.object(model_picker, 'open_picker'), self.assertRaises(model_picker.PickerError) as error:
-            model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+            model_picker.apply(entry, '3', label='Fable 5.2', run=run, sleep=lambda _: None)
         self.assertEqual(str(error.exception), 'Claude asked to switch to Opus 5.5, not Fable 5.2. Nothing changed.')
         self.assertEqual(keys, ['s', 'Escape', 'Escape'])
 
@@ -4201,7 +4227,7 @@ class ModelPickerTests(unittest.TestCase):
         picker, dialog, _ = self.switch_frames(120)
         run, keys = self.replay_slow_escape(picker, dialog.replace('Fable 5.2', 'Opus 5.5'), stale_reads=10 ** 6)
         with patch.object(model_picker, 'open_picker'), self.assertRaisesRegex(model_picker.PickerError, 'the dialog may still be open'):
-            model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+            model_picker.apply(entry, '3', label='Fable 5.2', run=run, sleep=lambda _: None)
         self.assertEqual(keys, ['s', 'Escape'])
 
     def default_frames(self):
@@ -4216,10 +4242,22 @@ class ModelPickerTests(unittest.TestCase):
         picker, dialog, receipt = self.default_frames()
         run, keys = self.replay_picker(picker, dialog, receipt)
         with patch.object(model_picker, 'open_picker'):
-            result = model_picker.apply(entry, '1', run=run, sleep=lambda _: None)
+            result = model_picker.apply(entry, '1', label='Default (recommended)', run=run, sleep=lambda _: None)
         self.assertEqual(result, {'applied': True, 'note': 'Claude re-reads the whole conversation on the next reply.',
                                   'message': 'Set model to Opus 5.5 (default) for this session only'})
         self.assertEqual(keys, ['s', 'Enter'])
+
+    def test_claude_active_effort_accepts_the_default_row_that_names_the_model(self):
+        # The page knows the model as "Opus 5.5". In the picker the current row can be "Default (recommended)".
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        picker = self.default_frames()[0].replace('Haiku 5.5 ✔ ', 'Haiku 5.5   ').replace('(recommended)  ', '(recommended) ✔  ')
+        receipt = 'Set model to Opus 5.5 (default) for this session only with medium effort'
+        run, keys = self.replay_picker(picker, picker.replace('High effort', 'Medium effort'), f'⎿ {receipt}\n❯\n')
+        with patch.object(model_picker, 'open_picker'):
+            result = model_picker.apply(entry, '', 'medium', label='Opus 5.5', active=True, run=run, sleep=lambda _: None)
+        self.assertEqual(result, {'applied': True, 'message': receipt})
+        self.assertEqual(keys, ['Left', 's'])
 
     def test_claude_cancels_the_default_row_when_the_dialog_names_a_plain_model(self):
         import model_picker
@@ -4229,7 +4267,7 @@ class ModelPickerTests(unittest.TestCase):
         run, keys = self.replay_slow_escape(picker, plain, stale_reads=0)
         with patch.object(model_picker, 'open_picker'), self.assertRaisesRegex(
                 model_picker.PickerError, r'^Claude asked to switch to Opus 5\.5, not Default \(recommended\)\. Nothing changed\.$'):
-            model_picker.apply(entry, '1', run=run, sleep=lambda _: None)
+            model_picker.apply(entry, '1', label='Default (recommended)', run=run, sleep=lambda _: None)
         self.assertEqual(keys, ['s', 'Escape', 'Escape'])
 
     def receipt_record(self, shape, text, age=0.0, *, command='model', content=None):
@@ -4254,23 +4292,30 @@ class ModelPickerTests(unittest.TestCase):
     @contextlib.contextmanager
     def controlled_clock(self):
         """model_picker and receipt_record read self.now. Each mocked tmux call (tick) moves it 10 ms forward, so a
-        record written after a key is later than the mark, whatever real time the test takes."""
+        record written after a key is later than the mark, whatever real time the test takes. A slow tmux call (stall)
+        uses up model_picker's wait budgets, as a real one does."""
         import model_picker
         self.now = 1_800_000_000.0
-        clock = SimpleNamespace(monotonic=time.monotonic, sleep=time.sleep, time=lambda: self.now)
+        clock = SimpleNamespace(monotonic=lambda: self.now, sleep=time.sleep, time=lambda: self.now)
         with patch.object(model_picker, 'time', clock):
             yield
 
     def tick(self):
         self.now += 0.01
 
+    def stall(self):
+        """tmux takes as long as its own timeout, longer than the wait for Claude's answer."""
+        self.now += 5
+        return ''
+
     def fable_picker(self, top):
         return '\n'.join(top) + '\n▔' + self.screen(self.CLAUDE_MODEL).split('▔', 1)[1].replace(
             '    3.  Fable', '  ❯ 3.  Fable').replace('  ❯ 5.  Haiku', '    5.  Haiku')
 
-    def transcript_switch(self, picker, after, appends, history=''):
+    def transcript_switch(self, picker, after, appends, history='', slow_keys=()):
         """Pick Fable 5.2 (row 3). After the key, reads show the screens in `after` (the last one repeats) and the
-        transcript gains the records in `appends` at that read (a callable builds its record at the write)."""
+        transcript gains the records in `appends` at that read (a callable builds its record at the write). tmux times
+        out after it takes a key in `slow_keys`."""
         import model_picker
         with tempfile.TemporaryDirectory() as folder, self.controlled_clock():
             transcript = Path(folder) / 'session.jsonl'
@@ -4282,6 +4327,9 @@ class ModelPickerTests(unittest.TestCase):
                 self.tick()
                 if argv[1] == 'send-keys':
                     keys.append(argv[-1])
+                    if argv[-1] in slow_keys:
+                        self.stall()
+                        raise subprocess.TimeoutExpired('tmux', 5)
                     return subprocess.CompletedProcess(argv, 0, stdout='')
                 if not keys:
                     return subprocess.CompletedProcess(argv, 0, stdout=picker)
@@ -4291,13 +4339,17 @@ class ModelPickerTests(unittest.TestCase):
                     # A callable record is built now, so Claude's stamp is the time of the write.
                     stream.write(''.join(item() if callable(item) else item for item in appends.get(index, ())))
                 screen = after[min(index, len(after) - 1)]
+                if isinstance(screen, Exception):  # tmux did not answer in time, or did not start
+                    if isinstance(screen, subprocess.TimeoutExpired):
+                        self.stall()
+                    raise screen
                 if screen is None:  # a failed capture: tmux prints nothing and exits with an error
                     return subprocess.CompletedProcess(argv, 1, stdout='', stderr="can't find pane: %1")
                 return subprocess.CompletedProcess(argv, 0, stdout=screen)
 
             with patch.object(model_picker, 'open_picker'):
                 try:
-                    return model_picker.apply(entry, '3', run=run, sleep=lambda _: None), keys
+                    return model_picker.apply(entry, '3', label='Fable 5.2', run=run, sleep=lambda _: None), keys
                 except model_picker.PickerError as error:
                     return error, keys
 
@@ -4381,7 +4433,7 @@ class ModelPickerTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, stdout=receipt if 'Enter' in keys else dialog if keys else picker)
 
             with patch.object(model_picker, 'open_picker'), self.controlled_clock():
-                result = model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+                result = model_picker.apply(entry, '3', label='Fable 5.2', run=run, sleep=lambda _: None)
         self.assertEqual(result, {'applied': True, 'note': 'Claude re-reads the whole conversation on the next reply.',
                                   'message': 'Set model to Fable 5.2 for this session only'})
         self.assertEqual(keys, ['s', 'Enter'])
@@ -4425,6 +4477,65 @@ class ModelPickerTests(unittest.TestCase):
                 self.assertIsInstance(result, model_picker.ModelSetUnsettled)
                 self.assertEqual(str(result), expected)
                 self.assertEqual(sent, keys)
+
+    def test_claude_sends_no_key_when_a_capture_raises_after_a_receipt(self):
+        # B987: the capture itself fails after a valid receipt. The next read still shows a stale picker, which must
+        # not get the cleanup Escape.
+        import model_picker
+        picker, dialog, _ = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        expected = f'Claude confirmed: {message}. Its model dialog did not close. Check the terminal view.'
+        timeout = subprocess.TimeoutExpired('tmux', 5)
+        for name, after, receipt_read, keys in (
+                ('timeout on the first settle read', [picker, timeout, picker], 0, ['s']),
+                ('timeout on a later settle read', [picker, picker, timeout, picker], 0, ['s']),
+                ('timeout after the switch dialog', [dialog, dialog, timeout, picker], 1, ['s', 'Enter']),
+                ('tmux did not start', [picker, OSError('no tmux'), picker], 0, ['s'])):
+            with self.subTest(name):
+                result, sent = self.transcript_switch(
+                    picker, after, {receipt_read: [lambda: self.receipt_record('set', message)]})
+                self.assertIsInstance(result, model_picker.ModelSetUnsettled)
+                self.assertEqual(str(result), expected)
+                self.assertEqual(sent, keys)
+
+    def test_claude_reads_the_receipt_when_a_capture_fails_before_it(self):
+        # B1783: the read that should lead to the receipt fails. Tether still reads the transcript, reports success
+        # and sends no Escape to the stale picker.
+        picker, dialog, idle = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        timeout = subprocess.TimeoutExpired('tmux', 5)
+        for name, after, receipt_read, keys in (
+                ('timeout on the first read', [timeout, picker, idle], 0, ['s']),
+                ('timeout on a later read', [picker, timeout, picker, idle], 1, ['s']),
+                ('timeout after the switch dialog', [dialog, timeout, picker, idle], 1, ['s', 'Enter']),
+                ('tmux did not start', [OSError('no tmux'), picker, idle], 0, ['s'])):
+            with self.subTest(name):
+                result, sent = self.transcript_switch(
+                    picker, after, {receipt_read: [lambda: self.receipt_record('set', message)]})
+                self.assertEqual(result['message'], message)
+                self.assertEqual(sent, keys)
+
+    def test_claude_reads_the_receipt_when_tmux_times_out_on_a_confirm_key(self):
+        # B1783: tmux can take the key and still time out. Claude's answer decides, not the timeout.
+        picker, dialog, idle = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        for name, after, receipt_read, slow, keys in (
+                ('s', [picker, idle], 0, ('s',), ['s']),
+                ('Enter in the switch dialog', [dialog, picker, idle], 1, ('Enter',), ['s', 'Enter'])):
+            with self.subTest(name):
+                result, sent = self.transcript_switch(
+                    picker, after, {receipt_read: [lambda: self.receipt_record('set', message)]}, slow_keys=slow)
+                self.assertEqual(result['message'], message)
+                self.assertEqual(sent, keys)
+        # A read that is slow but works shows the switch dialog after the wait is over: Enter still gets its own wait.
+        result, sent = self.transcript_switch(
+            picker, [dialog, picker, idle], {0: [self.stall], 1: [lambda: self.receipt_record('set', message)]})
+        self.assertEqual(result['message'], message)
+        self.assertEqual(sent, ['s', 'Enter'])
+        # The key did not arrive: no receipt, so Tether refuses and closes the picker that is still open.
+        result, sent = self.transcript_switch(picker, [picker], {}, slow_keys=('s',))
+        self.assertTrue(str(result).startswith('Could not confirm the model change.'), str(result))
+        self.assertEqual(sent[:2], ['s', 'Escape'])
 
     def test_claude_takes_only_the_two_receipt_record_shapes(self):
         # Review of 154fb580: an assistant message that quotes a receipt, another command's output, or a user record
@@ -4475,7 +4586,7 @@ class ModelPickerTests(unittest.TestCase):
             with self.subTest(dialog=edited.split('▔')[-1]), patch.object(model_picker, 'open_picker'):
                 run, keys = self.replay_picker(picker, edited)
                 with self.assertRaisesRegex(model_picker.PickerError, r'Could not confirm the model change.*2\.1\.336'):
-                    model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+                    model_picker.apply(entry, '3', label='Fable 5.2', run=run, sleep=lambda _: None)
                 self.assertEqual(keys, ['s'])
 
     def test_claude_apply_rejects_failure_and_unknown_receipts(self):
@@ -4487,7 +4598,7 @@ class ModelPickerTests(unittest.TestCase):
                 receipt = fill(message, 32, initial_indent='  ⎿  ', subsequent_indent='     ')
                 run, keys = self.replay_picker(self.screen(self.CLAUDE_MODEL), f'{receipt}\n❯\n')
                 with self.assertRaises(model_picker.PickerError) as error:
-                    model_picker.apply(entry, '5', run=run, sleep=lambda _: None)
+                    model_picker.apply(entry, '5', label='Haiku 5.5', run=run, sleep=lambda _: None)
                 self.assertEqual(str(error.exception), f'The terminal said: {message}')
                 self.assertEqual(keys, ['s'])
 
@@ -4501,9 +4612,9 @@ class ModelPickerTests(unittest.TestCase):
                 run, keys = self.replay_picker(self.screen(self.CLAUDE_MODEL), f'{receipt}\n❯\n')
                 if wanted and wanted != confirmed:
                     with self.assertRaisesRegex(model_picker.PickerError, 'different effort'):
-                        model_picker.apply(entry, '5', wanted, run=run, sleep=lambda _: None)
+                        model_picker.apply(entry, '5', wanted, label='Haiku 5.5', run=run, sleep=lambda _: None)
                 else:
-                    self.assertEqual(model_picker.apply(entry, '5', wanted, run=run, sleep=lambda _: None),
+                    self.assertEqual(model_picker.apply(entry, '5', wanted, label='Haiku 5.5', run=run, sleep=lambda _: None),
                                      {'applied': True, 'message': message})
                 self.assertEqual(keys, ['s'])
 
@@ -4608,7 +4719,7 @@ class ModelPickerTests(unittest.TestCase):
                         error = r'^Could not confirm the model change\. Check the terminal view\.'
                         suffix = r' .*Claude Code.*2\.1\.337\.$' if agent == 'claude' else '$'
                         with self.assertRaisesRegex(model_picker.PickerError, error + suffix):
-                            model_picker.apply(entry, model, run=run, sleep=lambda _: None)
+                            model_picker.apply(entry, model, label='Haiku 5.5' if agent == 'claude' else None, run=run, sleep=lambda _: None)
                     self.assertEqual(keys, ['Enter', 's'] if agent == 'codex' else [confirm_key])
 
     def test_model_open_never_submits_a_stale_command_from_history(self):
@@ -4696,6 +4807,7 @@ class SharedCacheTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(lambda: (server.SESSIONS_CACHE.__setitem__(slice(None), [0.0, []]), server.STATUS_CACHE.clear()))
         server.SESSIONS_CACHE[:] = [0.0, []]
+        self.enterContext(patch.object(server, 'SESSIONS_LATEST', [0, []]))  # this test's list stays here
         server.STATUS_CACHE.clear()
 
     def test_sessions_are_discovered_once_a_second_for_everyone(self):

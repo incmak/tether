@@ -144,10 +144,12 @@ export default function RichEditor({ initial, path, handleRef, onDirty, onSave }
     cleanMarkdown.current = markdownOf(editor)
     handleRef.current = {
       text: () => markdownOf(editor),
-      saved: () => {
-        cleanMarkdown.current = markdownOf(editor)
+      dirty: () => markdownOf(editor) !== cleanMarkdown.current,
+      saved: text => {
+        cleanMarkdown.current = text
         if (dirtyTimer.current !== null) { clearTimeout(dirtyTimer.current); dirtyTimer.current = null }
-        if (dirty.current) { dirty.current = false; latest.current.onDirty(false) }
+        dirty.current = markdownOf(editor) !== text
+        latest.current.onDirty(dirty.current)
       },
     }
     return () => {

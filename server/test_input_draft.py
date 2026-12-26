@@ -357,7 +357,8 @@ class InputDraftRouteTests(unittest.TestCase):
                 self.pane.screen = original
                 self.pane.after['Enter'] = after
                 self.pane.keys.clear()
-                self.assertEqual(self.request(token), (503, {'error': error, 'draft': same}))
+                code = {} if same else {'code': 'delivery-unconfirmed'}  # Enter was pressed; the result is unknown.
+                self.assertEqual(self.request(token), (503, {'error': error, 'draft': same, **code}))
                 self.assertEqual(self.pane.keys, ['Enter'])
         self.audit.assert_not_called()
         self.attention.assert_not_called()

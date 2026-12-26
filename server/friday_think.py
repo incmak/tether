@@ -74,8 +74,11 @@ THINK_ARGS = (
 SAFE_JOB_ERRORS = frozenset((
     str(terminal_input.DraftUnverified()),
     str(terminal_input.DraftUnverified(too_long=True)),
+    str(terminal_input.DraftUnverified(question=True)),
     terminal_input.DeliveryUncertain.ENTER_MESSAGE,
     terminal_input.DeliveryUncertain.HANDOFF_MESSAGE,
+    terminal_input.DeliveryUncertain.STARTUP_MESSAGE,
+    terminal_input.DeliveryUncertain.QUEUED_MESSAGE,
     'The draft transcript changed.',
     'There is an unsent draft in the agent input. Clear it, then send again.',
     'The message contains terminal control characters.',

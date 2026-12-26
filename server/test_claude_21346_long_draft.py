@@ -146,6 +146,59 @@ class Claude21346LongDraftTests(unittest.TestCase):
                 terminal.submit(self.entry, msg, pane.run)
                 self.assertEqual(pane.enters, 1)
 
+    def test_blanks_at_the_end_that_claude_does_not_draw_submit_once(self):
+        # B1389: real 2.1.358 captures. Claude draws no cursor there, so the capture has no blank at the end.
+        folder = FIXTURES.parent / 'claude_2.1.358_trailing_space'
+        wrapped = (('word ' * 80)[:299].rstrip() + 'x' * 300)[:299]
+        messages = {
+            'one_row': 'Reply ok now', 'one_row_sp': 'Reply ok now ', 'one_row_sp3': 'Reply ok now   ', 'tab': 'Reply ok now\t',
+            'two_lines_sp': 'First line\nSecond line ', 'nl_sp': 'Reply ok now\n ', 'wrapped_sp': wrapped + ' ',
+            'at_wrap_sp': 'a' * 116 + ' ', 'before_wrap_sp': 'a' * 115 + ' ',
+        }
+        for name, message in messages.items():
+            ansi = (folder / f'{name}.ansi').read_text()
+            with self.subTest(name=name):
+                pane = FakeClaudePane(ansi)
+                terminal.submit(self.entry, message, pane.run)
+                self.assertEqual(pane.enters, 1)
+            for changed in (message + 'x', message.rstrip()[:-1] + ' ', message[1:], 'x' + message, message + '\n\nx'):
+                with self.subTest(name=name, changed=changed[-20:]):
+                    pane = FakeClaudePane(ansi)
+                    with self.assertRaises(terminal.DraftUnverified):
+                        terminal.submit(self.entry, changed, pane.run)
+                    self.assertEqual(pane.enters, 0)
+
+    def test_a_stash_that_draws_like_the_message_needs_a_transcript_record(self):
+        # B1389 review r1: after Enter the box shows either the unsent message or the restored stash.
+        ansi = (FIXTURES.parent / 'claude_2.1.358_trailing_space' / 'one_row_sp.ansi').read_text()
+        for message, stash in (('Reply ok now ', 'Reply ok now'), ('Reply ok now', 'Reply ok now '),
+                               ('Reply ok now\t', 'Reply ok now ')):
+            for received in (False, True):
+                with self.subTest(message=message, stash=stash, received=received):
+                    self.transcript.write_text('')
+                    record = (lambda: self.append_user_record('Reply ok now', wrapped=False)) if received else None
+                    pane, proof = FakeClaudePane(ansi, after_enter=ansi, on_enter=record), {}
+                    now = [100.0]
+                    with own_time(terminal, monotonic=lambda: now[0], sleep=lambda seconds: now.append(now.pop() + seconds)):
+                        if received:
+                            terminal.submit(self.entry, message, pane.run, proof=proof, expected_restore=stash)
+                        else:
+                            with self.assertRaises(terminal.DeliveryUncertain):
+                                terminal.submit(self.entry, message, pane.run, proof=proof, expected_restore=stash)
+                    self.assertEqual((pane.enters, proof), (1, {'delivered': True} if received else {}))
+
+    def test_the_transcript_confirms_a_prompt_without_its_trailing_blanks(self):
+        for recorded, confirmed in (('Reply ok now', True), ('Reply ok', False), ('Reply ok now x', False)):
+            with self.subTest(recorded=recorded):
+                self.transcript.write_text('')
+                anchor = injected_prompts.anchor(self.entry)
+                self.append_user_record(recorded, wrapped=False)
+                if confirmed:
+                    self.assertEqual(terminal._confirm_transcript(self.entry, 'Reply ok now \n', anchor, budget=0), 'submitted')
+                else:
+                    with self.assertRaises(terminal.DeliveryUncertain):
+                        terminal._confirm_transcript(self.entry, 'Reply ok now \n', anchor, budget=0)
+
     def test_real_inline_captures_reject_every_mismatch_with_no_enter(self):
         for name in INLINE_FIXTURES:
             ansi = load_ansi(name)
@@ -296,7 +349,7 @@ class Claude21346LongDraftTests(unittest.TestCase):
 
         # A non-matching enqueue must not confirm delivery.
         pane_bad = FakeClaudePane(ansi, on_enter=lambda: self.append_user_record(msg + ' edited', queued=True))
-        clock = iter([0, 0, 0, 0, 0, 6, 12])
+        clock = iter([0] * 7 + [6, 12])  # submit reads the clock 7 times up to the transcript check
         with patch.object(terminal.time, 'monotonic', side_effect=lambda: next(clock, 12)):
             with self.assertRaises(terminal.DeliveryUncertain):
                 terminal.submit(self.entry, msg, pane_bad.run)
@@ -417,8 +470,9 @@ class Claude21346LongDraftTests(unittest.TestCase):
                 self.assertEqual(pane.enters, 0)
 
         # Empty first capture (timed out wait_for_draft) then #11 on second capture also refuses.
-        clock = iter([0.0, 0.25, 0.25, 0.25, 0.25])
-        with patch.object(terminal.time, 'monotonic', side_effect=lambda: next(clock, 1.0)):
+        late = terminal.PASTE_BUDGET + .05
+        clock = iter([0.0, 0.0])
+        with patch.object(terminal.time, 'monotonic', side_effect=lambda: next(clock, late)):
             pane_late = FakeClaudePane([load_ansi('empty'), ansi11], stamp='0\n', clients='',
                                        on_enter=lambda: self.append_user_record(real_msg))
             with self.assertRaises(terminal.DraftUnverified):
@@ -557,7 +611,7 @@ class Claude21346LongDraftTests(unittest.TestCase):
                 self.transcript.write_text('')
                 proof = {}
                 pane = FakeClaudePane(screen, on_enter=writer)
-                clock = iter([0, 0, 0, 0, 0, 6, 12])
+                clock = iter([0] * 7 + [6, 12])  # submit reads the clock 7 times up to the transcript check
                 with patch.object(terminal.time, 'monotonic', side_effect=lambda: next(clock, 12)):
                     with self.assertRaises(terminal.DeliveryUncertain):
                         terminal.submit(entry, text, pane.run, proof=proof)

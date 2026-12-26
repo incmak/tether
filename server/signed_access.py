@@ -73,6 +73,7 @@ END_MESSAGES = {
     'conversation_changed': "The agent's chat changed or ended.",
 }
 IDENTITY_SECONDS = 3  # How often a grant checks that its pane still runs the chat that asked.
+CHAT_SECONDS = 0.25  # How often an open routed MCP socket reads the agent's own chat id (agents.live_chat).
 IDENTITY_MISSES = 2  # Discovery can miss a pane once; end only after this many checks in a row disagree.
 USER_END_REASONS = {'tether_end', 'action_stop', 'local_stop', 'debugger_canceled'}
 
@@ -111,6 +112,17 @@ def same_chat(old, new):
     if old[:3] != new[:3]:
         return False
     return old[3] is None or new[3] is None or old[3] == new[3]
+
+
+def is_strict_identity(identity):
+    """True only for a 4-tuple (agent, pid, start, thread) with a non-empty string chat id."""
+    return (isinstance(identity, tuple) and len(identity) == 4
+            and isinstance(identity[3], str) and bool(identity[3]))
+
+
+def strict_same_chat(old, new):
+    """True only when both identities are strict 4-tuples with the same process triple and chat id."""
+    return is_strict_identity(old) and is_strict_identity(new) and old[:3] == new[:3] and old[3] == new[3]
 
 
 def end_message(reason):
@@ -191,6 +203,10 @@ class Grant:
         self.timer = None
         self.watch = None
         self.identity = None
+        self.mcp_identity = None  # Strict identity captured at grant creation only; never adopted later.
+        self.mcp_strict = False
+        self.direct = False  # The agent process itself gave its chat id at creation (chat_finder).
+        self.chat_watched = False
         self.misses = 0
         self.emulation = {}  # Shared across reconnects and concurrent sockets; used by the p12 handoff.
         # Serialize this grant's agent commands in arrival order. End, expiry, the panel and the reader never take it.
@@ -205,7 +221,8 @@ class Access:
     page_allowed = PAGE_ALLOWED
     def __init__(self, the_browser=None, notifier=lambda *a, **k: None, agent_finder=lambda pane: 'agent',
                  clock=time.time, request_seconds=REQUEST_SECONDS, identity_finder=lambda pane: None,
-                 identity_seconds=IDENTITY_SECONDS, auto=lambda: False):
+                 identity_seconds=IDENTITY_SECONDS, auto=lambda: False,
+                 chat_finder=lambda identity: None):
         self.browser = the_browser or browser.SIGNED_BROWSER
         if not self.browser.signed:
             raise ValueError('Signed access requires the signed-in browser.')
@@ -213,6 +230,9 @@ class Access:
         # identity_finder(pane): the chat that runs in the pane now (agent, thread, process), or None when unknown.
         # A grant belongs to the chat that asked: it ends when the pane's chat changes (/clear, a new agent) or ends.
         self.identity_finder, self.identity_seconds = identity_finder, identity_seconds
+        # chat_finder(identity): the chat id the agent process shows now, read from the process with no cache, or None
+        # when it gives none. identity_finder can lag /clear by a second; this cannot.
+        self.chat_finder = chat_finder
         self.request_seconds = request_seconds
         self.auto = auto
         self.lock = threading.RLock()
@@ -224,6 +244,7 @@ class Access:
         self.config = {'port': 0}
         self.httpd = self.thread = None
         self.stopped = False
+        self.on_grant_started = None
         self.browser.agent_proxy = self
 
     def version_checked(self, product):
@@ -239,6 +260,48 @@ class Access:
     def busy(self):
         with self.lock:
             return bool(self.grants)
+
+    def create_client(self, grant, *, routed=False):
+        # Call under Access.lock.
+        if routed and grant.direct and not grant.chat_watched:
+            grant.chat_watched = True
+            threading.Thread(target=self._watch_chat, args=(grant,), daemon=True, name='signed-chat-watch').start()
+        return Client(self, None, grant, routed=routed)
+
+    def grant_for_pane(self, pane):
+        """Return the live grant for pane only when it was created with a strict chat identity
+        and the pane still runs that exact process triple and chat id. Never routes adopted or missing ids.
+        Raises GrantPaused while such a grant is live but its chat is not confirmed."""
+        if not isinstance(pane, str) or not re.fullmatch(r'%[0-9]+', pane):
+            return None
+        candidate = None
+        candidate_id = None
+        expected_identity = None
+        expired_clients = []
+        with self.lock:
+            for ident, grant in list(self.grants.items()):
+                if grant.row.get('pane') != pane:
+                    continue
+                if not self.valid(grant):
+                    self._retire(grant, 'expired')
+                    expired_clients.extend(c for c in self.clients if c.grant is grant)
+                    continue
+                candidate = grant
+                candidate_id = ident
+                expected_identity = grant.mcp_identity
+                break
+        for client in expired_clients:
+            client.revoke()
+        if candidate is None or expected_identity is None:
+            return None
+        now_identity = self._identity(pane)
+        holds = strict_same_chat(expected_identity, now_identity) and self.chat_holds(candidate)
+        with self.lock:
+            if self.grants.get(candidate_id) is not candidate or not self.valid(candidate):
+                return None  # it ended during the check
+        if not holds:
+            raise cdp.GrantPaused()
+        return candidate
 
     def has_grant(self, pane, identity, *, nonblocking=False):
         if not self.lock.acquire(blocking=not nonblocking):
@@ -336,9 +399,46 @@ class Access:
 
     def _identity(self, pane):
         try:
-            return self.identity_finder(pane)
+            identity = self.identity_finder(pane)
         except Exception:
             return None
+        chat = self._chat(identity)
+        return (*identity[:3], chat) if chat else identity
+
+    def _chat(self, identity):
+        if not isinstance(identity, tuple) or len(identity) != 4:
+            return None
+        try:
+            return self.chat_finder(identity)
+        except Exception:
+            return None
+
+    def chat_holds(self, grant):
+        """False when the agent process no longer shows the chat that got the grant. A process that gave its id when the
+        grant started must keep giving that id: a missing id refuses too. Without a direct id (Codex) the 3 s identity
+        check decides alone."""
+        return not grant.direct or self._chat(grant.mcp_identity) == grant.mcp_identity[3]
+
+    def suspend_mcp(self, grant):
+        """Close the grant's routed MCP sockets. The grant stays: only _check ends it or routes MCP again."""
+        with self.lock:
+            grant.mcp_strict = False
+            clients = [client for client in self.clients if client.grant is grant and client.routed]
+        for client in clients:
+            client.disconnect_routed('Chat changed or unverified; reconnecting.')
+
+    def _watch_chat(self, grant):
+        # Each command checks the chat itself (Client._handle). This also stops page events, and it frees an idle
+        # socket before the new chat's first command, so that command does not fail.
+        while True:
+            time.sleep(CHAT_SECONDS)
+            with self.lock:
+                if (self.grants.get(grant.row['id']) is not grant
+                        or not any(client.grant is grant and client.routed for client in self.clients)):
+                    grant.chat_watched = False
+                    return
+            if not self.chat_holds(grant):
+                self.suspend_mcp(grant)
 
     def _watch(self, grant, identity):
         # Call under Access.lock when the grant starts. No identity at ask time: nothing to compare, so no watch.
@@ -353,16 +453,41 @@ class Access:
         with self.lock:
             if self.grants.get(grant.row['id']) is not grant:
                 return
+            expected = grant.identity
         now = self._identity(grant.row['pane'])
-        if same_chat(grant.identity, now):
-            grant.misses = 0
-            if len(grant.identity) == 4 and grant.identity[3] is None and now and len(now) == 4 and now[3]:
-                grant.identity = now  # The chat id is known now: a later /clear changes it.
+        reconnect_mcp = suspend = False
+        holds = self.chat_holds(grant)
+        if same_chat(expected, now):
+            with self.lock:
+                if self.grants.get(grant.row['id']) is not grant:
+                    return
+                grant.misses = 0
+                if (isinstance(grant.identity, tuple) and len(grant.identity) == 4
+                        and not (isinstance(grant.identity[3], str) and grant.identity[3])
+                        and is_strict_identity(now) and grant.identity[:3] == now[:3]):
+                    # Adopted id is for the watch only: grant.mcp_identity stays None so MCP never routes it.
+                    grant.identity = now
+                if grant.mcp_identity is not None:
+                    if holds and strict_same_chat(grant.mcp_identity, now):
+                        if not grant.mcp_strict:
+                            grant.mcp_strict = True
+                            reconnect_mcp = True
+                    else:
+                        suspend = True
         else:
-            grant.misses += 1
-            if grant.misses >= IDENTITY_MISSES:
+            with self.lock:
+                if self.grants.get(grant.row['id']) is not grant:
+                    return
+                grant.misses += 1
+                misses = grant.misses
+                suspend = True
+            if misses >= IDENTITY_MISSES:
                 self.end(grant.row['id'], 'conversation_changed')
                 return
+        if suspend:
+            self.suspend_mcp(grant)
+        if reconnect_mcp and self.on_grant_started:
+            self.on_grant_started(grant.row['pane'])
         with self.lock:
             if self.grants.get(grant.row['id']) is grant:
                 self._watch(grant, grant.identity)
@@ -432,8 +557,10 @@ class Access:
                                                       args=(ident, 'expired'))
                         grant.timer.daemon = True
                         grant.timer.start()
+                        self.grants[ident] = grant
                         self._grant_answer(slot, grant)
                     except BaseException:
+                        self.grants.pop(ident, None)
                         if grant.timer:
                             grant.timer.cancel()
                         if grant.watch:
@@ -442,7 +569,6 @@ class Access:
                             tab.mode, tab.owner, tab.controller = 'saved', None, 'user'
                             tab.grant = tab.agent_client = None
                         raise
-                    self.grants[ident] = grant
                     created_target = None
             finally:
                 with self.lock:
@@ -452,6 +578,8 @@ class Access:
                         self.browser.close_tab(created_target)
                     except (browser.BrowserError, ValueError):
                         pass  # Preserve the original failure if the tab or browser already closed.
+        if self.on_grant_started and grant.mcp_identity is not None:
+            self.on_grant_started(pane)
         return self.state()
 
     def _reusable_tab(self, slot):
@@ -477,7 +605,12 @@ class Access:
                              "The next ask waits for Mak's Allow on the phone.")
 
     def _grant_answer(self, slot, grant):
-        self._watch(grant, slot['identity'])
+        identity = slot['identity']
+        grant.mcp_identity = identity if is_strict_identity(identity) else None
+        grant.mcp_strict = grant.mcp_identity is not None
+        grant.row['mcp'] = grant.mcp_identity is not None
+        grant.direct = grant.mcp_identity is not None and self._chat(grant.mcp_identity) is not None
+        self._watch(grant, identity)
         grant.row['browser'] = self.browser_id
         if not slot['auto']:
             self.history.clear_hold(grant.row['pane'], grant.identity)
@@ -485,7 +618,8 @@ class Access:
 
     def grant_result(self, grant):
         return {'ok': True, 'browser': self.browser_id, 'cdp': self.url(grant),
-                'tab': grant.row['tab'], 'expires': grant.row['expires']}
+                'tab': grant.row['tab'], 'expires': grant.row['expires'],
+                'mcp': grant.mcp_identity is not None}
 
     def url(self, grant):
         return f"ws://127.0.0.1:{self.config['port']}/cdp-signed/{grant.token}"
@@ -601,9 +735,10 @@ class Access:
 
 class Client(cdp.AgentClient):
     """Reuse errors and wire transport only; private-context routing never runs here."""
-    def __init__(self, proxy, transport, grant):
+    def __init__(self, proxy, transport, grant, *, routed=False):
         super().__init__(proxy, transport, grant.row['pane'])
         self.grant = grant
+        self.routed = routed
         self.emulation = grant.emulation
         self.discover = self.auto = False
         self.number = 0
@@ -613,6 +748,8 @@ class Client(cdp.AgentClient):
         with self.proxy.lock:
             if not self.proxy.valid(self.grant):
                 raise browser.BrowserError('That grant has ended.')
+            if self.proxy.browser.conn is None:
+                raise browser.BrowserError('The signed-in browser is not running.')
             self.conn = self.proxy.browser.conn
 
     def result(self, message, result=None):
@@ -684,6 +821,9 @@ class Client(cdp.AgentClient):
         if self.closed or not self.proxy.valid(self.grant):
             self.revoke()
             return
+        if self.routed and not self.proxy.chat_holds(self.grant):
+            self.proxy.suspend_mcp(self.grant)  # a new chat: this command must not reach Mak's signed-in tab
+            return
         method, params, session = message['method'], dict(message.get('params') or {}), message.get('sessionId')
         if (session is not None and (not isinstance(session, str) or session not in self.sessions)) or not self._references_allowed(params):
             self.error(message, 'Outside this signed browser grant.')
@@ -695,7 +835,10 @@ class Client(cdp.AgentClient):
                 with self.proxy.browser.lock:
                     self.target_command(message, method, params, session)
             elif not session and method == 'Browser.getVersion':
-                self.result(message, self.conn.call(method))
+                if callable(getattr(self.conn, 'forward', None)):
+                    self._forward_bounded(message, method, params, None, None, None)
+                else:
+                    self.result(message, self.conn.call(method))
             elif not session and method == 'Browser.setDownloadBehavior':
                 # Playwright always sends this during connectOverCDP. Acknowledge without
                 # changing Chrome's browser-wide deny policy or enabling download events.
@@ -726,6 +869,9 @@ class Client(cdp.AgentClient):
                         elif method == 'Network.setUserAgentOverride':
                             self.emulation.setdefault(target, {})['ua'] = ('Emulation.setUserAgentOverride', params)
                 if not emulation:
+                    if callable(getattr(self.conn, 'forward', None)):
+                        self._forward_bounded(message, method, params, session, real, target)
+                        return
                     result = self.conn.call(method, params, real)
                 if method == 'Page.bringToFront':
                     self.proxy.browser.agent_front(target)
@@ -734,6 +880,65 @@ class Client(cdp.AgentClient):
                 self.error(message, 'Not allowed through signed browser access.', -32601)
         except (browser.BrowserError, ValueError, KeyError, TypeError) as exc:
             self.error(message, str(exc))
+
+    def _forward_bounded(self, message, method, params, session, real, target):
+        """Forward a command asynchronously with B1530's 60 s reaper (300 s for awaitPromise) and JS dialog pause."""
+        outgoing = {'id': message['id'], 'method': method, 'params': params}
+        if real is not None:
+            outgoing['sessionId'] = real
+        state = {'done': False, 'ident': None}
+
+        def answered(reply):
+            with self.lock:
+                if state['done']:
+                    return
+                state['done'] = True
+                if state['ident'] is not None:
+                    self._pending.pop(state['ident'], None)
+            if self.closed or not self.proxy.valid(self.grant):
+                return
+            if 'error' in reply:
+                out = {'id': message['id'], 'error': reply['error']}
+                if session:
+                    out['sessionId'] = session
+                if self.transport:
+                    self.transport.message(out)
+                return
+            if method == 'Page.bringToFront' and target:
+                self.proxy.browser.agent_front(target)
+            self.result(message, reply.get('result'))
+
+        def on_timeout(pipe_ident):
+            cancel = getattr(self.conn, 'cancel', None)
+            if callable(cancel) and not cancel(pipe_ident):
+                return
+            with self.lock:
+                if state['done'] or self.closed:
+                    return
+                state['done'] = True
+                transport = self.transport
+            if transport:
+                self.error(message, f'Tether browser timed out waiting for Chromium ({method}). Close stuck tabs or retry.')
+                transport.close(1011, f'Timed out waiting for Chromium ({method}).')
+
+        try:
+            ident = self.conn.forward(outgoing, answered)
+            timeout = self._timeout_for(method, params)
+            if timeout and timeout > 0:
+                with self.lock:
+                    state['ident'] = ident
+                    if not state['done'] and not self.closed:
+                        if self._reaper is None:
+                            self._reaper = threading.Thread(target=self._reap_timeouts, daemon=True, name='signed-cdp-timeout')
+                            self._reaper.start()
+                        self._pending[ident] = (self._clock() + timeout, timeout, session, method, on_timeout)
+                        self._pending_wake.notify()
+        except browser.BrowserError:
+            with self.lock:
+                state['done'] = True
+                transport = self.transport
+            if transport:
+                transport.close(1011, 'The browser stopped.')
 
     def target_command(self, message, method, params, session):
         # Discovery is virtual, never Chrome's global discovery/auto-attach.
@@ -765,6 +970,8 @@ class Client(cdp.AgentClient):
             public = params['sessionId']
             real = self.real_sessions.pop(public)
             self.sessions.pop(public)
+            with self.lock:
+                self._rearm_session_locked(public)
             self.conn.unregister_sink(real)
             self.conn.call(method, {'sessionId': real})
             self.result(message)
@@ -819,35 +1026,78 @@ class Client(cdp.AgentClient):
                 if attached == target:
                     self.conn.unregister_sink(self.real_sessions.pop(public))
                     self.sessions.pop(public)
+                    with self.lock:
+                        self._rearm_session_locked(public)
                     self.transport.message({'method': 'Target.detachedFromTarget', 'params': {'sessionId': public, 'targetId': target}})
 
     def event(self, message):
         if self.closed or not self.proxy.valid(self.grant):
             return
         # No nested target sessions or global events can escape this target set.
-        if message.get('sessionId') in self.sessions and not message['method'].startswith('Target.'):
+        public = message.get('sessionId')
+        method = message.get('method', '')
+        if public in self.sessions and not method.startswith('Target.'):
+            if method == 'Page.javascriptDialogOpening':
+                with self.lock:
+                    self._dialog_sessions.add(public)
+            elif method == 'Page.javascriptDialogClosed':
+                with self.lock:
+                    self._rearm_session_locked(public)
             self.transport.message(message)
 
+    def disconnect_routed(self, reason='Chat changed or unverified; reconnecting.'):
+        """Close this routed MCP socket without retiring the underlying grant."""
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            self._aborted = True
+            self._pending_wake.notify_all()
+            transport = self.transport
+        if transport:
+            transport.close(1000, reason)
+            abort = getattr(transport, 'abort', None)
+            if abort:
+                timer = threading.Timer(2, abort)
+                timer.daemon = True
+                timer.start()
+
     def revoke(self):
-        if self.closed:
-            return
+        with self.lock:
+            if self.closed:
+                return
         with self.proxy.lock:
             if self.grant.end_reason is None:
                 reason = 'expired' if self.proxy.clock() >= self.grant.row['expires'] else 'unknown'
                 self.proxy._retire(self.grant, reason)
-        self.closed = True
-        if self.transport:
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            self._aborted = True
+            self._pending_wake.notify_all()
+            transport = self.transport
+        if transport:
             # The writer sends the close frame and then shuts down the socket.
-            self.transport.close(4000, 'Access ended: ' + end_message(self.grant.end_reason))
-            abort = getattr(self.transport, 'abort', None)
+            transport.close(4000, 'Access ended: ' + end_message(self.grant.end_reason))
+            abort = getattr(transport, 'abort', None)
             if abort:  # A slow reader must not hold the socket open behind queued frames.
                 timer = threading.Timer(2, abort)
                 timer.daemon = True
                 timer.start()
 
     def cleanup(self):
-        self.closed = True
+        with self.lock:
+            self.closed = True
+            pending_idents = list(self._pending)
+            self._pending.clear()
+            self._dialog_sessions.clear()
+            self._pending_wake.notify_all()
         if self.conn:
+            cancel = getattr(self.conn, 'cancel', None)
+            if callable(cancel):
+                for ident in pending_idents:
+                    cancel(ident)
             for real in list(self.real_sessions.values()):
                 self.conn.unregister_sink(real)
                 self.conn.send('Target.detachFromTarget', {'sessionId': real})

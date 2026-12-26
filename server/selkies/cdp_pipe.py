@@ -58,7 +58,9 @@ def main(argv):
             with lock:
                 if current[0] is not client:
                     return
-            os.write(to_chrome_w, data)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(to_chrome_w, view):]
 
     threading.Thread(target=from_chrome, daemon=True).start()
     threading.Thread(target=lambda: (os.waitpid(pid, 0), os._exit(0)), daemon=True).start()

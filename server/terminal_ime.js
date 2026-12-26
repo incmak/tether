@@ -1,6 +1,6 @@
 // Generated file. Do not edit.
 // Regenerate: cd ui && node tools/build-legacy-ime.cjs
-// source-sha256: de2e08f35289fefd5c0d8a824185872b5fb50167d7425f584ef629db9ce51fb4
+// source-sha256: 6326a75c4018c52f7cafdc016b4120cb13b785b8afbee759fce1e9e2f68e4370
 var TetherTerminalIme = (() => {
   var __defProp = Object.defineProperty;
   var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -39,17 +39,18 @@ var TetherTerminalIme = (() => {
     while (prefix < before.length && before[prefix] === after[prefix]) prefix++;
     return "\x7F".repeat(before.length - prefix) + after.slice(prefix).join("").replace(/\r?\n/g, "\r");
   }
+  function terminalInput(term) {
+    if (typeof term?.input === "function") return (data) => term.input?.(data, true);
+    const core = term?._core?.coreService;
+    if (typeof core?.triggerDataEvent === "function") return (data) => core.triggerDataEvent?.(data, true);
+  }
+  var KEY_SENT = "tether-key-sent";
   function installTerminalIme(win, term) {
     const marked = win;
     if (marked.__tetherIme || !isAndroidBrowser(win.navigator)) return;
     const textarea = term.element?.querySelector(".xterm-helper-textarea");
     if (!textarea) return;
-    let send;
-    if (typeof term.input === "function") send = term.input.bind(term);
-    else {
-      const core = term._core?.coreService;
-      if (typeof core?.triggerDataEvent === "function") send = core.triggerDataEvent.bind(core);
-    }
+    const send = terminalInput(term);
     if (!send) {
       console.warn("Android terminal IME fix is off. The ttyd/xterm input API changed (expected ttyd 1.7.4).");
       return;
@@ -74,7 +75,7 @@ var TetherTerminalIme = (() => {
       const next = textarea.value;
       if (!sentKeypress || event.inputType !== "insertText") {
         const data = imeDiff(sent, next);
-        if (data) send(data, true);
+        if (data) send(data);
       }
       sentKeypress = false;
       sent = next;
@@ -87,6 +88,10 @@ var TetherTerminalIme = (() => {
     };
     textarea.addEventListener("keyup", () => {
       sentKeypress = false;
+    });
+    textarea.addEventListener(KEY_SENT, () => {
+      textarea.value = "";
+      sent = "";
     });
     for (const type of ["keydown", "paste", "blur", "focusout"]) win.addEventListener(type, resync);
     textarea.addEventListener("keydown", resync, true);

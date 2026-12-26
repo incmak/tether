@@ -58,7 +58,7 @@
   border-radius: var(--radius);
   color: var(--muted);
 }
-.desktop-top-lead button:not([aria-disabled=true]):hover { background: var(--hover); color: var(--text); }
+@media (hover: hover) { .desktop-top-lead button:not([aria-disabled=true]):hover { background: var(--hover); color: var(--text); } }
 .desktop-top-lead .desktop-panel-toggle[aria-expanded=true] { background: var(--surface); color: var(--text); }
 .desktop-top-lead .history-step[aria-disabled=true] {
   color: color-mix(in srgb, var(--muted) 45%, transparent);
@@ -117,7 +117,7 @@
   letter-spacing: -0.01em;
 }
 .app-rail-button[aria-current=page] .desktop-rail-label { font-weight: 600; }
-.app-rail .app-rail-button:not([aria-disabled=true]):hover { background: var(--hover); color: var(--text); }
+@media (hover: hover) { .app-rail .app-rail-button:not([aria-disabled=true]):hover { background: var(--hover); color: var(--text); } }
 .app-rail-button:where(:not([aria-disabled=true])):is([aria-current=page], [aria-expanded=true], [aria-pressed=true], [data-selected]) {
   background: var(--surface);
   color: var(--text);
@@ -158,6 +158,7 @@
   white-space: nowrap;
   font-size: 8px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
   line-height: 10px;
 }
 .desktop-rail-outbox > span { padding-inline: 1px; border-radius: 5px; }
@@ -172,7 +173,7 @@
 .desktop-rail-connection { height: 16px; color: var(--attention); }
 .desktop-rail-connection svg { width: 16px; height: 16px; }
 .app-rail .desktop-rail-oldest { background: var(--attention); color: var(--bg); }
-.app-rail .app-rail-button.desktop-rail-oldest:hover { background: var(--attention); color: var(--bg); filter: brightness(1.08); }
+@media (hover: hover) { .app-rail .app-rail-button.desktop-rail-oldest:hover { background: var(--attention); color: var(--bg); filter: brightness(1.08); } }
 .desktop-rail-oldest .desktop-rail-badge { background: var(--bg); color: var(--attention); }
 .desktop-rail-running, .desktop-rail-usage { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .desktop-rail-usage[data-tone] { gap: 1px; line-height: 1; color: var(--text); }

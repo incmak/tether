@@ -37,7 +37,7 @@ KINDS = {
     'setting.urgent_calls_on': 'settings', 'setting.urgent_call_test': 'settings',
     'setting.urgent_calls_bot': 'settings', 'setting.urgent_calls_worker': 'settings',
     'setting.roles': 'settings', 'spend.paused': 'automation',
-    'tab.start': 'tabs', 'tab.reuse': 'tabs', 'tab.close': 'tabs', 'tab.restart': 'tabs', 'tab.done': 'tabs',
+    'tab.start': 'tabs', 'tab.reuse': 'tabs', 'tab.close': 'tabs', 'tab.restart': 'tabs', 'tab.channel': 'tabs', 'tab.done': 'tabs',
     'tab.sleep': 'tabs', 'tab.wake': 'tabs', 'tab.keep_awake': 'tabs', 'tab.tidy': 'tabs',
     'task.stop': 'tabs',
     'input_draft.send': 'tabs', 'input_draft.clear': 'tabs',
@@ -141,7 +141,8 @@ def _tab_name(pane):
                         ch = subprocess.run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{@agent_channel}'],
                                             capture_output=True, text=True, timeout=1)
                         if ch.returncode == 0 and ch.stdout.strip() == 'acp':
-                            agent = 'antigravity'
+                            import agy_acp
+                            agent = agy_acp.pane_agent(pane)
                             channel = 'acp'
                     metadata = (name.strip() or None, agent, channel)
         except (OSError, subprocess.SubprocessError, UnicodeError):
@@ -723,6 +724,10 @@ def query(text=None, kinds=None, project=None, actor=None, since=None, until=Non
     for entry in _queued_entries(folder, _pending_stamp(folder), _spool_files(folder)):
         pending.setdefault(_utc_day(entry['at']), []).append(entry)
     days = {day for day, _ in _day_files(folder)} | pending.keys()
+    if since is not None:
+        # A day file holds only entries of its UTC day. Do not read the days that ended before `since`.
+        epoch = date(1970, 1, 1).toordinal()
+        days = {day for day in days if (day.toordinal() + 1 - epoch) * 86400 > since}
     matches = []
     seen = set()
     for day in sorted(days, reverse=True):

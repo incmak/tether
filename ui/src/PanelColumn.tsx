@@ -18,13 +18,13 @@ import type { PanelMove } from './workspace'
 const GAP = 8
 
 /** A small menu next to a button: the same popover as the pane and session menus. */
-export function PopMenu({ at, label, onClose, children, className = '' }: { at: Anchor; label: string; onClose: () => void; children: ReactNode; className?: string }) {
+export function PopMenu({ at, label, onClose, children, className = '', logName }: { logName?: string; at: Anchor; label: string; onClose: () => void; children: ReactNode; className?: string }) {
   const modal = useModal(true, onClose)
   const popover = usePopover(modal.ref, at, onClose)
   // The menu unmounts instead of closing, so the browser does not put focus back on its button. Do that here.
   const [opener] = useState(() => document.activeElement as HTMLElement | null)
   useEffect(() => () => { if (opener?.isConnected && (!document.activeElement || document.activeElement === document.body)) opener.focus() }, [opener])
-  return <dialog {...modal} {...popover} className={`sheet popover panel-menu ${className}`.trim()} aria-label={label}>{children}</dialog>
+  return <dialog {...modal} {...popover} className={`sheet popover panel-menu ${className}`.trim()} aria-label={label} data-ui-label={logName}>{children}</dialog>
 }
 
 export interface PanelToolActions {
@@ -41,7 +41,7 @@ export function PanelTools({ desk, setPanels, onSelect }: PanelToolActions & { o
     const shortcut = key ? keyLabel(key) : undefined
     const label = shortcut ? `${name} (${shortcut})` : name
     return <button key={kind} type="button" className={onSelect ? 'keys-fold-panel' : 'icon-button'}
-      aria-label={label} title={label} aria-pressed={hasPanel(cols, kind)}
+      aria-label={label} title={label} data-ui-label={label} aria-pressed={hasPanel(cols, kind)}
       onClick={() => { onSelect?.(); togglePanelKind(setPanels, kind) }}>
       <Icon size={16} aria-hidden="true" />
       {onSelect && <>{name}{shortcut && <kbd aria-hidden="true">{shortcut}</kbd>}</>}
@@ -90,10 +90,12 @@ interface ColumnProps {
   setPanels: SetPanels
   /** The app's chat for a side chat panel, or null when that pane has ended. */
   renderChat: (pane: string, panel: string) => ReactNode | null
+  /** The app's file manager for an explorer panel. */
+  renderFiles: (item: PanelItem, onItem: (patch: Partial<PanelItem>) => void) => ReactNode
 }
 
 /** The right-hand panel column: one or two columns of stacked panels, a handle to resize it, and ⤢ to let one panel fill the workspace. */
-export function PanelColumn({ hidden, api, desk, pane, setPanels, renderChat }: ColumnProps) {
+export function PanelColumn({ hidden, api, desk, pane, setPanels, renderChat, renderFiles }: ColumnProps) {
   const cols = panelCols(desk)
   const [draft, setDraft] = useState<{ width?: number; split?: number; rows?: { c: number; bounds: number[] } } | null>(null)
   const draftRef = useRef(draft)
@@ -152,8 +154,8 @@ export function PanelColumn({ hidden, api, desk, pane, setPanels, renderChat }: 
             const Icon = spec.icon, Body = spec.body
             const big = shown === item.id
             const chat = item.kind === 'chat' && item.pane ? renderChat(item.pane, item.id) : null
-            const sub = item.kind === 'chat' ? '' : item.kind === 'terminal' ? item.folder ?? pane.dir : paneTitle(pane)
-            return <section key={item.id} className={`panel${big ? ' expanded' : ''}${active === item.id ? ' active' : ''}`} aria-label={spec.title}
+            const sub = item.kind === 'chat' ? '' : item.kind === 'terminal' ? item.folder ?? pane.dir : item.kind === 'explorer' ? '' : paneTitle(pane)
+            return <section key={item.id} className={`panel${big ? ' expanded' : ''}${active === item.id ? ' active' : ''}`} aria-label={spec.title} data-ui-label={spec.title}
               onPointerDownCapture={() => setActive(item.id)} onFocusCapture={() => setActive(item.id)}>
               <header className="panel-header">
                 <Icon size={15} aria-hidden="true" /><h2>{spec.title}</h2>{sub && <span className="panel-sub" title={sub}><bdi>{sub}</bdi></span>}
@@ -166,6 +168,7 @@ export function PanelColumn({ hidden, api, desk, pane, setPanels, renderChat }: 
               </header>
               <div className="panel-body">
                 {item.kind === 'chat' ? chat ?? <div className="panel-empty"><p><strong>This side chat has ended.</strong></p><p>Close the panel, or open a new side chat from ⋯.</p></div>
+                  : item.kind === 'explorer' ? renderFiles(item, patch => setItem(item.id, patch))
                   : <Body api={api} pane={pane} folder={pane.dir || null} active={!shown || big} item={item} onItem={patch => setItem(item.id, patch)} />}
               </div>
             </section>
@@ -218,7 +221,7 @@ function PanelOptions({ api, item, at, canMove, onMove, onClose, onRemove }: { a
     try { await api('side-shell/end', { pane: item.pane }); onClose(); onRemove(); shellsChanged() } catch (failure) { setError(errorText(failure)) } finally { setPending(false) }
   }
   const moves = MOVES.filter(move => canMove(move.where))
-  return <PopMenu at={at} label={`${title} options`} onClose={() => { if (!pending) onClose() }}>
+  return <PopMenu logName="Options" at={at} label={`${title} options`} onClose={() => { if (!pending) onClose() }}>
     <div className="sheet-heading"><h2>{title}</h2></div>
     {confirm ? <div className="confirm-box" role="alertdialog" aria-labelledby="end-shell-title">
         <p id="end-shell-title"><strong>End this shell?</strong> This stops anything running in it. Your chats and other panes stay open.</p>

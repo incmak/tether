@@ -24,16 +24,24 @@ const TEXT_NAMES = new Set(['Makefile', 'Dockerfile', 'README', 'LICENSE', 'Proc
 const DOCUMENTS = new Set(('xlsx xls xlsm ods docx doc odt rtf pptx ppt odp key numbers pages epub zip tar gz tgz bz2 xz 7z rar '
   + 'dmg pkg apk ipa heic avif tiff psd sketch fig').split(' '))
 
-// "src/a.png:12" and "file:///x.png" name the same file; the line number is kept for text files. URLs to other sites are not paths.
+const FILE_URL = /^file:\/\/(?:localhost(?=\/))?/i
+
+// "src/a.png:12", "file:///x.png", and "file:///a.ts#L10-L20" name files; the line number is kept for text files.
+// A file:// URL always names a file, so it needs no known extension. Its path is percent-decoded after the anchor is cut: %23 is a "#" in the name.
 export function mediaPath(text: string) {
-  const raw = text.trim().replace(/^file:\/\//, '')
-  const line = Number(/:(\d+)(?::\d+)?$/.exec(raw)?.[1]) || undefined
-  const path = raw.replace(/:\d+(?::\d+)?$/, '')
+  const url = FILE_URL.test(text.trim())
+  const raw = text.trim().replace(FILE_URL, '')
+  const anchor = /#L(\d+)(?:-L?\d+)?$/i.exec(raw)
+  const noAnchor = anchor ? raw.slice(0, anchor.index) : raw
+  const colon = /:(\d+)(?::\d+)?$/.exec(noAnchor)
+  const line = Number(anchor?.[1] ?? colon?.[1]) || undefined
+  const named = colon ? noAnchor.slice(0, colon.index) : noAnchor
+  const path = url ? safeDecode(named) : named
   if (!path || /\s/.test(path) && !path.includes('/') || /^[a-z][\w+.-]*:\/\//i.test(path) || path.length > 1024) return null
   const name = path.split('/').pop() ?? ''
   const suffix = name.includes('.') ? name.split('.').pop()!.toLowerCase() : ''
   const other = /^[a-z0-9]{1,10}$/.test(suffix) && /[a-z]/.test(suffix) && (DOCUMENTS.has(suffix) || path.includes('/'))
-  const kind: Kind | undefined = TEXT_NAMES.has(name) ? 'text' : KINDS[suffix] ?? (other ? 'file' : undefined)
+  const kind: Kind | undefined = TEXT_NAMES.has(name) ? 'text' : KINDS[suffix] ?? (other || url ? 'file' : undefined)
   return kind ? { path, kind, line } : null
 }
 
@@ -51,11 +59,35 @@ function plainPaths(text: string) {
   return found
 }
 
-type Node = { type: string; value?: string; url?: string; children?: Node[]; data?: { hProperties?: Record<string, string> } }
-// Remark plugin: turn file paths in plain text into links that Link (below) opens in Tether. Code, links and their text stay as they are.
+type Node = { type: string; value?: string; url?: string; identifier?: string; children?: Node[]; data?: { hProperties?: Record<string, string> } }
+// Remark plugin: turn file paths in plain text into links that Link (below) opens in Tether, and preserve
+// markdown [label](file:///...) and [label][ref] links in data-path before react-markdown's defaultUrlTransform strips file:// to "".
 export function remarkPaths() {
+  const keep = (node: Node, url: string) => {
+    node.data = { ...node.data, hProperties: { ...node.data?.hProperties, 'data-path': url } }
+  }
+  // The file:// target of each [ref]: definition. As in Markdown, the first definition of a name wins.
+  const definitions = (node: Node, found = new Map<string, string>()) => {
+    if (node.type === 'definition' && node.identifier && !found.has(node.identifier)) found.set(node.identifier, node.url?.trim() ?? '')
+    node.children?.forEach(child => definitions(child, found))
+    return found
+  }
+  let targets = new Map<string, string>()
   const walk = (node: Node) => {
-    if (!node.children || node.type === 'link' || node.type === 'linkReference') return
+    if (node.type === 'link') {
+      const url = typeof node.url === 'string' ? node.url.trim() : ''
+      if (FILE_URL.test(url)) {
+        keep(node, url)
+        node.url = '#'
+      }
+      return
+    }
+    if (node.type === 'linkReference') {
+      const url = targets.get(node.identifier ?? '') ?? ''
+      if (FILE_URL.test(url)) keep(node, url)
+      return
+    }
+    if (!node.children) return
     node.children = node.children.flatMap(child => {
       if (child.type !== 'text' || !child.value) { walk(child); return [child] }
       const found = plainPaths(child.value)
@@ -71,7 +103,7 @@ export function remarkPaths() {
       return parts
     })
   }
-  return (tree: Node) => walk(tree)
+  return (tree: Node) => { targets = definitions(tree); walk(tree) }
 }
 
 export const MediaOpener = createContext<((path: string, kind: Kind, line?: number) => void) | null>(null)
@@ -98,11 +130,12 @@ function useFileState(path: string | undefined) {
 // Code inside a link stays plain: a second link inside it would nest one anchor in another.
 const InsideLink = createContext(false)
 
-function useOpen(text: string) {
+// `always`: a file:// link opens without the check, so a missing or refused file shows the reason in the viewer.
+function useOpen(text: string, always = false) {
   const open = useContext(MediaOpener)
   const media = mediaPath(text)
-  const state = useFileState(media?.path)
-  return { media, open: open && media && (state === 'open' || state === 'unknown')
+  const state = useFileState(always ? undefined : media?.path)
+  return { media, open: open && media && (always || state === 'open' || state === 'unknown')
     ? () => open(media.path, media.kind, media.line) : null }
 }
 
@@ -125,7 +158,8 @@ export function Link({ href = '', children, ...props }: React.ComponentProps<'a'
   const found = (props as Record<string, unknown>)['data-path'] as string | undefined
   const named = (props as Record<string, unknown>)['data-tab'] as string | undefined
   const tab = useTab(named ?? '')
-  const { media, open } = useOpen(named !== undefined ? '' : found ?? (/^(https?|mailto):/i.test(href) ? '' : safeDecode(href)))
+  const { media, open } = useOpen(named !== undefined ? '' : found ?? (/^(https?|mailto):/i.test(href) ? '' : safeDecode(href)),
+    FILE_URL.test(found ?? ''))
   if (named !== undefined) return tab ? <FileLink open={tab.open} label={`Open the tab ${named}`}>{children}</FileLink> : <>{children}</>
   if (open) return <FileLink open={open}>{children}</FileLink>
   if (found || media) return <span className="file-chip">{children}</span>
@@ -136,17 +170,20 @@ export function Link({ href = '', children, ...props }: React.ComponentProps<'a'
 // agent's machine (http://localhost:5173/) opens there too: the phone cannot reach that address. Other links open in a new browser tab.
 function WebLink({ href = '', children, ...props }: React.ComponentProps<'a'>) {
   const preview = useContext(PreviewOpener)
-  const remote = artifactUrl(href)
+  const trimmed = href.trim()
+  // Never emit <a href="" target="_blank">: browsers resolve "" to /chat/ and open a duplicate Tether window.
+  if (!trimmed) return <span>{children}</span>
+  const remote = artifactUrl(trimmed)
   const artifact = remote ? preview?.artifactFor(remote) : undefined
-  const local = preview ? localUrl(href) : null
+  const local = preview ? localUrl(trimmed) : null
   if (preview && local) return <FileLink open={() => preview.open(local)} label={`Preview ${local.path}`}>{children}</FileLink>
   if (preview && artifact) return <FileLink open={() => preview.open({ path: artifact.path, title: artifact.title, remote: artifact.url })} label={`Preview ${artifact.title}`}>{children}</FileLink>
-  return <a {...props} href={href} target="_blank" rel="noreferrer"><InsideLink.Provider value>{children}</InsideLink.Provider></a>
+  return <a {...props} href={trimmed} target="_blank" rel="noreferrer"><InsideLink.Provider value>{children}</InsideLink.Provider></a>
 }
 
 // A link, not a button: it flows and wraps with the text around it. Enter and Space both open it.
 export function FileLink({ open, label, children }: { open: () => void; label?: string; children: React.ReactNode }) {
-  return <a href="#" role="button" className="file-link" aria-label={label}
+  return <a href="#" role="button" className="file-link" aria-label={label} data-ui-label="File link"
     onClick={event => { event.preventDefault(); open() }}
     onKeyDown={event => { if (event.key === ' ') { event.preventDefault(); open() } }}>
     <InsideLink.Provider value>{children}</InsideLink.Provider></a>
@@ -162,4 +199,4 @@ export function saveFile(url: string, name: string) {
   link.remove()
 }
 
-function safeDecode(text: string) { try { return decodeURI(text) } catch { return text } }
+function safeDecode(text: string) { try { return decodeURIComponent(text) } catch { return text } }

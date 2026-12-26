@@ -2,8 +2,9 @@ import { TaskClose } from './TaskClose'
 import { canMoveInto, doneByLabel, moveIntoTask, taskChildren } from './taskTree'
 import { Bone, Skeleton } from './Skeleton'
 import { useWords, count } from './words'
+import { TAB_START_TIMEOUT } from './backlogSend'
 import { useEffect, useState } from 'react'
-import { FolderInput, Eye, Archive, ListChecks, ArchiveRestore, ArrowDown, ArrowLeft, ArrowRight, BookMarked, ArrowUp, Bell, Check, Columns2, GitFork, LayoutDashboard, Merge, ArrowRightLeft, Moon, Plus, PanelBottom, PanelRight, Pencil, Pin, PinOff, Shapes, Sparkles, Rows2, Square, Sun, Sunrise, Trash2, Network, X } from 'lucide-react'
+import { Cable, SquareTerminal, FolderInput, Eye, Archive, ListChecks, ArchiveRestore, ArrowDown, ArrowLeft, ArrowRight, BookMarked, ArrowUp, Bell, Check, Columns2, GitFork, Layers, LayoutDashboard, Merge, ArrowRightLeft, Moon, Plus, PanelBottom, PanelRight, PenTool, Pencil, Pin, PinOff, Shapes, Rows2, Square, Sun, Sunrise, Trash2, Network, X } from 'lucide-react'
 import { ColorRow, GroupPicker } from './Organize'
 import type { SessionGroup, TagColor } from './Organize'
 import { ReviewLinkPicker } from './ReviewLinks'
@@ -106,7 +107,7 @@ function PlaceItems({ place, pending, onClose }: { place: Place | undefined; pen
 function SessionPicker({ label, targets, pending, extra, onPick, onCancel }: { label: string; targets: Session[]; pending: boolean; extra?: React.ReactNode; onPick: (target: Session) => void; onCancel: () => void }) {
   const search = useListSearch(targets, target => [target.name, target.dir, ...target.panes.map(paneTitle)])
   const { shown, query, setQuery, input, setList, listKeys, searchable } = search
-  return <div role="group" aria-label={label}>
+  return <div role="group" aria-label={label} data-ui-label="Session picker">
     <p className="action-label">{label}</p>
     <ListSearch search={search} label="Find a session" noun="sessions" pick />
     {!targets.length && !extra && <p className="hint">There is no other session.</p>}
@@ -224,7 +225,7 @@ export function SessionActions({ api, session, tabCount, pane, pinned, archived,
           <button disabled={pending || !canMoveUp} onClick={() => onMove(-1)}><ArrowUp size={18} />Move up</button>
           <button disabled={pending || !canMoveDown} onClick={() => onMove(1)}><ArrowDown size={18} />Move down</button>
           <button disabled={pending} onClick={() => setMerging('pick')}><Merge size={18} />Merge into…</button>
-          {session.panes.length > 1 && <button disabled={pending} onClick={() => setStacking(true)}><Sparkles size={18} />Suggest stacks…</button>}
+          {session.panes.length > 1 && <button disabled={pending} onClick={() => setStacking(true)}><Layers size={18} aria-hidden="true" />Suggest stacks…</button>}
           <hr />
           <PlaceItems place={place} pending={pending} onClose={onClose} />
           <button disabled={pending} onClick={() => void split('right')}><Columns2 size={18} />{words.newRight}{words.tmux && <kbd>Ctrl-b %</kbd>}</button>
@@ -265,6 +266,8 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
   const last = tabCount <= 1
   // A sleeping tab (sleep.ts) has no running agent: only Wake and the tab's own place and name apply.
   const asleep = !!initialPane.sleeping
+  // A direct tab has no terminal screen. It cannot sleep, and Claude can move back to the terminal.
+  const direct = initialPane.agent_channel === 'acp'
   async function run(action: () => Promise<string | undefined>, direction?: 'right' | 'down') {
     setPending(true); setError('')
     try { onDone(await action(), direction) } catch (failure) { setError(errorText(failure)) } finally { setPending(false) }
@@ -345,8 +348,13 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
           {onSelect && <button disabled={pending} onClick={() => { onSelect(); onClose() }}><ListChecks size={18} />Select {words.panes}</button>}
           {asleep
             ? <button disabled={pending} onClick={() => void run(async () => { const woke = await wakeTab(api, initialPane); const text = wakeNotice(woke, agentNames[initialPane.sleeping!.agent]); if (text) onNotice?.(text); return undefined })}><Sunrise size={18} />{pending ? 'Waking…' : `Wake ${words.pane}`}<small>{agentNames[initialPane.sleeping!.agent]}</small></button>
-            : (pane.agent === 'claude' || pane.agent === 'codex') && <button disabled={pending} onClick={() => void run(async () => { const veto = localSleepVeto(initialPane, drafts); if (veto) throw new Error(veto); const text = sleepNotice(await sleepTab(api, initialPane)); if (text) onNotice?.(text); return undefined })}><Moon size={18} />{pending ? 'Putting to sleep…' : `Sleep ${words.pane}`}<small>frees memory</small></button>}
-          {!asleep && (pane.agent === 'claude' || pane.agent === 'codex') && <button disabled={pending} aria-pressed={!!initialPane.keep_awake} onClick={() => void run(async () => { await keepAwake(api, initialPane, !initialPane.keep_awake); return undefined })}><Sun size={18} />Keep awake<small>{initialPane.keep_awake ? 'on: never sleeps' : 'off'}</small></button>}
+            : (pane.agent === 'claude' || pane.agent === 'codex') && !direct && <button disabled={pending} onClick={() => void run(async () => { const veto = localSleepVeto(initialPane, drafts); if (veto) throw new Error(veto); const text = sleepNotice(await sleepTab(api, initialPane)); if (text) onNotice?.(text); return undefined })}><Moon size={18} />{pending ? 'Putting to sleep…' : `Sleep ${words.pane}`}<small>frees memory</small></button>}
+          {!asleep && pane.agent === 'claude' && (direct || pane.can_direct) && <button disabled={pending || !initialPane.thread} onClick={() => void run(async () => {
+            const result = await api<{ warning?: string }>('tab-channel', { pane: initialPane.id, thread: initialPane.thread, channel: direct ? 'tui' : 'acp' }, undefined, undefined, TAB_START_TIMEOUT)
+            if (result.warning) onNotice?.(result.warning)
+            return undefined
+          })}>{direct ? <SquareTerminal size={18} /> : <Cable size={18} />}{direct ? 'Switch to terminal' : 'Switch to direct'}<small>{direct ? 'on: direct' : 'pilot'}</small></button>}
+          {!asleep && !direct && (pane.agent === 'claude' || pane.agent === 'codex') && <button disabled={pending} aria-pressed={!!initialPane.keep_awake} onClick={() => void run(async () => { await keepAwake(api, initialPane, !initialPane.keep_awake); return undefined })}><Sun size={18} />Keep awake<small>{initialPane.keep_awake ? 'on: never sleeps' : 'off'}</small></button>}
           <button disabled={pending} onClick={() => { onArchive(); onClose() }}>{archived ? <ArchiveRestore size={18} /> : <Archive size={18} />}{archived ? 'Restore' : 'Archive'} {words.pane}</button>
           <button className="danger-item" disabled={pending} onClick={() => setMode('close')}><Trash2 size={18} />Close {words.pane}{words.tmux && <kbd>Ctrl-b x</kbd>}</button>
           {tabFit && <><hr /><div role="menu" aria-label="Tab fit"><TabFitMenu fit={tabFit.fit} onFit={fit => { tabFit.onFit(fit); onClose() }} /></div></>}
@@ -383,7 +391,7 @@ function IconPicker({ api, pane, pending, run, onBack }: { api: Api; pane: Pane;
     {words.length > 0 && !found.length && <p className="hint">{names.length ? 'No icon has that name. Ask Claude to draw one.' : 'Loading icons…'}</p>}
     <form className="icon-draw" onSubmit={event => { event.preventDefault(); void draw() }}>
       <input aria-label="Describe the icon for Claude" placeholder={`Describe it, or leave empty for “${paneTitle(pane)}”`} maxLength={200} value={hint} disabled={busy} onChange={event => setHint(event.target.value)} />
-      <button className="primary" disabled={busy}><Sparkles size={16} />{drawing ? 'Drawing…' : 'Draw'}</button>
+      <button className="primary" disabled={busy}><PenTool size={16} aria-hidden="true" />{drawing ? 'Drawing…' : 'Draw'}</button>
     </form>
     <p className="hint">Claude Haiku draws it in about 10 s.</p>
     <div className="sheet-buttons"><button type="button" className="secondary" disabled={busy} onClick={onBack}>Back</button></div>
@@ -425,11 +433,11 @@ export function ResumeChat({ api, chat, sessions, onClose, onOpened }: { api: Ap
 export type { SettingsStart } from './Settings'
 
 // Everything the agent in this pane can use: tap a command or skill to put it in the message box.
-export function Tools({ api, pane, onPick, onClose }: { api: Api; pane: Pane; onPick: (text: string) => void; onClose: () => void }) {
+export function Tools({ api, pane, agent, onPick, onClose }: { api: Api; pane: Pane; agent?: string; onPick: (text: string) => void; onClose: () => void }) {
   const modal = useModal(true, onClose)
   const [catalog, setCatalog] = useState<Catalog | null>(null)
   const [error, setError] = useState('')
-  useEffect(() => { loadCatalog(api, pane.id).then(setCatalog, failure => setError(errorText(failure))) }, [api, pane.id])
+  useEffect(() => { loadCatalog(api, pane.id, agent).then(setCatalog, failure => setError(errorText(failure))) }, [api, pane.id, agent])
   const groups = catalog ? [
     { title: 'Skills', items: catalog.commands.filter(item => item.kind === 'skill') },
     { title: 'Commands', items: catalog.commands.filter(item => item.kind !== 'skill') },

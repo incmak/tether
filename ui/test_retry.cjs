@@ -65,7 +65,7 @@ const realConsoleError = console.error
 console.error = (...args) => { logged.push(args) }
 try {
   for (const [error, expected] of [
-    [new DOMException('signal timed out', 'TimeoutError'), 'Tether cannot reach the server.'],
+    [new DOMException('signal timed out', 'TimeoutError'), 'The server is slow to answer.'],
     [new NetworkError(new TypeError('Failed to fetch')), 'Tether cannot reach the server.'],
     [new Error('A useful error'), 'A useful error'],
   ]) { assert.equal(errorText(error), expected); assert.doesNotMatch(errorText(error), /signal timed out/i) }
@@ -97,9 +97,10 @@ async function main() {
   const timers = [], h = harness()
   const Spinner = () => null, RotateCw = () => null
   const retryImports = { 'lucide-react': { RotateCw }, './Skeleton': { Spinner }, './Retry.css': {}, './zone': zone }
+  const page = { hidden: false }
   const { RetryButton, MIN_BUSY } = load('Retry.tsx', {
     react: h.hooks, ...retryImports,
-  }, { Date: class extends Date { static now() { return now } }, setTimeout(fn, delay) { timers.push({ fn, at: now + delay }) } })
+  }, { document: page, Date: class extends Date { static now() { return now } }, setTimeout(fn, delay) { timers.push({ fn, at: now + delay }) } })
   assert.equal(MIN_BUSY, 600)
   const advance = async ms => { now += ms; for (const timer of timers.splice(0)) { if (timer.at <= now) timer.fn(); else timers.push(timer) }; await flush() }
   const request = deferred()
@@ -135,6 +136,14 @@ async function main() {
   tree = h.render(RetryButton, slowProps); assert.equal(find(tree, 'button').props.disabled, true)
   slow.resolve(); await flush()
   tree = h.render(RetryButton, slowProps); assert.match(text(tree), /Still failing/)
+  const tried = text(tree)
+
+  // A hidden page stops its requests. That try did not fail, so the note keeps the time of the last real failure.
+  now += 60000
+  find(tree, 'button').props.onClick(); page.hidden = true
+  await flush(); await advance(MIN_BUSY)
+  page.hidden = false
+  tree = h.render(RetryButton, slowProps); assert.equal(find(tree, 'button').props.disabled, false); assert.equal(text(tree), tried)
 
   h.unmount()
   const busyHost = harness()
@@ -177,7 +186,7 @@ async function main() {
     './Skeleton': { CodeBones: 'loading', SkeletonRows: 'loading' }, './skeletonCounts': { rememberCount() {}, rememberedCount: n => n }, 'lucide-react': {}, './panelProps': {},
   }, {}, '\nexport { FileDiffView }')
   await hostCycle('ToolGroup.tsx', 'ToolRow', { tool: { id: 'tool', name: 'Read', title: '', status: 'complete' }, session: 'fixture', onOpen() {} }, {
-    './Skeleton': { Loading: 'loading' }, 'lucide-react': {}, './ImageViewer': {}, './preview': { PreviewOpener: {} }, './Notices': {}, './toolSummary': { toolSeconds: () => null, toolKind: () => 'read' },
+    './Skeleton': { Loading: 'loading' }, 'lucide-react': {}, './ChatPicture': {}, './ImageViewer': {}, './preview': { PreviewOpener: {} }, './Notices': {}, './toolSummary': { toolSeconds: () => null, toolKind: () => 'read', toolLabel: name => name },
   }, {}, '\nexport { ToolRow }')
   await hostCycle('TerminalPanel.tsx', 'TerminalPanel', { pane: { id: '%fake' }, item: { id: 'fixture' }, onItem() {} }, { './Terminal': { LiveTerminal: 'terminal' } })
   // Terminal availability comes from the iframe itself. A failed attempt must remount it on retry.
@@ -185,7 +194,7 @@ async function main() {
   const { LiveTerminal } = load('Terminal.tsx', {
     react: terminal.hooks, './Retry': { RetryButton: retryStub },
     'lucide-react': { SquareTerminal: 'icon' }, './Messages': {}, './clipboard': {}, './terminalRows': {}, './terminalMouse': {},
-    './terminalIme': {},
+    './terminalIme': {}, './TerminalKeys': {},
   })
   const render = () => terminal.render(LiveTerminal, terminalProps)
   let frame = find(render(), 'iframe')

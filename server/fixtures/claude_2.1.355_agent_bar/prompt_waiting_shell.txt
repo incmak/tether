@@ -1,0 +1,40 @@
+  "sleep 600", run_in_background true and timeout 600000. Use Monitor with description "Stop canary monitor", command
+  "sleep 599" and timeout_ms 600000. Do not substitute tools or commands. After starting the three tasks, reply without
+  waiting.
+
+● Agent(Stop canary agent)
+  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)
+
+  Ran 1 shell command
+
+● Monitor(Stop canary monitor)
+  ⎿  Monitor started · task b36x9h1xz · timeout 10m
+
+● Started the three background tasks for the Stop test:
+
+  - Agent "Stop canary agent" (general-purpose, haiku, background), with the prompt you specified verbatim.
+  - Bash sleep 600 in the background, timeout 600000.
+  - Monitor "Stop canary monitor", command sleep 599, timeout_ms 600000.
+
+  I didn't wait on any of them. I'll get notified as each one finishes.
+
+✻ Waiting for 1 background agent to finish
+
+● Agent "Stop canary agent" is waiting on its own background work · 3s
+
+● The "Stop canary agent" has stopped, but it isn't finished. It reported that its background sleep 601 shell is still
+  running and that it will reply "done" once that shell completes. This result is interim, and the agent may send
+  another notification when it does.
+
+  The Bash sleep 600 and the Monitor sleep 599 are still running, and I have not received their completion
+  notifications.
+
+✻ Cogitated for 7s · done 11:52 AM · 2 shells, 1 monitor still running
+  You've used 75% of your weekly limit · resets Dec 25, 1:30pm (Asia/Kolkata) · /usage-credits to keep using Claude C…
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ don't ask on · 2 shells, 1 monitor · ↓ to manage
+
+  ● main
+  ◯ general-purpose  waiting on 1 shell · Stop canary agent · since 11:52 AM

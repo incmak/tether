@@ -5,6 +5,7 @@ import io
 import json
 import os
 import pty
+import select
 import selectors
 from pathlib import Path
 import signal
@@ -1764,6 +1765,28 @@ class Tether:
         self.proc.wait(5)
         self.proc.stdin.close()
         self.proc.stdout.close()
+
+
+class FakeTetherTest(unittest.TestCase):
+    def test_a_host_that_exits_around_a_send_ends_the_stream(self):
+        """B1643: a host that exits with a line unread resets the connection; the helper still reports the end."""
+        for how in ('unread line', 'closed before the send'):
+            with self.subTest(how), tempfile.TemporaryDirectory(prefix='acph') as tmp, \
+                    socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(f'{tmp}/s')
+                listener.listen(1)
+                listener.settimeout(15)
+                tether = Tether(self)
+                tether.command({'connect': f'{tmp}/s'})
+                host = listener.accept()[0]
+                with host:
+                    if how == 'unread line':
+                        tether.command({'send': {'id': 'late'}})
+                        self.assertTrue(select.select([host], [], [], 15)[0])
+                tether.lines.wait(lambda line: '"eof"' in line)
+                tether.command({'send': {'id': 'later'}})
+                tether.command({'unlisten': True})  # the helper still answers after a send to a closed host
+                tether.lines.wait(lambda line: 'unlistened' in line)
 
 
 class EndToEndTest(unittest.TestCase):
@@ -3580,22 +3603,24 @@ class HostClientAndCrashPathTest(unittest.TestCase):
         r1 = client.send('snapshot', rid='1')
         r2 = client.send('answer', rid='2')
         r3 = client.send('cancel', rid='3')
-        # Host answers only request 1, then crashes (closes socket without replying to 2 or 3).
+        r5 = client.send('prompt', rid='5')
+        # Host answers only request 1, then crashes (closes socket without replying to 2, 3 or 5).
         b.sendall(b'{"id":"1","ok":true,"result":{"state":"idle"}}\n')
         self.assertEqual(client.wait(r1), {'id': '1', 'ok': True, 'result': {'state': 'idle'}})
         b.close()
         rep2 = client.wait(r2)
         rep3 = client.wait(r3)
-        # Sent answer settles as outcome_unknown (sent, not confirmed); non-answer settles as session_ended.
-        self.assertEqual((rep2['id'], rep2['ok'], rep2['code']), ('2', False, 'outcome_unknown'))
-        self.assertEqual((rep2.get('sent'), rep2.get('confirmed')), (True, False))
+        # A sent answer or prompt settles as outcome_unknown (sent, not confirmed); others settle as session_ended.
+        for rid, rep in (('2', rep2), ('5', client.wait(r5))):
+            self.assertEqual((rep['id'], rep['ok'], rep['code']), (rid, False, 'outcome_unknown'))
+            self.assertEqual((rep.get('sent'), rep.get('confirmed')), (True, False))
         self.assertEqual((rep3['id'], rep3['ok'], rep3['code']), ('3', False, 'session_ended'))
         self.assertTrue(any(e.get('type') == 'session_ended' for e in events_seen))
         self.assertEqual(len(closed), 1)
-        # Sending after close (never reached wire) settles immediately as session_ended even for answer.
-        r4 = client.send('answer', rid='4')
-        rep4 = client.wait(r4)
-        self.assertEqual((rep4['id'], rep4['ok'], rep4['code']), ('4', False, 'session_ended'))
+        # Sending after close (never reached wire) settles immediately as session_ended even for answer and prompt.
+        for op in ('answer', 'prompt'):
+            rep4 = client.wait(client.send(op, rid='4'))
+            self.assertEqual((rep4['id'], rep4['ok'], rep4['code']), ('4', False, 'session_ended'))
 
     def test_host_client_settles_on_invalid_host_frame(self):
         a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -4732,12 +4757,21 @@ class CrashOnlyTest(unittest.TestCase):
 
     def test_r4_3_timer_callback_failure_crashes_and_settles_all_settings(self):
         """r4-3: session_ended emit failure during 10 expiring settings, and send failure during 3 expiring settings."""
+        # The settings time out together when the file appears, after agy has read them all: on a real, short timeout a
+        # slow host drops a setting before it writes it, and then fewer than 9 answers are late.
+        expire = self.tmp / 'expire'
+        expire_patch = (
+            "real_timers = agy_acp_host.Host._run_timers\n"
+            "def run_timers(self):\n"
+            f"    if os.path.exists({str(expire)!r}):\n"
+            "        for item in self._timers:\n"
+            "            if getattr(item[1], '__qualname__', '') == 'Host.set_config.<locals>.timeout':\n"
+            "                item[0] = 0\n"
+            "    real_timers(self)\n"
+            "agy_acp_host.Host._run_timers = run_timers\n"
+        )
         for mode, count, patch in (
             ('emit_session_ended', 10,
-             "real_init = agy_acp_host.Host.__init__\n"
-             "def fast_init(self, *a, **kw):\n"
-             "    real_init(self, *a, **kw); self.config_timeout = 0.2\n"
-             "agy_acp_host.Host.__init__ = fast_init\n"
              "real_emit = agy_acp_host.Host.emit\n"
              "def boom_emit(self, event):\n"
              "    if event.get('type') == 'session_ended':\n"
@@ -4745,10 +4779,6 @@ class CrashOnlyTest(unittest.TestCase):
              "    return real_emit(self, event)\n"
              "agy_acp_host.Host.emit = boom_emit\n"),
             ('timer_reply_send', 3,
-             "real_init = agy_acp_host.Host.__init__\n"
-             "def fast_init(self, *a, **kw):\n"
-             "    real_init(self, *a, **kw); self.config_timeout = 0.2\n"
-             "agy_acp_host.Host.__init__ = fast_init\n"
              "real_send = agy_acp_host.Client.send\n"
              "def boom_send(self, obj):\n"
              "    if isinstance(obj, dict) and obj.get('id') == 'cfg1':\n"
@@ -4757,10 +4787,16 @@ class CrashOnlyTest(unittest.TestCase):
              "agy_acp_host.Client.send = boom_send\n"),
         ):
             with self.subTest(mode=mode):
-                snap = self.start_host(patch, hold_config=True)
+                expire.unlink(missing_ok=True)
+                snap = self.start_host(expire_patch + patch, hold_config=True)
                 for i in range(1, count + 1):
                     val = ('plan', 'default')[i % 2]
                     self.req_send('c1', 'set_config', f'cfg{i}', session=snap['session_id'], config_id='mode', value=val)
+                deadline = time.monotonic() + 15
+                while self.agy_log.read_text().count('"session/set_config_option"') < count:
+                    self.assertLess(time.monotonic(), deadline, 'agy did not read every setting')
+                    time.sleep(0.01)
+                expire.touch()
                 self.assert_crashed_cleanly(expect_no_allow=True)
                 settled = [self.wait_settled('c1', f'cfg{i}') for i in range(1, count + 1)]
                 if mode == 'emit_session_ended':
@@ -4802,10 +4838,10 @@ class CrashOnlyTest(unittest.TestCase):
                     turn = self.wait_event('c1', lambda e: e['type'] == 'turn_started')['turn']
                     self.req_send('c1', 'cancel', 'op1', session=snap['session_id'], turn=turn)
                 # Pre-write faults block Allow; here Client.send fails post-write after an authorized Allow.
-                # For answer, HostClient reports outcome_unknown (sent, not confirmed), never session_ended.
+                # For answer and prompt, HostClient reports outcome_unknown (sent, not confirmed), never session_ended.
                 self.assert_crashed_cleanly(expect_no_allow=(what != 'answer'))
                 settled = self.wait_settled('c1', 'op1')
-                expected_code = 'outcome_unknown' if what == 'answer' else 'session_ended'
+                expected_code = 'outcome_unknown' if what in ('answer', 'prompt') else 'session_ended'
                 self.assertEqual((settled['ok'], settled['code']), (False, expected_code))
                 self.tether.stop()
                 self._cleanup_procs()

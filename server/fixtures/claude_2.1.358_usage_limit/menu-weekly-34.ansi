@@ -1,0 +1,45 @@
+
+           [1mClaude Code[0m [38;5;248mv2.1.358[39m
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [38;5;248mOpus 5.6[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;248mClaude Max[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;248m~/work/w034[39m
+
+[38;5;174m▎[39m [1mAuto mode is now Claude Code's [0m
+[38;5;174m▎[39m [1mdefault permission mode.[0m
+[38;5;174m▎[39m [38;5;248mAuto mode lets Claude handle [39m
+[38;5;174m▎[39m [38;5;248mpermission prompts [39m
+[38;5;174m▎[39m [38;5;248mautomatically. Claude checks [39m
+[38;5;174m▎[39m [38;5;248meach tool call for risky actions
+[38;5;174m▎[39m [38;5;248mand prompt injection before [39m
+[38;5;174m▎[39m [38;5;248mexecuting, runs the ones it [39m
+[38;5;174m▎[39m [38;5;248massesses as lower-risk, and [39m
+[38;5;174m▎[39m [38;5;248mblocks the rest.[39m
+[38;5;174m▎[39m [38;5;248mhttps://code.claude.com/docs/en/
+[38;5;174m▎[39m [38;5;248mpermission-modes[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mfirst task[39m
+[38;5;248m[49m  ⎿  [38;5;211mYou've hit your weekly limit
+[39m     [38;5;211m· resets Dec 30, 2:02am [39m
+     [38;5;211m(Asia/Kolkata)[39m
+
+
+
+
+
+
+
+
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  [1mWhat do you want to do?[0m
+
+  [38;5;153m❯[39m [38;5;248m1. [38;5;153mStop and wait for limit [39m
+       [38;5;153mto reset[39m
+    [38;5;248m2. [39mWait here, then continue
+       automatically at Dec 30,
+       2:02am
+    [38;5;248m3. [39mUpgrade your plan
+
+  [38;5;248menter to confirm · esc to [39m
+  [38;5;248mcancel[39m

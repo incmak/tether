@@ -8,9 +8,9 @@
       "comment": "Read the auto-block countdown on a Claude permission prompt."
     },
     "SPINNER": {
-      "regex": "^[✻✶✽✢·*]\\s+[^\\W\\d_](?:[^\\W\\d_]|[-'’ ])*…(?:\\s*\\((?:\\d+(?:h|m|s)\\b|[↑↓]\\s*\\d)|\\s*$)",
+      "regex": "^[✻✶✽✢·*]\\s+[^\\W\\d_](?:[^\\W\\d_]|[-'’ ])*…(?:\\s*\\((?:running [A-Za-z]+ hook(?:s… \\d+/\\d+)? · )?(?:\\d+(?:h|m|s)\\b|[↑↓]\\s*\\d)|\\s*$)",
       "flags": [],
-      "comment": "Find an active Claude spinner at the start of a status row."
+      "comment": "Find an active Claude spinner at the start of a status row. Claude 2.1.358 names a hook that still runs before the time."
     },
     "INPUT_NAMED_RULE": {
       "regex": "^─* \\S(?:.*\\S)? ─$",

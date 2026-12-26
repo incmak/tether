@@ -79,7 +79,7 @@ class NeonStartAndPaidGateTests(RolesBase):
             pane, _ = delegate.start(self.caller, request, str(self.folder), run=run)
         self.assertEqual(pane, '%21')
         typed = run.call_args_list[-2].args[0][-1]
-        self.assertEqual(typed, f'HOME={shlex.quote(str(paths.HOME))} agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(hooks_dir))} --model gemini-4-neon-high -i "$(cat /tmp/p.md)"')
+        self.assertEqual(typed, f'HOME={shlex.quote(str(paths.HOME))} agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\' --dangerously-skip-permissions --sandbox --add-dir {shlex.quote(str(hooks_dir))} --model gemini-4-neon-high -i "$(cat /tmp/p.md)"')
 
     def test_plan_usage_gemini_key_route_applies_key_and_spend_guard(self):
         self.key.write_text(FAKE_KEY)
@@ -138,7 +138,7 @@ class NeonStartAndPaidGateTests(RolesBase):
             self.assertIs(delegate.validate(test_default, [self.caller]), self.caller)
             run = Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
             delegate.start(self.caller, test_default, str(self.folder), run=run)
-        self.assertEqual(run.call_args_list[-2].args[0][-1], f'HOME={shlex.quote(str(paths.HOME))} agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(hooks_dir))} -i "$(cat /tmp/p.md)"')
+        self.assertEqual(run.call_args_list[-2].args[0][-1], f'HOME={shlex.quote(str(paths.HOME))} agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\' --dangerously-skip-permissions --sandbox --add-dir {shlex.quote(str(hooks_dir))} -i "$(cat /tmp/p.md)"')
 
         # Stored Test-role choice of Antigravity on Vertex moves to Google sign-in unless --signin vertex is explicit.
         roles.set_role('test', choice('antigravity', provider.VERTEX, paid=False))
@@ -250,8 +250,10 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
         self.agy_bin.write_text('#!/bin/sh\n')
         self.agy_bin.chmod(0o755)
         self.apparmor_loaded = self.folder / 'apparmor-loaded'
+        self.apparmor_policy_profiles = self.folder / 'apparmor-policy-profiles'
         self.enterContext(patch.multiple(provider, USERNS_CLONE=self.userns, APPARMOR_USERNS=self.apparmor,
                                          APPARMOR_PROFILES=self.profiles, APPARMOR_LOADED=self.apparmor_loaded,
+                                         APPARMOR_POLICY_PROFILES=self.apparmor_policy_profiles,
                                          VERTEX_HOME=self.vertex_home))
         self.enterContext(patch.object(provider, 'agy_binary', return_value=str(self.agy_bin)))
         self.real_apparmor_profile_loaded = provider._apparmor_profile_loaded
@@ -432,6 +434,83 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
               patch.object(provider.procinfo, 'pids', return_value=[])):
             self.assertEqual(provider.sandbox_status()['mode'], 'default')
 
+    def test_apparmor_policy_profiles_confirms_loaded_profile_when_flat_list_unreadable(self):
+        """B1311: /sys/kernel/security/apparmor/profiles is unreadable for non-root users; after an agy self-update
+        (old running agy exe becomes agy.<ns>.old (deleted)) or when no agy tab is open yet, policy/profiles/*/name
+        proves the kernel loaded the profile."""
+        self.userns.write_text('1\n')
+        self.apparmor.write_text('1\n')
+        self._write_profile()
+        fake_proc = self.folder / 'proc_updated'
+        old_pid = fake_proc / '5150'
+        (old_pid / 'attr/apparmor').mkdir(parents=True)
+        (old_pid / 'exe').symlink_to(f'{self.agy_bin}.1797300287304980732.old (deleted)')
+        (old_pid / 'attr/apparmor/current').write_text('agy (unconfined)\n')
+        self.apparmor_policy_profiles.mkdir()
+        (self.apparmor_policy_profiles / 'bwrap.30').mkdir()
+        (self.apparmor_policy_profiles / 'bwrap.30/name').write_text('bwrap\n')
+        with (patch.object(provider, '_apparmor_profile_loaded', side_effect=self.real_apparmor_profile_loaded),
+              patch.object(provider.procinfo, 'ROOT', fake_proc),
+              patch.object(provider.procinfo, 'pids', return_value=[5150]),
+              patch.object(provider.procinfo, 'uid', return_value=os.getuid())):
+            # Other profiles in policy/profiles do not confirm agy.
+            self.assertEqual(provider.sandbox_status()['mode'], 'default')
+            # Loaded agy entry in policy/profiles confirms Auto even with no current-exe agy process.
+            (self.apparmor_policy_profiles / 'agy.195').mkdir()
+            (self.apparmor_policy_profiles / 'agy.195/name').write_text('agy\n')
+            self.assertEqual(provider.sandbox_status()['mode'], 'auto')
+        # A live running current-binary agy process that is unconfined OR under another profile refuses Auto.
+        live_pid = fake_proc / '5151'
+        (live_pid / 'attr/apparmor').mkdir(parents=True)
+        (live_pid / 'exe').symlink_to(self.agy_bin)
+        for bad_label in ('unconfined\n', 'other (enforce)\n'):
+            with self.subTest(bad_label=bad_label.strip()):
+                (live_pid / 'attr/apparmor/current').write_text(bad_label)
+                with (patch.object(provider, '_apparmor_profile_loaded', side_effect=self.real_apparmor_profile_loaded),
+                      patch.object(provider.procinfo, 'ROOT', fake_proc),
+                      patch.object(provider.procinfo, 'pids', return_value=[5150, 5151]),
+                      patch.object(provider.procinfo, 'uid', return_value=os.getuid())):
+                    self.assertEqual(provider.sandbox_status()['mode'], 'default')
+        # A stale policyfs entry (older than /etc/apparmor.d/agy) refuses Auto; once reloaded (newer), it confirms Auto.
+        agy_entry = self.apparmor_policy_profiles / 'agy.195'
+        profile_file = self.profiles / 'agy'
+        now = profile_file.stat().st_mtime
+        os.utime(agy_entry, (now - 60, now - 60))
+        with (patch.object(provider, '_apparmor_profile_loaded', side_effect=self.real_apparmor_profile_loaded),
+              patch.object(provider.procinfo, 'ROOT', fake_proc),
+              patch.object(provider.procinfo, 'pids', return_value=[5150]),
+              patch.object(provider.procinfo, 'uid', return_value=os.getuid())):
+            self.assertEqual(provider.sandbox_status()['mode'], 'default')
+            os.utime(agy_entry, (now + 5, now + 5))
+            self.assertEqual(provider.sandbox_status()['mode'], 'auto')
+            # Ride-along 1: editing the profile with preserved old mtime (cp -p / tar) still updates ctime -> refuse.
+            os.utime(agy_entry, (now - 60, now - 60))
+            os.utime(profile_file, (now - 120, now - 120))
+            self.assertLess(profile_file.stat().st_mtime_ns, agy_entry.stat().st_mtime_ns)
+            self.assertGreater(profile_file.stat().st_ctime_ns, agy_entry.stat().st_mtime_ns)
+            self.assertEqual(provider.sandbox_status()['mode'], 'default')
+            reloaded = max(profile_file.stat().st_mtime, profile_file.stat().st_ctime) + 5
+            os.utime(agy_entry, (reloaded, reloaded))
+            self.assertEqual(provider.sandbox_status()['mode'], 'auto')
+
+    def test_apparmor_profile_matches_resolved_agy_binary_path_only(self):
+        """B1311 r2 ride-along 2: the kernel attaches AppArmor profiles on the resolved exec path, not a symlink."""
+        self.userns.write_text('1\n')
+        self.apparmor.write_text('1\n')
+        real_bin = self.folder / 'real/agy-bin'
+        real_bin.parent.mkdir(parents=True)
+        real_bin.write_text('#!/bin/sh\n')
+        real_bin.chmod(0o755)
+        link_bin = self.folder / 'bin/agy-link'
+        link_bin.symlink_to(real_bin)
+        with patch.object(provider, 'agy_binary', return_value=str(link_bin)):
+            # Profile attaching only to the symlink path must NOT enable Auto.
+            self._write_profile(f'abi <abi/4.0>,\nprofile agy {link_bin} flags=(unconfined) {{\n  userns,\n}}\n')
+            self.assertEqual(provider.sandbox_status()['mode'], 'default')
+            # Profile attaching to the resolved path enables Auto.
+            self._write_profile(f'abi <abi/4.0>,\nprofile agy {real_bin} flags=(unconfined) {{\n  userns,\n}}\n')
+            self.assertEqual(provider.sandbox_status()['mode'], 'auto')
+
     def test_pane_mode_parses_argv_and_stops_at_double_dash(self):
         cases = (
             ([b'agy'], None),
@@ -467,7 +546,7 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
             self.assertTrue(terminal_input.antigravity_command(provider.VERTEX).endswith(' --mode auto --settings \'{"showFeedbackSurvey":false}\''))
             entry = {'id': '%1', 'agent': 'shell'}
             run = Mock()
-            typed = home_prefix + 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\'' + add_dir
+            typed = home_prefix + 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' --dangerously-skip-permissions --sandbox' + add_dir
             with patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', '$ ' + typed]):
                 terminal_input.start_agent(entry, 'antigravity', run=run)
             load_call = next(c for c in run.call_args_list if 'load-buffer' in c.args[0])
@@ -572,7 +651,7 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
                 self.assertIsNotNone(card)
                 self.assertTrue(card['actionable'])
                 self.assertTrue(card['_agy_command'])
-                self.assertEqual(card['answers'], {'approve': 1, 'reject': 4})
+                self.assertEqual(card['answers'], {'approve': None, 'reject': 4})  # the transcript adds Approve (B1382)
         self.assertTrue(terminal_input.AGY_MODE_HINT.search(
             'Auto mode: edits & safe commands auto-approved (shift+tab to cycle)'))
 
@@ -637,6 +716,67 @@ class AntigravityReviewLoopTests(unittest.TestCase):
         with path.open('a', encoding='utf-8') as out:
             out.write('{"step_index": 8, "type": "PLANNER')
         self.assertIsNone(server.review_reply(reviewer, 'bbbb2222'))
+
+    def background_rows(self):
+        text = (FIXTURES / 'antigravity_1.5.32_background_task/transcript.jsonl').read_text(encoding='utf-8')
+        return {row['step_index']: row for row in map(json.loads, text.splitlines())}
+
+    def background_reply(self, *rows):
+        path = self.folder / 'background.jsonl'
+        write_jsonl(path, rows)
+        return server.review_reply(agy_entry(id='%20', thread=REVIEWER_THREAD, transcript=str(path)), '57cfed20')
+
+    def test_progress_message_is_no_verdict_while_the_reviewer_waits_for_its_background_task(self):
+        # B1537: the real B1533 review. Tether sent steps 106 and 113 to the worker as findings.
+        rows = list(self.background_rows().values())
+        states = [self.background_reply(*rows[:count]) for count in range(1, len(rows) + 1)]
+        waiting, pending = review_links.REPLY_BACKGROUND, review_links.REPLY_PENDING
+        self.assertEqual(states[:-1], [pending, pending, waiting, pending, pending, waiting, pending])
+        self.assertEqual(states[-1], 'APPROVED 8f0355d80572416f9963a545b7f8c150fbf944f1')
+
+    def test_only_a_verdict_passes_while_a_background_task_runs(self):
+        rows = self.background_rows()
+        request, started, progress, finished = (rows[step] for step in (4, 105, 106, 108))
+        task = f'{REVIEWER_THREAD}/task-105'
+
+        def reply(text, step=106):
+            return {**progress, 'step_index': step, 'content': text}
+
+        def message(sender, text):
+            return {**finished, 'content': '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-17T11:43:29Z '
+                                           f'sender={sender} priority=MESSAGE_PRIORITY_HIGH content={text}\n'
+                                           '</SYSTEM_MESSAGE>'}
+
+        report = '1. foo.py:3 is wrong.\nOpen finding IDs: foo\nFixed finding IDs: none\nNeeds Mak: no'
+        for text in (f'APPROVED {"a" * 40}', 'DEFERRED: nothing changed.', report):
+            with self.subTest(text=text):
+                self.assertEqual(self.background_reply(request, started, reply(text)), text)
+        findings = '1. foo.py:3 is wrong.'
+        self.assertIs(self.background_reply(request, started, reply(findings)), review_links.REPLY_BACKGROUND)
+        timer = {**started, 'content': started['content'].replace('Description: ', 'Description: Timer: 30s, Prompt: ')}
+        killed = {**started, 'step_index': 107, 'status': 'DONE',
+                  'content': f'Created At: 2026-12-17T17:13:35+05:30\nTask "{task}" cancelled.'}
+        for name, start, end in (
+                ('finished', started, finished),
+                ('canceled', started, message(task, f'Task id "{task}" was canceled with result:')),
+                ('killed', started, killed),
+                ('restart', started, message('system', '[Notice] All your subagents and background tasks have been '
+                                                       'stopped due to server restart.')),
+                ('timer', timer, message(task, 'Check the tests.'))):
+            with self.subTest(end=name):
+                self.assertIs(self.background_reply(request, start, reply('Waiting.'), end), review_links.REPLY_PENDING)
+                self.assertEqual(self.background_reply(request, start, end, reply(findings, 109)), findings)
+        for name, end in (('another task', message(f'{REVIEWER_THREAD}/task-9',
+                                                   f'Task id "{REVIEWER_THREAD}/task-9" finished with result:')),
+                          ('still running', message(task, 'Background command is still running after 60s: x'))):
+            with self.subTest(no_end=name):
+                self.assertIs(self.background_reply(request, started, end, reply(findings, 109)),
+                              review_links.REPLY_BACKGROUND)
+        # A task of an earlier turn, such as a dev server, holds back no later review.
+        self.assertEqual(self.background_reply({**started, 'step_index': 1}, request, reply(findings)), findings)
+        earlier = {**request, 'step_index': 1, 'content': request['content'].replace('57cfed20', 'aaaa1111')}
+        self.assertEqual(self.background_reply(earlier, {**started, 'step_index': 2}, request, reply(findings)),
+                         findings)
 
     def test_antigravity_worker_reply_and_done_report_gate_review_requests(self):
         path = self.folder / 'worker.jsonl'

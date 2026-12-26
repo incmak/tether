@@ -802,10 +802,10 @@ class QueuePayloadTests(unittest.TestCase):
         output = StringIO()
         with redirect_stderr(output):
             for _ in range(2):
-                self.assertEqual(server.chat_payload(self.entry)['queued'], [])
-            self.assertEqual(server.chat_payload(dict(self.entry, agent_version='0.171.0'))['queued'], [])
+                self.assertIsNone(server.chat_payload(self.entry)['queued'])
+            self.assertIsNone(server.chat_payload(dict(self.entry, agent_version='0.171.0'))['queued'])
             self.screen = frame('queued_four').replace('    line two', '  unexpected content')
-            self.assertEqual(server.chat_payload(self.entry)['queued'], [])
+            self.assertIsNone(server.chat_payload(self.entry)['queued'])
         self.assertEqual(output.getvalue().splitlines(), [
             'Codex 0.170.0 queue block did not match (clipped); queued prompts hidden',
             'Codex 0.171.0 queue block did not match (clipped); queued prompts hidden',

@@ -30,11 +30,14 @@ def out(obj):
 
 def read_socket(sock):
     reader = sock.makefile('rb')
-    for line in reader:
-        try:
-            out({'recv': json.loads(line)})
-        except ValueError:
-            out({'recv_raw': line.decode(errors='replace')})
+    try:
+        for line in reader:
+            try:
+                out({'recv': json.loads(line)})
+            except ValueError:
+                out({'recv_raw': line.decode(errors='replace')})
+    except ConnectionResetError:
+        pass  # the host exited with a line from here still unread: that is the end of the stream too
     out({'eof': True})
 
 
@@ -52,7 +55,10 @@ def main():
             conn.connect(command['connect'])
             threading.Thread(target=read_socket, args=(conn,), daemon=True).start()
         elif 'send' in command:
-            conn.sendall((json.dumps(command['send']) + '\n').encode())
+            try:
+                conn.sendall((json.dumps(command['send']) + '\n').encode())
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # the host has exited: read_socket reports the end, and this process must live to print it
         elif 'open' in command:
             name = command['open']
             client = agy_acp_host.HostClient(

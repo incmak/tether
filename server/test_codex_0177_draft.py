@@ -22,13 +22,13 @@ from test_codex_0177_frame import EMPTY_PROMPT, FakeTmux
 
 FIXTURES = Path(__file__).with_name('fixtures') / 'codex_0.177.3_draft'
 MESSAGES = json.loads((FIXTURES / 'messages.json').read_text(encoding='utf-8'))
-FRAMED = sorted(name for name in MESSAGES if name != 'scrolled-60')
+FRAMED = sorted(name for name in MESSAGES if not name.startswith('scrolled-'))
 CODEX = {'id': '%1', 'agent': 'codex', 'agent_version': '0.177.3'}
 PROMPT = '\x1b[1m\x1b[39m›\x1b[0m '
 
 
-def load(name):
-    return (FIXTURES / f'{name}.ansi').read_text(encoding='utf-8').rstrip('\n') + '\n'
+def load(name, folder=FIXTURES):
+    return (folder / f'{name}.ansi').read_text(encoding='utf-8').rstrip('\n') + '\n'
 
 
 def stripped(rows):
@@ -39,9 +39,9 @@ def width_of(name):
     return int(name.rsplit('-', 1)[1])
 
 
-def frame(name):
+def frame(name, folder=FIXTURES):
     """The styled lines of a capture and the indexes of its two composer rules."""
-    lines = load(name).split('\n')
+    lines = load(name, folder).split('\n')
     plain = [terminal_input.ANSI_SGR.sub('', line) for line in lines]
     top, bottom = [index for index, row in enumerate(plain) if row.startswith('─')][-2:]
     return lines, top, bottom
@@ -54,8 +54,8 @@ def with_rows(name, rows):
     return '\n'.join(lines[:top + 1] + drawn + lines[bottom:])
 
 
-def empty(name):
-    lines, top, bottom = frame(name)
+def empty(name, folder=FIXTURES):
+    lines, top, bottom = frame(name, folder)
     return '\n'.join(lines[:top + 1] + [EMPTY_PROMPT] + lines[bottom:])
 
 
@@ -101,6 +101,31 @@ class CodexWrappedDraftTest(unittest.TestCase):
         # A tail of another message does not pass.
         self.assertFalse(terminal_input._long_draft('codex', draft, message.replace('else.', 'else!')))
 
+    def test_reads_a_scrolled_draft_that_hides_one_row(self):
+        # B1426: the paragraphs need 25 rows and Codex shows 24. The minimum row count (24) does not prove the overflow;
+        # the exact rows do.
+        name = 'scrolled-paragraphs-120'
+        message = MESSAGES[name]
+        draft = terminal_input.prompt_draft(CODEX, FakeTmux(load(name), 120))
+        self.assertTrue(draft.scrolled)
+        self.assertEqual((len(codex_wrap.rows(message, 117)), len(draft)), (25, 24))
+        self.assertTrue(terminal_input._long_draft('codex', draft, message))
+        visible = '\n'.join(message.split('\n')[1:])
+        for case, other in {
+            'changed end': message.replace('End of the long', 'End of a long'),
+            'missing paragraph break': message.replace('\n\nEnd', '\nEnd'),
+            'no hidden row': 'this line.\n' + visible,
+        }.items():
+            with self.subTest(case):
+                self.assertFalse(terminal_input._long_draft('codex', draft, other))
+
+    def test_submit_refuses_a_changed_scrolled_paragraph(self):
+        name = 'scrolled-paragraphs-120'
+        run = Pane(empty(name), 120, load(name).replace('Third paragraph asks', 'Third paragraph begs', 1))
+        with self.assertRaises(terminal_input.DraftUnverified):
+            terminal_input.submit(CODEX, MESSAGES[name], run)
+        self.assertNotIn('Enter', run.keys)
+
     def test_submit_presses_enter_on_each_real_wrapped_draft(self):
         for name in FRAMED:
             run = Pane(empty(name), width_of(name), load(name))
@@ -140,13 +165,15 @@ class CodexWrappedDraftTest(unittest.TestCase):
     def test_submit_confirms_a_real_scrolled_draft_in_the_transcript(self):
         # Mak, 2026-12-04: a paste taller than the composer goes through after a verified empty box and a tail that
         # matches. Only a new transcript record of the exact message confirms it; without one, delivery is uncertain.
-        message = MESSAGES['scrolled-60']
         seed = (Path(__file__).with_name('tests') / 'fixtures' / 'started-codex.jsonl').read_text(encoding='utf-8')
         record = json.loads(seed.splitlines()[-1])
         clock = [1000.0]
         self.enterContext(own_time(terminal_input, monotonic=lambda: clock[0],
                                    sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds)))
-        for receipt in ('matches', 'differs', 'missing'):
+        cases = [(name, receipt) for name in ('scrolled-60', 'scrolled-paragraphs-120')
+                 for receipt in ('matches', 'differs', 'missing')]
+        for name, receipt in cases:
+            message = MESSAGES[name]
             folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
             transcript = folder / 'rollout.jsonl'
             transcript.write_text(seed, encoding='utf-8')
@@ -162,8 +189,8 @@ class CodexWrappedDraftTest(unittest.TestCase):
                             stream.write(json.dumps(dict(record, timestamp=stamp, payload=payload)) + '\n')
                     return super().__call__(command, **kwargs)
 
-            run = Sent(empty('scrolled-60'), 60, load('scrolled-60'))
-            with self.subTest(receipt):
+            run = Sent(empty(name), width_of(name), load(name))
+            with self.subTest(name, receipt=receipt):
                 if receipt == 'matches':
                     terminal_input.submit(entry, message, run)
                 else:
@@ -180,21 +207,13 @@ class CodexWrappedDraftTest(unittest.TestCase):
             terminal_input.submit(CODEX, MESSAGES['scrolled-60'], run)
         self.assertNotIn('Enter', run.keys)
 
-    def test_unchecked_version_still_refuses_a_wrapped_draft(self):
-        # A Codex version whose wrap code nobody checked has no wrap model (B1181): it refuses with no Enter.
-        name = 'canary-approve-yes-120'
-        run = Pane(empty(name), 120, load(name))
-        with self.assertRaises(terminal_input.DraftUnverified):
-            terminal_input.submit(dict(CODEX, agent_version='0.177.4'), MESSAGES[name], run)
-        self.assertNotIn('Enter', run.keys)
-
 
 STRIPPED = [chr(code) for code in range(0x110000) if unicodedata.category(chr(code)) == 'Cc' and chr(code) not in '\n\t']
 
 
 class ControlCharacterTest(unittest.TestCase):
     """Codex review r1 #1. Codex removes every control character but newline and tab from a paste (sanitize_user_text in
-    0.170.0, 0.172.0 and 0.177.3), and the wrap model draws none, so the rows cannot show that one is gone."""
+    0.170.0, 0.172.0, 0.177.3 and 0.180.0), and the wrap model draws none, so the rows cannot show that one is gone."""
 
     def setUp(self):
         self.enterContext(patch.object(terminal_input, 'verify'))

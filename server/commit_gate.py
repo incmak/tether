@@ -19,6 +19,8 @@ process identity before Git makes the commit. Review binding skips proven aborts
 rows. Only a confirmed landing can select a worktree. To confirm a landing, Git must show a commit-making
 reflog entry in that worktree and a commit that matches the row's tree, parents, message HMAC and recorded dates.
 The new commit must be HEAD now or be the old HEAD of a later entry.
+A post-commit and a post-merge hook log each commit that Git made: its worktree, tree and Git process. A row that
+matches such a record is a confirmed landing. It needs no reflog, which git gc can rewrite later (B1019).
 The hook checks ordinary amendments. Claude's PreToolUse check can defer to the hook.
 PostToolUse matches each hook row to one landed commit by worktree, tree, all parents, message HMAC and dates.
 A merge skip row can lack the author date. PostToolUse checks uncovered commits and skips new merges.
@@ -69,7 +71,7 @@ try:
     import paths
     import stamp
 except Exception:
-    if __name__ == '__main__' and sys.argv[1:2] == ['commit-msg']:
+    if __name__ == '__main__' and sys.argv[1:2] in (['commit-msg'], ['post-commit']):
         sys.exit(0)
     raise
 
@@ -98,6 +100,7 @@ PROJECT_ID = re.compile(r'[0-9a-f]{12}')
 SESSION = re.compile(r'[a-zA-Z0-9-]{1,80}')
 HOOK_MARK = '# tether-commit-gate-hook v1'
 CALL_MARK = '# tether-commit-gate-call v1'
+LANDING_HOOKS = ('post-commit', 'post-merge')  # B1019
 HOOK_MESSAGE_BYTES = 1_000_000
 FIXUP_PREFIXES = ('fixup! ', 'squash! ', 'amend! ')
 SCISSORS = re.compile(r'. -{24} >8 -{24}')
@@ -2540,6 +2543,21 @@ def _message_verdict(lines):
     return ('would_block', 'no-line') if stamp.message_status('\n'.join(lines)) == 'missing' else ('pass', '')
 
 
+def _git_process(ancestors):
+    """The pid and start time of the Git process that runs the hook, or {}."""
+    git = next((ancestor for ancestor in ancestors if os.path.basename(ancestor.comm) == 'git'), None)
+    if git is None:
+        return {}
+    if sys.platform.startswith('linux'):
+        try:
+            started = _linux_start_ticks(git.pid)[0]
+        except (OSError, ValueError, IndexError):
+            started = None
+    else:
+        started = _ps_git_started(git.pid, timeout=0.05)
+    return {} if started is None else {'git_pid': git.pid, 'git_started': started}
+
+
 def _final_verdict(path, cwd, git_dir):
     skip = None
     if (git_dir / 'MERGE_HEAD').exists():
@@ -2646,18 +2664,9 @@ def commit_msg(path, env=os.environ, cwd=None, now=None):
         if author_date := re.fullmatch(r'@(\d+ [+-]\d{4})', env.get('GIT_AUTHOR_DATE', '')):
             record['author_date'] = author_date[1]
         git_process = next((ancestor for ancestor in ancestors if os.path.basename(ancestor.comm) == 'git'), None)
-        if git_process is not None:
-            if git_process.started is not None:
-                record['started'] = math.floor(git_process.started) - 1  # Allow for clock tick rounding.
-            if sys.platform.startswith('linux'):
-                try:
-                    started = _linux_start_ticks(git_process.pid)[0]
-                except (OSError, ValueError, IndexError):
-                    started = None
-            else:
-                started = _ps_git_started(git_process.pid, timeout=0.05)
-            if started is not None:
-                record.update(git_pid=git_process.pid, git_started=started)
+        if git_process is not None and git_process.started is not None:
+            record['started'] = math.floor(git_process.started) - 1  # Allow for clock tick rounding.
+        record.update(_git_process(ancestors))
         if env.get('GIT_COMMITTER_DATE'):
             ident = _git(cwd, 'var', 'GIT_COMMITTER_IDENT', env=env)
             date = (re.search(r' (\d+ [+-]\d{4})\Z', ident.stdout.rstrip('\n'))
@@ -2707,8 +2716,44 @@ def commit_msg(path, env=os.environ, cwd=None, now=None):
     return 0, ''
 
 
+def post_commit(env=os.environ, cwd=None, now=None):
+    """B1019: record the commit Git just made. Git runs post-commit and post-merge only after HEAD moved, from the
+    process that ran commit-msg, so this row proves that the matching commit-msg attempt landed."""
+    now = time.time() if now is None else now
+    cwd = os.path.abspath(os.getcwd() if cwd is None else cwd)
+    ancestors = tuple(_ancestors())
+    pid, sure = _project_for_hook(cwd, env, ancestors)
+    if resolve(pid if sure else None)['mode'] == 'off':
+        return
+    git_process = _git_process(ancestors)
+    git_dir = _git_path(cwd, '--absolute-git-dir')
+    identity = _git_dir_identity(git_dir) if git_dir is not None else None
+    shown = _git(cwd, 'rev-parse', 'HEAD^{commit}', 'HEAD^{tree}')
+    if 'git_started' not in git_process or identity is None or shown is None or shown.returncode:
+        return
+    oids = shown.stdout.split()
+    if len(oids) == 2 and all(GIT_OID.fullmatch(oid) for oid in oids):
+        _log({'at': now, 'event': 'commit', 'via': 'post-commit', 'folder': cwd, 'git_dir': identity,
+              'commit': oids[0], 'tree': oids[1], **git_process})
+
+
+def landing_key(row):
+    """What a commit-msg row and its post-commit record share, or None when the row lacks it."""
+    identity, tree = git_dir_key(row.get('git_dir')), row.get('tree')
+    process = row.get('git_pid'), row.get('git_started')
+    if identity is None or not isinstance(tree, str) or any(type(value) not in (int, str) for value in process):
+        return None
+    return identity, *process, tree
+
+
+def contains(folder, oid, *, deadline):
+    """True when the HEAD of `folder` holds commit `oid`."""
+    shown = _git(folder, 'merge-base', '--is-ancestor', oid, 'HEAD', deadline=deadline)
+    return shown is not None and shown.returncode == 0
+
+
 def install_hook(repo, uninstall=False, gate=None, python=None, *, deadline=10):
-    """Install the hook in Git's metadata or an external hooks directory."""
+    """Install the hooks in Git's metadata or an external hooks directory."""
     if type(deadline) is not int or deadline <= 0:
         raise ValueError('Hook deadline must be a positive number of seconds.')
     tree = _tree(repo)
@@ -2721,33 +2766,79 @@ def install_hook(repo, uninstall=False, gate=None, python=None, *, deadline=10):
     hooks = hooks.resolve()
     if hooks.is_relative_to(Path(tree).resolve()) and not hooks.is_relative_to(common.resolve()):
         raise GateError(400, 'The hooks directory is inside the work tree. Choose a hooks directory outside it.')
-    hook = hooks / 'commit-msg'
     lock = hooks / '.tether-commit-msg.lock'
     gate = shlex.quote(str(Path(__file__).resolve() if gate is None else Path(gate).absolute()))
     python = shlex.quote(str(Path(sys.executable if python is None else python).absolute()))
     helper = shlex.quote(str(HERE / 'commit_msg_hook.sh'))
-    call = f'/bin/sh {helper} "$1"'
+    hooks.mkdir(parents=True, exist_ok=True)
+    try:
+        with _Lock(lock, HOOK_LOCK_SECONDS):
+            call = f'/bin/sh {helper} "$1"'
+            message = _place_hook(hooks / 'commit-msg', f'exec {call} {python} {gate} {deadline}', helper,
+                                  f'{call} || [ $? -ne 1 ] || exit 1', uninstall)
+            messages = [message]
+            for name in LANDING_HOOKS:
+                run = f"exec /bin/sh {helper} '' {python} {gate} {deadline} post-commit"
+                manual = f"/bin/sh {helper} '' '' '' '' post-commit || true"
+                try:
+                    messages.append(_place_hook(hooks / name, run, helper, manual, uninstall))
+                except GateError as exc:
+                    if uninstall:
+                        raise
+                    messages.append(str(exc))  # The commit-msg hook still works. Binding falls back to the reflog.
+            return '\n'.join(messages)
+    except TimeoutError:
+        raise GateError(400, f'Timed out waiting for {lock}.') from None
+
+
+def _place_hook(hook, run, helper, manual, uninstall):
+    """Write or remove one hook that Tether owns. Never replace another hook."""
+    name = hook.name
     refusal = (f'Tether cannot replace {hook}. Before the hook exits with status 0, add this line to your hook:\n'
-               f'{call} || [ $? -ne 1 ] || exit 1  {CALL_MARK}')
+               f'{manual}  {CALL_MARK}')
     script = f'''#!/bin/sh
 {HOOK_MARK}
 # Written by Tether (server/commit_gate.py install-hook).
 [ -f {helper} ] && [ -r {helper} ] || exit 0
-exec {call} {python} {gate} {deadline}
+{run}
 '''
-    hooks.mkdir(parents=True, exist_ok=True)
-    try:
-        with _Lock(lock, HOOK_LOCK_SECONDS):
-            exists = os.path.lexists(hook)
-            existing = _owned_hook(hook) if exists else None
-            ours = existing is not None
-            if uninstall:
-                if not ours:
-                    return 'No Tether commit-msg hook to uninstall.'
-                # Move the hook aside before the final check, so a hook placed without our lock is never deleted.
+    exists = os.path.lexists(hook)
+    existing = _owned_hook(hook) if exists else None
+    ours = existing is not None
+    if uninstall:
+        if not ours:
+            return f'No Tether {name} hook to uninstall.'
+        # Move the hook aside before the final check, so a hook placed without our lock is never deleted.
+        backup = hook.with_name(f'{hook.name}.tether-old.{os.getpid()}')
+        if os.path.lexists(backup):
+            raise GateError(400, f'Tether cannot uninstall {hook} while {backup} exists.')
+        os.rename(hook, backup)
+        if _owned_hook(backup) is None:
+            try:
+                os.link(backup, hook, follow_symlinks=False)
+            except OSError as exc:
+                raise GateError(400, f'Tether could not restore {hook}. The hook is at {backup}.') from exc
+            backup.unlink()
+            return f'No Tether {name} hook to uninstall.'
+        backup.unlink()
+        return f'Uninstalled the Tether {name} hook.'
+    if exists and not ours:
+        raise GateError(400, refusal)
+    if existing == script.encode() and os.access(hook, os.X_OK):
+        return f'The Tether {name} hook is already installed.'
+    with tempfile.NamedTemporaryFile(dir=hook.parent, prefix=f'.{name}.', mode='w', encoding='utf-8',
+                                     delete=False) as out:
+        temp = Path(out.name)
+        try:
+            out.write(script)
+            os.fchmod(out.fileno(), 0o755)
+            out.close()
+            backup = None
+            if ours:
                 backup = hook.with_name(f'{hook.name}.tether-old.{os.getpid()}')
                 if os.path.lexists(backup):
-                    raise GateError(400, f'Tether cannot uninstall {hook} while {backup} exists.')
+                    raise GateError(400, f'Tether cannot update {hook} while {backup} exists.')
+                # A commit between the rename and the link runs without the hook (fail-open).
                 os.rename(hook, backup)
                 if _owned_hook(backup) is None:
                     try:
@@ -2755,51 +2846,22 @@ exec {call} {python} {gate} {deadline}
                     except OSError as exc:
                         raise GateError(400, f'Tether could not restore {hook}. The hook is at {backup}.') from exc
                     backup.unlink()
-                    return 'No Tether commit-msg hook to uninstall.'
+                    raise GateError(400, refusal)
+            try:
+                os.link(temp, hook)
+            except FileExistsError:
+                if backup is not None:
+                    backup.unlink()
+                raise GateError(400, refusal) from None
+            except OSError as exc:
+                if backup is not None:
+                    raise GateError(400, f'Tether could not update {hook}. The hook is at {backup}.') from exc
+                raise
+            if backup is not None:
                 backup.unlink()
-                return 'Uninstalled the Tether commit-msg hook.'
-            if exists and not ours:
-                raise GateError(400, refusal)
-            if existing == script.encode() and os.access(hook, os.X_OK):
-                return 'The Tether commit-msg hook is already installed.'
-            with tempfile.NamedTemporaryFile(dir=hooks, prefix='.commit-msg.', mode='w', encoding='utf-8',
-                                             delete=False) as out:
-                temp = Path(out.name)
-                try:
-                    out.write(script)
-                    os.fchmod(out.fileno(), 0o755)
-                    out.close()
-                    backup = None
-                    if ours:
-                        backup = hook.with_name(f'{hook.name}.tether-old.{os.getpid()}')
-                        if os.path.lexists(backup):
-                            raise GateError(400, f'Tether cannot update {hook} while {backup} exists.')
-                        # A commit between the rename and the link runs without the hook (fail-open).
-                        os.rename(hook, backup)
-                        if _owned_hook(backup) is None:
-                            try:
-                                os.link(backup, hook, follow_symlinks=False)
-                            except OSError as exc:
-                                raise GateError(400, f'Tether could not restore {hook}. The hook is at {backup}.') from exc
-                            backup.unlink()
-                            raise GateError(400, refusal)
-                    try:
-                        os.link(temp, hook)
-                    except FileExistsError:
-                        if backup is not None:
-                            backup.unlink()
-                        raise GateError(400, refusal) from None
-                    except OSError as exc:
-                        if backup is not None:
-                            raise GateError(400, f'Tether could not update {hook}. The hook is at {backup}.') from exc
-                        raise
-                    if backup is not None:
-                        backup.unlink()
-                finally:
-                    temp.unlink(missing_ok=True)
-            return ('Updated' if ours else 'Installed') + ' the Tether commit-msg hook.'
-    except TimeoutError:
-        raise GateError(400, f'Timed out waiting for {lock}.') from None
+        finally:
+            temp.unlink(missing_ok=True)
+    return ('Updated' if ours else 'Installed') + f' the Tether {name} hook.'
 
 
 # ---- the numbers for Settings ----
@@ -2985,6 +3047,15 @@ def post(handler):
 
 
 def _main(args):
+    if args[:1] == ['post-commit']:
+        try:
+            if hasattr(signal, 'SIGALRM') and hasattr(signal, 'alarm'):
+                signal.signal(signal.SIGALRM, lambda *a: os._exit(0))
+                signal.alarm(CLI_SECONDS)
+            post_commit()
+        except Exception:
+            pass
+        return 0
     if args[:1] == ['commit-msg']:
         try:
             if hasattr(signal, 'SIGALRM') and hasattr(signal, 'alarm'):

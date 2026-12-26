@@ -8,14 +8,17 @@ import type { Anchor } from './hooks'
 import { TabAdvisor } from './ClaudeAdvisor'
 import { GlobalCodexLevel } from './CodexLevel'
 import { SkeletonRows, Spinner } from './Skeleton'
-import { cachedFor, effortIn, find, markCurrent, modelCacheKey, splitLabel, store } from './modelOptions'
+import { cachedFor, effortIn, expired, find, markCurrent, modelCacheKey, readsTerminal, splitLabel, store } from './modelOptions'
+import { ageText } from './usage'
 import './ModelPicker.css'
 
 const title = (level: string) => level[0].toUpperCase() + level.slice(1)
+// A read or a switch waits until the server ends its other terminal work, so it can take longer than 10 s.
+const TERMINAL_WAIT = 30_000
 // Codex puts these two behind its own warning: they use the plan's limits faster.
 const costly = new Set(['max', 'ultra'])
 
-type Busy = { kind: 'model' | 'effort'; value: string }
+type Busy = { kind: 'model' | 'effort'; value: string } | { kind: 'ultracode'; value: boolean }
 /** A popover or sheet that a composer pill opens. `titleId` names the sheet's heading (default: the model picker's). */
 export type Frame = { className: string; label: string; titleId?: string; busy?: boolean; onClose: () => void; onKeyDown?: (event: React.KeyboardEvent<HTMLElement>) => void; children: ReactNode }
 
@@ -23,14 +26,17 @@ export type Frame = { className: string; label: string; titleId?: string; busy?:
  * Model and effort for one tab. A popover above the composer pill on a wide screen, a bottom sheet on a phone.
  * Choosing a model or an effort level applies it at once; the terminal switch takes about a second.
  */
-export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, currentEffort, advisor, onClose, onApplied, onContinue }: {
+export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, currentEffort, advisor, working, onClose, onApplied, onContinue }: {
   api: Api; pane: Pane; thread: string | null; holdEpoch?: string; at?: Anchor; currentLabel?: string; currentEffort?: string; advisor?: Footer['advisor']
+  working?: boolean  // the agent is in a turn: the menu shows everything, but the server refuses each change
   onClose: () => void; onApplied: (message: string, shown: boolean, wrap: boolean) => void; onContinue?: () => void
 }) {
-  const cacheScope = modelCacheKey(pane, thread)
-  const [data, setData] = useState<ModelOptions | null>(() => cachedFor(cacheScope, currentLabel, currentEffort))
+  const cacheScope = modelCacheKey(pane, thread), terminal = readsTerminal(pane)
+  const [saved] = useState(() => cachedFor(cacheScope, currentLabel, currentEffort))
+  const [data, setData] = useState<ModelOptions | null>(saved?.options ?? null)
+  const readAt = useRef(saved?.at ?? 0)
   const [optionsEpoch, setOptionsEpoch] = useState(holdEpoch)
-  const [loading, setLoading] = useState(!data)
+  const [loading, setLoading] = useState(!terminal || !saved || expired(saved.at))
   const [busy, setBusy] = useState<Busy | null>(null)
   const [note, setNote] = useState<{ text: string; error?: boolean } | null>(null)
   const [view, setView] = useState<'model' | 'codex'>('model')
@@ -50,25 +56,41 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
     setData(list => list && markCurrent(list, currentLabel, currentEffort))
   }
 
+  const hasList = useRef(!!data)
+  useEffect(() => { hasList.current = !!data }, [data])
   const reread = useRef<string | undefined>(undefined)
-  const load = useCallback(() => {
-    const started = { label: footer.current.currentLabel, effort: footer.current.currentEffort }
-    api<ModelOptions>('model-options', { session: pane.id, thread, holdEpoch }).then(result => {
+  const changes = useRef(0)
+  const load = useCallback((refresh = false) => {
+    const before = changes.current, started = { label: footer.current.currentLabel, effort: footer.current.currentEffort }
+    reread.current = started.label
+    api<ModelOptions>('model-options', { session: pane.id, thread, holdEpoch, refresh }, undefined, undefined, TERMINAL_WAIT).then(result => {
+      if (!result.models.length) throw new Error('The agent sent an empty model list.')
+      store(cacheScope, result, Date.now())  // also after the menu closed, for the next time
+      return result
+    }).then(result => {
       if (!live.current) return
-      store(cacheScope, result)
+      readAt.current = Date.now()
       reread.current = footer.current.currentLabel  // this read already looked for the live model
+      // A switch finished during this read: the read can still name the old model.
+      if (changes.current !== before) { setLoading(false); return }
       setOptionsEpoch(holdEpoch)
       const moved = footer.current.currentLabel !== started.label || footer.current.currentEffort !== started.effort
       const hasCurrent = result.models.some(item => item.current)
-      // Freshly fetched live ACP options win over any pre-fetch label; non-ACP only receives live status-line labels.
-      const next = pane.agent_channel === 'acp' && !moved && hasCurrent
+      // The server knows the live model by its id, so its mark wins over the footer's label. The terminal list does not.
+      const next = !terminal && !moved && hasCurrent
         ? result
         : markCurrent(result, footer.current.currentLabel, footer.current.currentEffort)
       setData(next); setLoading(false)
-    }, failure => { if (live.current) { setNote({ text: errorText(failure), error: true }); setLoading(false) } })
-  }, [api, pane.id, pane.agent_channel, cacheScope, thread, holdEpoch])
-  const refresh = () => { setLoading(true); setNote(null); load() }
-  useEffect(() => { if (!data || pane.agent_channel === 'acp') load() }, [])  // eslint-disable-line react-hooks/exhaustive-deps -- first open only
+    }, failure => {
+      if (!live.current) return
+      const text = errorText(failure), age = readAt.current ? `is from ${ageText((Date.now() - readAt.current) / 1000)}` : 'can be out of date'
+      // The list on screen still works: the server checks the row before it switches.
+      setNote(old => old ?? (hasList.current ? { text: `Could not read the list again. ${text} This list ${age}.` } : { text, error: true }))
+      setLoading(false)
+    })
+  }, [api, pane.id, terminal, cacheScope, thread, holdEpoch])
+  const refresh = () => { setLoading(true); setNote(null); load(true) }
+  useEffect(() => { if (loading) load() }, [])  // eslint-disable-line react-hooks/exhaustive-deps -- first open only
   // The live model left the list (changed in the terminal): read the list once more for that model.
   useEffect(() => {
     if (!data || loading || busy || !currentLabel || find(data, currentLabel) || reread.current === currentLabel) return
@@ -77,28 +99,48 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
   }, [data, loading, busy, currentLabel, load])
 
   const current = data?.models.find(item => item.current)
-  const showEffort = !!data && data.efforts.length > 0 && current?.effort !== false
-  const locked = !!busy || loading
+  const offered = current?.efforts ?? data?.efforts ?? []
+  // Codex can run at Max or Ultra, which Tether does not offer: show the level that is on.
+  const levels = pane.agent === 'codex' && offered.length && data?.current_effort && costly.has(data.current_effort) && !offered.includes(data.current_effort) ? [...offered, data.current_effort] : offered
+  const showEffort = levels.length > 0 && current?.effort !== false
+  // The saved list never has the Ultracode state. Keep its place during the read, so no row moves under the pointer.
+  const ultracode = data?.ultracode ?? (pane.agent === 'claude' && loading && levels.includes('xhigh') ? { supported: true, state: null, reason: 'Reading…' } : undefined)
+  const locked = !!busy || !!working  // not during a read: the server does one after the other
 
   async function apply(next: Busy) {
     if (!data || locked) return
+    if (next.kind === 'ultracode') {
+      await change(next, { ultracode: next.value }, () => setData(old => old && { ...old, ultracode: { supported: true, state: next.value } }))
+      return
+    }
     const model = next.kind === 'model' ? next.value : current?.id
     // Row ids are positions in the agent's list, which change between versions. The label lets the server refuse
     // when the row at that id is now another model.
-    const label = data.models.find(item => item.id === model)?.label
-    if (!model || !label) { setNote({ text: 'Could not tell which model is current. Refresh the list, then try again.', error: true }); return }
+    const row = data.models.find(item => item.id === model), label = row?.label
+    if (!model || !row || !label) { setNote({ text: 'Could not tell which model is current. Refresh the list, then try again.', error: true }); return }
+    // active: an effort pick keeps the current model. The server refuses when that row is no longer current.
+    await change(next, { model, label, active: next.kind === 'effort', effort: next.kind === 'effort' ? next.value : null }, message => {
+      const efforts = row.efforts ?? data.efforts
+      const effort = effortIn(message, efforts) ?? (next.kind === 'effort' ? next.value : data.current_effort)
+      // A read behind the menu can have brought a newer list during the switch.
+      const updated = markCurrent(cachedFor(cacheScope)?.options ?? data, label, effort ?? undefined)
+      store(cacheScope, updated, readAt.current)
+      setData({ ...updated, ultracode: pane.agent !== 'claude' ? undefined : { supported: row.effort !== false && efforts.includes('xhigh'), state: null, reason: 'Not known after this change. Refresh to check.' } })
+    })
+  }
+
+  async function change(next: Busy, body: object, done: (message: string) => void) {
     setBusy(next); setNote(null)
     try {
-      // active: an effort pick keeps the current model. The server refuses when that row is no longer current.
-      const result = await api<{ message?: string; note?: string }>('model', { session: pane.id, thread, holdEpoch: optionsEpoch, model, label, active: next.kind === 'effort', effort: next.kind === 'effort' ? next.value : null })
+      // Only the terminal list is tied to the screen it was read from. The other rows are checked by name.
+      const result = await api<{ message?: string; note?: string }>('model', { session: pane.id, thread, holdEpoch: terminal ? optionsEpoch : holdEpoch, ...body }, undefined, undefined, TERMINAL_WAIT)
       const message = result.message || 'Model changed.'
       const feedback = result.note ? `${message} · ${result.note}` : message
+      changes.current++
       // Open: the note shows the result. Closed during the switch: the caller shows a toast.
       onApplied(feedback, live.current, !!result.note)
       if (!live.current) return
-      const effort = effortIn(message, data.efforts) ?? (next.kind === 'effort' ? next.value : data.current_effort)
-      const updated = { ...data, current_effort: effort, models: data.models.map(item => ({ ...item, current: item.id === model })) }
-      setData(updated); store(cacheScope, updated)
+      done(message)
       setNote({ text: feedback })
     } catch (failure) {
       if (live.current) setNote({ text: errorText(failure), error: true })
@@ -121,7 +163,10 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
     items[index < 0 ? (step === 1 ? 0 : items.length - 1) : (index + step) % items.length].focus()
   }
 
-  const blocked = busy ? 'Wait for the switch to finish.' : undefined
+  const blocked = busy ? 'Wait for the switch to finish.' : working ? 'You can change this when the turn ends.' : undefined
+  const shown = busy ? { text: busy.kind === 'ultracode' ? `Turning Ultracode ${busy.value ? 'on' : 'off'} in the terminal…` : `Switching ${busy.kind} in the terminal…` }
+    : working && data ? { ...note, text: `${note ? `${note.text} ` : ''}You can change this when the turn ends.` }
+      : note ?? { text: data ? (pane.agent === 'antigravity' ? 'Applies when you choose. Also changes your default.' : 'Applies to this session only.') : '' }
   const Shell = at ? PopoverFrame : SheetFrame
   const frame = { className: ['model-pop', view === 'codex' && 'model-pop-wide'].filter(Boolean).join(' '), label: view === 'codex' ? 'Codex helper' : 'Model', onClose, onKeyDown }
   if (view === 'codex') return <Shell {...frame} at={at}>
@@ -132,16 +177,16 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
     </div>
     <div className="model-pop-codex"><GlobalCodexLevel api={api} /></div>
   </Shell>
-  return <Shell {...frame} at={at} busy={locked}>
+  return <Shell {...frame} at={at} busy={!!busy || (loading && !data)}>
     <div className="model-pop-head">
       <h2 id="model-pop-title">Model</h2>
-      <button type="button" className="icon-button model-pop-refresh" aria-label="Refresh model list" title="Read the list again from the terminal" disabled={locked} onClick={refresh}>
+      <button type="button" className="icon-button model-pop-refresh" aria-label="Refresh model list" title={terminal ? 'Read the list again from the terminal' : 'Read the list again'} disabled={!!busy || loading || (working && terminal)} onClick={refresh}>
         <RotateCw size={15} className={loading ? 'spinning' : undefined} />
       </button>
       {!at && <button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X /></button>}
     </div>
 
-    {!data && loading && <SkeletonRows count={4} icon={false} meta={false} label="Reading the model list from the terminal…" className="model-pop-skeleton" />}
+    {!data && loading && <SkeletonRows count={4} icon={false} meta={false} label={terminal ? 'Reading the model list from the terminal…' : 'Reading the model list…'} className="model-pop-skeleton" />}
 
     {data && <div className="action-list model-rows" role="group" aria-label="Model">
       {data.models.map(item => {
@@ -157,8 +202,8 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
     {showEffort && <div className="model-effort">
       <div className="model-effort-label" id="model-effort-label">Effort</div>
       <div className="model-effort-track" role="group" aria-labelledby="model-effort-label">
-        {data.efforts.map(level => {
-          const on = level === data.current_effort, pending = busy?.kind === 'effort' && busy.value === level
+        {levels.map(level => {
+          const on = level === data?.current_effort, pending = busy?.kind === 'effort' && busy.value === level
           return <button key={level} type="button" aria-pressed={on} aria-disabled={locked || undefined} title={blocked ?? (pane.agent === 'codex' && costly.has(level) ? 'Uses usage limits faster' : undefined)} className={pending ? 'pending' : undefined}
             onClick={() => { if (!on) void apply({ kind: 'effort', value: level }) }}>
             {pending ? <Spinner size={13} /> : null}{title(level)}
@@ -167,9 +212,21 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
       </div>
     </div>}
 
-    <p className={note?.error ? 'model-pop-note error' : 'model-pop-note'} role={note?.error ? 'alert' : 'status'}>
-      {busy ? `Switching ${busy.kind === 'model' ? 'model' : 'effort'} in the terminal…` : note?.text ?? (data ? (pane.agent === 'antigravity' ? 'Applies when you choose.' : 'Applies to this session only.') : '')}
-    </p>
+    {ultracode?.supported && <><div className="model-effort">
+      <div className="model-effort-label" id="model-ultracode-label">Ultracode</div>
+      <div className="model-effort-track" role="group" aria-labelledby="model-ultracode-label" aria-describedby="model-ultracode-note">
+        {[true, false].map(on => {
+          const pressed = ultracode.state === on, pending = busy?.kind === 'ultracode' && busy.value === on
+          return <button key={String(on)} type="button" aria-pressed={ultracode.state == null ? undefined : pressed} aria-disabled={locked || undefined} title={blocked} className={pending ? 'pending' : undefined}
+            onClick={() => { if (!pressed) void apply({ kind: 'ultracode', value: on }) }}>
+            {pending ? <Spinner size={13} /> : null}{on ? 'On' : 'Off'}
+          </button>
+        })}
+      </div>
+    </div>
+    <p className="model-pop-note" id="model-ultracode-note">{ultracode.reason ? `${ultracode.reason} ` : ''}Uses many more tokens.</p></>}
+
+    <p className={shown.error ? 'model-pop-note error' : 'model-pop-note'} role={shown.error ? 'alert' : 'status'}>{shown.text}</p>
 
     {pane.agent === 'claude' && advisor ? <div className="model-pop-advisor"><TabAdvisor advisor={advisor} /></div> : null}
 

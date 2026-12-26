@@ -1887,6 +1887,45 @@ class LaunchRouteWiringTests(AgySessionTrustCase):
                 return argv[-1]
         raise AssertionError('No tmux send-keys -l launch command recorded')
 
+    def test_start_in_an_existing_worktree_of_a_trusted_repo_trusts_that_worktree_only(self):
+        """B1539: a reviewer that starts in an existing worktree meets no trust prompt. Any other folder keeps it."""
+        before = json.dumps({'trustedWorkspaces': [str(self.repo)]}) + '\n'
+        self.write_settings(before)
+        made = self.make_wt('feature/existing')
+        path = made['path']
+        made.close()
+        subfolder = Path(path) / 'src'
+        subfolder.mkdir()
+        linked = self.root / 'linked'
+        linked.symlink_to(path)
+        copied = self.root / 'apps' / 'copied'  # names the worktree's Git data, but Git does not name this folder
+        copied.mkdir()
+        (copied / '.git').write_text((Path(path) / '.git').read_text())
+        entry = {'id': '%1', 'agent': 'antigravity', 'thread': '11111111-1111-1111-1111-111111111111',
+                 'writable': True, 'tmux_session': '$1', 'pane_name': 'Main'}
+
+        def started(folder):
+            run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
+            with mock.patch.object(delegate, '_launch_credential', return_value=None), \
+                    mock.patch.object(delegate, '_check_launch_model'), \
+                    mock.patch.object(delegate, 'new_window_after', return_value='%2'), \
+                    mock.patch.object(antigravity_provider, 'sandbox_status',
+                                      return_value={'available': True, 'mode': 'auto', 'reason': None}):
+                delegate.start(entry, {'agent': 'antigravity', 'message': 'go'}, str(self.repo), run=run, cwd=str(folder))
+            settings, = _parse_single_settings(self._sent_command(run))
+            return settings.get('trustedWorkspaces')
+
+        open_files = len(os.listdir('/proc/self/fd')) if os.path.isdir('/proc/self/fd') else None
+        self.assertEqual(started(path), [str(Path(path).resolve())])
+        for folder in (self.repo, subfolder, linked, copied, self.root):
+            with self.subTest(folder=folder.name):
+                self.assertIsNone(started(folder))
+        if open_files is not None:
+            self.assertEqual(len(os.listdir('/proc/self/fd')), open_files)
+        self.assertEqual(self.settings.read_text(), before)
+        self.write_settings({'trustedWorkspaces': []})
+        self.assertIsNone(started(path))
+
     def test_agent_tabs_passes_session_trust_for_trusted_repo_only_and_never_writes_settings(self):
         before = json.dumps({'trustedWorkspaces': [str(self.repo)]}, indent=2) + '\n'
         self.write_settings(before)
@@ -1906,6 +1945,7 @@ class LaunchRouteWiringTests(AgySessionTrustCase):
 
         with mock.patch.object(agent_tabs.delegate, 'validate', return_value=caller), \
                 mock.patch.object(agent_tabs, '_start_group') as start_group, \
+                mock.patch.object(agent_tabs, '_start_problem', return_value=None), \
                 mock.patch.object(agent_tabs.audit, 'record'), \
                 mock.patch.object(agent_tabs.undo, 'record_tab_start'), \
                 mock.patch.object(agent_tabs.antigravity_accounts, 'mismatch_warning', return_value=None), \
@@ -1969,6 +2009,7 @@ class LaunchRouteWiringTests(AgySessionTrustCase):
         with mock.patch.object(antigravity_trust, '_verified_agy_executable', return_value=(verified_bin, '1.5.30')), \
                 mock.patch.object(agent_tabs.delegate, 'validate', return_value=caller), \
                 mock.patch.object(agent_tabs, '_start_group') as start_group, \
+                mock.patch.object(agent_tabs, '_start_problem', return_value=None), \
                 mock.patch.object(agent_tabs.audit, 'record'), \
                 mock.patch.object(agent_tabs.undo, 'record_tab_start'), \
                 mock.patch.object(agent_tabs.antigravity_accounts, 'mismatch_warning', return_value=None), \

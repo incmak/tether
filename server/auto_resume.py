@@ -27,6 +27,7 @@ import threading
 import time
 import uuid
 
+import damaged_file
 import groups
 import history
 import pane_transition
@@ -154,10 +155,18 @@ def _write(saved):
 
 def _edit(change):
     with _lock:
-        saved = _read()
+        damaged = None
+        try:
+            saved = _read(strict=True)
+        except ValueError as exc:
+            if isinstance(exc.__cause__, OSError):
+                raise exc.__cause__  # the saved tabs may be fine: do not replace what could not be read
+            saved, damaged = _empty(), exc.__cause__ or exc
         before = json.dumps(saved, sort_keys=True)
         result = change(saved)
         if json.dumps(saved, sort_keys=True) != before:
+            if damaged:
+                damaged_file.keep(_path(), damaged)
             _write(saved)
         return result
 
@@ -255,12 +264,15 @@ def _bound(run, server):
     if not (isinstance(server, str) and re.fullmatch(r'\d+:\d+', server)):
         raise ValueError('A tmux server id is needed.')
 
-    def bound(argv, *, check=False, timeout=5, **_):
+    def bound(argv, *, check=False, timeout=5, input=None, **_):
         if not argv or argv[0] != paths.TMUX:
             raise ValueError('Only tmux commands can be bound to a tmux server.')
         commands = ' '.join(map(_quote, argv[1:])) + ' ; display-message -p ' + _DONE
+        kwargs = dict(capture_output=True, text=True, timeout=timeout)
+        if input is not None:
+            kwargs['input'] = input
         result = run([paths.TMUX, 'if-shell', '-F', '#{==:#{pid}:#{start_time},' + server + '}', commands,
-                      'display-message -p ' + _OTHER], capture_output=True, text=True, timeout=timeout)
+                      'display-message -p ' + _OTHER], **kwargs)
         output, done = result.stdout, _DONE + '\n'
         if result.returncode == 0:
             if output == _OTHER + '\n':
@@ -417,19 +429,36 @@ def _new_session(tab, run, server, *, cwd=None, command=()):
     if not valid_name(tab['session']):
         raise ValueError(NAME_HELP)
     cwd = tab['folder'] if cwd is None else cwd
+    import browser_cdp
+    proxy = browser_cdp.active_proxy()
+    env_values = proxy.live_env() if proxy is not None else {}
+    use_stdin = bool(env_values) and not any('\r' in s or '\x00' in s for s in (os.fspath(cwd), *(os.fspath(c) for c in command)))
     if server is None:
-        result = run([*paths.tmux_new_session(), 'new-session', '-d', '-s', tab['session'], '-c', cwd,
-                      '-P', '-F', '#{pane_id}\t#{pid}:#{start_time}', *command],
-                     capture_output=True, text=True, timeout=5)
+        if use_stdin:
+            script = browser_cdp.new_session_script(
+                tab['session'], cwd, '#{pane_id}\t#{pid}:#{start_time}', env_values=env_values, command=command)
+            result = run([*paths.tmux_new_session(), 'start-server', ';', 'source-file', '-'],
+                         input=script, capture_output=True, text=True, timeout=5)
+        else:
+            result = run([*paths.tmux_new_session(), 'new-session', '-d', '-s', tab['session'], '-c', cwd,
+                          '-P', '-F', '#{pane_id}\t#{pid}:#{start_time}', *command],
+                         capture_output=True, text=True, timeout=5)
     else:
-        result = _tmux(_bound(run, server), 'new-session', '-d', '-s', tab['session'], '-c', cwd,
-                       '-P', '-F', '#{pane_id}\t' + server, *command)
+        if use_stdin:
+            script = browser_cdp.new_session_script(
+                tab['session'], cwd, '#{pane_id}\t' + server, env_values=env_values, command=command)
+            result = _bound(run, server)([paths.TMUX, 'source-file', '-'], input=script, timeout=5)
+        else:
+            result = _tmux(_bound(run, server), 'new-session', '-d', '-s', tab['session'], '-c', cwd,
+                           '-P', '-F', '#{pane_id}\t' + server, *command)
     if result.returncode:
         raise RuntimeError('A session with that name already exists.' if 'duplicate session' in result.stderr
                            else 'Could not create the tmux session.')
     fields = result.stdout.strip().split('\t')
     if len(fields) != 2 or not re.fullmatch(r'%\d+', fields[0]) or not re.fullmatch(r'\d+:\d+', fields[1]):
         raise RuntimeError('Session creation could not be confirmed. Refresh the tabs before retrying.')
+    if proxy is not None:
+        proxy.sync_session(fields[0], run=_bound(run, fields[1]) if server is not None else run, mark=True)
     return fields[0], fields[1]
 
 
@@ -1090,7 +1119,10 @@ def overlay(entry, status):
             current = saved['tabs'].get(tab['thread'])
             if current and current['offset'] == tab['offset']:
                 current['stopped'] = False
-        _edit(clear)
+        try:
+            _edit(clear)
+        except OSError:
+            pass  # not saved: the next read tries again, and this status is right either way
         return status
     if status.get('state') in ('Approval', 'Input needed'):
         return status

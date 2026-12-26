@@ -89,6 +89,8 @@ def session_project(session_id, run=subprocess.run, *, create=True):
         set_ = run([paths.TMUX, 'set-option', '-t', session_id, '@project', pid], capture_output=True, text=True, timeout=5)
         if set_.returncode:
             raise ProjectError(500, set_.stderr.strip() or 'Could not give the session a project.')
+        import browser_cdp
+        browser_cdp.sync_session(session_id, run=run, mark=True)
     return pid, fields[1]
 
 
@@ -548,6 +550,13 @@ def notes(pid, *, repository=None):
     return sorted(found, key=lambda item: -item['mtime'])
 
 
+def has_notes(pid):
+    """Whether notes(pid) would list anything, without reading a note. Every sidebar poll asks (B1735)."""
+    folder = bundle(pid) / 'notes'
+    return folder.is_dir() and any(NOTE.fullmatch(entry.name) and not entry.is_symlink() and entry.is_file()
+                                   for entry in folder.iterdir())
+
+
 def _note_lock_path(pid):
     return bundle(pid).parent / '.note-locks' / pid
 
@@ -853,7 +862,7 @@ def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=
                  'not from memory, a title or a pane id. If none prints, describe the tab.\n')
     fixed.append('\n## Claims of absence\nRead the exact version’s source, official docs or config before you say something is absent, cannot work or has no fix. '
                  'A failed search for guessed names or a page that did not load is not evidence of absence. '
-                 'If you skipped the primary source, write "not checked" and name what you skipped. Keep looking if the answer affects what the user does.\n')
+                 'If you skipped the primary source, add a "Not checked:" line that names it. Keep looking if the answer affects what the user does.\n')
     fixed.append('\n## Watchers\nFor messages, CI, logs over 30 min, run `tether watch add --name N --cmd \'SCRIPT\'` (see `--help`). '
                  'It wakes this tab only on events. Monitor: under 30 min. CronCreate: schedules only, never to poll.\n'
                  'Standing project/stack outcomes: `tether outcome --help` (list, show, add, attach, report).\n')
@@ -893,6 +902,7 @@ def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=
              'only if the user names them.\n'
              f'- Reminders ("remind me", "follow up on <day>"): `{reminder} add "text" --at "YYYY-MM-DD HH:MM"` (Tether time zone).\n'
              '- Times like `in 2h` and `tomorrow 10:00` also work. Use `list`, `done R3`, `snooze R3 --until "in 2h"`, or `--help` for repeats.\n'
+             f'- A message, watch alert or review request did not reach a tab: `{paths.agent_cli("agent_send_log_cli.py")} --pane %N` shows why.\n'
              '- `tether tools` lists all Tether agent commands.\n')
     waiting = []
     if backlog_project is not None:
@@ -922,7 +932,7 @@ def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=
         if shown_items:
             def log_shared(p=pid, a=agent, items=shown_items, size=len(shared_text), s=session, pn=pane):
                 import lessons  # lessons imports this module
-                lessons.record_exposure(p, a, items, size, session=s, pane=pn)
+                return lessons.record_exposure(p, a, items, size, session=s, pane=pn)
             if on_shared is not None:
                 on_shared(log_shared)
             else:
@@ -948,7 +958,7 @@ def has_context(pid, home=None):
     """True when the person gave agents in the session something: instructions, a pin, a note or an outcome.
     The Notes part that every project sends does not count."""
     _, instructions_text, pinned = _settings_snapshot(pid, home)
-    return bool(instructions_text.strip() or pinned or notes(pid) or outcomes.for_project(pid))
+    return bool(instructions_text.strip() or pinned or has_notes(pid) or outcomes.for_project(pid))
 
 
 def started_project(started):
@@ -987,7 +997,7 @@ def marks(run=subprocess.run, home=None):
         if session_id not in out:
             try:  # One project's unreadable folder must not hide the marks of every other session (B741).
                 data, instructions_text, pinned = _settings_snapshot(pid, home)
-                context = bool(instructions_text.strip() or pinned or notes(pid) or outcomes.for_project(pid))
+                context = bool(instructions_text.strip() or pinned or has_notes(pid) or outcomes.for_project(pid))
             except (OSError, ProjectError):
                 failed.add(session_id)
                 continue

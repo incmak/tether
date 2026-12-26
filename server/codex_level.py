@@ -3,6 +3,8 @@
 
   paths.CONFIG/codex-level              the global level: one digit, 0-5. Missing or bad: 0.
   paths.CONFIG/codex-run.json           how Claude runs Codex: {"model": "auto"|slug, "effort": "auto"|level, "fast": bool}.
+  paths.CONFIG/roles.json               roles.lane names the lane's agent (roles.py writes it): Codex, or Antigravity in a
+                                          visible helper tab. The level is the same number for both.
   paths.TETHER/projects/<id>/codex-level  a project override: {"override": true, "level": 3}. With "override": false
                                           the project keeps its level but uses the global one.
 
@@ -141,7 +143,69 @@ def resolve(pid=None):
     return {'level': base, 'source': 'global', 'global': base, 'project': project}
 
 
-def rules(resolved):
+# ---- the lane's agent ----
+
+def lane():
+    """The implementer lane's stored choice: {'agent', 'model', 'effort', 'fast'}, plus 'launch' for Antigravity (the
+    model ID a start passes, or None). Codex keeps its options in codex-run.json. A bad file means Codex."""
+    try:
+        stored = json.loads((paths.CONFIG / 'roles.json').read_text(encoding='utf-8', errors='replace'))['roles']['lane']
+    except (OSError, ValueError, KeyError, TypeError):
+        stored = None
+    if not isinstance(stored, dict) or stored.get('agent') != 'antigravity':
+        return {'agent': 'codex', **read_run()}
+
+    def slug(key, default):
+        value = stored.get(key)
+        return value if isinstance(value, str) and SLUG.fullmatch(value) else default
+    effort = stored.get('effort')
+    return {'agent': 'antigravity', 'model': slug('model', 'auto'), 'launch': slug('launch', None),
+            'effort': effort if effort in EFFORTS else 'auto', 'fast': False}
+
+
+def label(level):
+    """The level as rules name it: "Codex level 3 (Split)"."""
+    if lane()['agent'] == 'antigravity':
+        return f'Implementer lane level {level} ({_agy(LEVELS[level][0])}), with Antigravity'
+    return f'Codex level {level} ({LEVELS[level][0]})'
+
+
+def _agy(text):
+    return text.replace('a Codex', 'an Antigravity').replace('Codex', 'Antigravity')
+
+
+def _agy_rules(resolved, choice, agent):
+    """The same levels with Antigravity. It has no safe headless mode, so each task runs in a visible helper tab."""
+    level = resolved['level']
+    where = 'for this project' if resolved['source'] == 'project' else 'for all projects'
+    lines = [f'Implementer lane level {level} of {len(LEVELS) - 1} ({_agy(LEVELS[level][0])}), with Antigravity, '
+             f'set by the user {where}.']
+    if agent == 'antigravity':
+        # Each helper tab gets these rules too: without this line it would start helpers of its own, without end.
+        return '\n'.join([*lines, 'You are the lane agent. Do your task yourself. Do not start other Antigravity tabs for it.'])
+    lines.append(_agy(RULES[level]))
+    lines.append('This is about handing over work. Reviewer and advisor tabs keep their own settings. Do not hand work to '
+                 'Codex unless the user asks.')
+    if level:
+        if level != EVERYTHING:
+            lines.append(_agy(UI_RULE))
+        cli = paths.agent_cli('agent_tab_cli.py')
+        option = (f' --model {choice["launch"]}' if choice['launch'] else
+                  f' --effort {choice["effort"]}' if choice['effort'] != 'auto' else '')
+        lines += [
+            f'Run Antigravity in a helper tab: `{cli} start --agent antigravity --signin google{option} --name "TWO WORDS" '
+            '"SPEC"`, as its own command. Add `--worktree BRANCH` when it changes code. Do not run `agy -p`.',
+            f'Then run `{cli} wait --pane %N`. Use `send --pane %N "text"` to steer it and `close --pane %N` when its work '
+            'is done and checked.',
+            _agy(COMMON[1]), COMMON[2]]
+    return '\n'.join(lines)
+
+
+def rules(resolved, agent='claude'):
+    """The active level's rules for a session of this agent."""
+    choice = lane()
+    if choice['agent'] == 'antigravity':
+        return _agy_rules(resolved, choice, agent)
     level = resolved['level']
     where = 'for this project' if resolved['source'] == 'project' else 'for all projects'
     head = f'Codex level {level} of {len(LEVELS) - 1} ({LEVELS[level][0]}), set by the user {where}.'
@@ -245,7 +309,7 @@ def hook_project(cwd, env=os.environ, tmux=_tmux):
     return found.pop() if len(found) == 1 else None
 
 
-def hook_text(data, env=os.environ, tmux=None, *, defer=None):
+def hook_text(data, env=os.environ, tmux=None, *, agent='claude', defer=None):
     """The prompt-context text for one UserPromptSubmit / PreInvocation input."""
     tmux = _tmux if tmux is None else tmux
     cwd = data.get('cwd') if isinstance(data, dict) else None
@@ -253,7 +317,7 @@ def hook_text(data, env=os.environ, tmux=None, *, defer=None):
         pid = hook_project(cwd, env, tmux)
     except (OSError, subprocess.SubprocessError):
         pid = None
-    text = rules(resolve(pid))
+    text = rules(resolve(pid), agent)
     return prompt_context.once(data, 'codex-level', text, defer=defer)
 
 
@@ -328,13 +392,55 @@ def processes(proc=Path('/proc')):
     out = {}
     for pid in procinfo.pids(proc):
         try:
-            stat = procinfo.read_text(proc / str(pid) / 'stat')
+            stat = procinfo.read_text(f'{proc}/{pid}/stat')
             argv = procinfo.argv(pid, proc)
         except OSError:
             continue
         ppid = int(stat.rsplit(')', 1)[1].split()[1])
         out[pid] = (ppid, [part.decode(errors='replace') for part in argv if part])
     return out
+
+
+class ProcessTable:
+    """The last processes() result, shared by all readers. One scan runs at a time, and no lock is held while it runs:
+    a scan takes seconds on a busy host, and one scan per reader made a queue that browsers gave up on."""
+    FRESH_SECONDS = 3
+    USABLE_SECONDS = 30  # with no recent reader the last table can be hours old: then wait for the running scan
+    WAIT_SECONDS = 8  # less than the 10 s that the browser waits
+
+    def __init__(self):
+        self.procs = None  # only replaced, never changed, so a reader needs no lock
+        self._read_at = 0.0
+        self._scanning = False
+        self._changed = threading.Condition()
+
+    def _younger(self, seconds):
+        return self.procs is not None and time.monotonic() - self._read_at < seconds
+
+    def read(self):
+        with self._changed:
+            if self._younger(self.FRESH_SECONDS):
+                return self.procs
+            if self._scanning:
+                self._changed.wait_for(lambda: self._younger(self.USABLE_SECONDS) or not self._scanning,
+                                       self.WAIT_SECONDS)
+                if not self._younger(self.USABLE_SECONDS):
+                    raise TimeoutError('The process list is not ready.')
+                return self.procs
+            self._scanning = True
+        procs = None
+        try:
+            procs = processes()
+        finally:
+            with self._changed:
+                self._scanning = False
+                if procs is not None:
+                    self.procs, self._read_at = procs, time.monotonic()
+                self._changed.notify_all()
+        return procs
+
+
+PROCESSES = ProcessTable()
 
 
 def running(procs, pane_pids):
@@ -402,9 +508,8 @@ def pane_list(tmux=_tmux):
 
 def runs(now=None, tmux=_tmux, proc=Path('/proc'), codex_home=None):
     """{'today', 'running', 'panes': [{'pane', 'label', 'running'}]}, cached for a few seconds."""
-    clock = time.monotonic()
     with _lock:
-        if _cache['value'] is not None and clock - _cache['at'] < CACHE_SECONDS:
+        if _cache['value'] is not None and time.monotonic() - _cache['at'] < CACHE_SECONDS:
             return _cache['value']
         try:
             panes = pane_list(tmux)
@@ -415,7 +520,7 @@ def runs(now=None, tmux=_tmux, proc=Path('/proc'), codex_home=None):
         value = {'today': today_count(now, codex_home), 'running': total,
                  'panes': [{'pane': pane, 'label': labels.get(pane, pane), 'running': count}
                            for pane, count in sorted(by_pane.items(), key=lambda item: int(item[0][1:]))]}
-        _cache.update(at=clock, value=value)
+        _cache.update(at=time.monotonic(), value=value)  # the age starts when the work ends
         return value
 
 

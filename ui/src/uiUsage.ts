@@ -30,10 +30,13 @@ function labelledBy(element: Element) {
   return ids ? ids.split(/\s+/).map(id => document.getElementById(id)?.textContent ?? '').join(' ') : ''
 }
 
+/** An element's aria-label or title, in the fixed form that the build added for one that holds a value (uiNames.ts). */
+const attribute = (element: Element, name: 'label' | 'title') => element.getAttribute(`data-ui-${name}`) ?? element.getAttribute(name === 'label' ? 'aria-label' : 'title')
+
 /** A menu or dialog's name: its label, or its first heading. */
 export function layerName(layer: Element) {
   const heading = layer.querySelector('h1, h2, h3, legend')
-  return clean(layer.getAttribute('aria-label') || labelledBy(layer) || heading?.textContent || layer.getAttribute('data-ui')) || (layer.matches('[role="menu"]') ? 'Menu' : 'Dialog')
+  return clean(attribute(layer, 'label') || labelledBy(layer) || heading?.textContent || layer.getAttribute('data-ui')) || (layer.matches('[role="menu"]') ? 'Menu' : 'Dialog')
 }
 
 function regionOf(element: Element) {
@@ -41,7 +44,7 @@ function regionOf(element: Element) {
   if (layer) return layerName(layer)
   const region = element.closest(REGION)
   if (!region) return 'Page'
-  return clean(region.getAttribute('data-ui') || region.getAttribute('aria-label') || labelledBy(region)) || (region.tagName === 'HEADER' ? 'Header' : region.tagName === 'FOOTER' ? 'Footer' : 'Page')
+  return clean(region.getAttribute('data-ui') || attribute(region, 'label') || labelledBy(region)) || (region.tagName === 'HEADER' ? 'Header' : region.tagName === 'FOOTER' ? 'Footer' : 'Page')
 }
 
 function kindOf(element: Element) {
@@ -78,7 +81,7 @@ export function withoutRowText(label: string, item: Element) {
 
 /** The control's name. In a list item, only a name the code sets (aria-label or title), never the row's text. */
 export function labelOf(element: Element) {
-  const fixed = element.getAttribute('data-ui') || element.getAttribute('aria-label') || labelledBy(element) || element.getAttribute('title')
+  const fixed = element.getAttribute('data-ui') || attribute(element, 'label') || labelledBy(element) || attribute(element, 'title')
   const item = element.closest(ITEM)
   if (item) return clean(withoutRowText(fixed ?? '', item.matches('.messages') ? element.closest('[data-msg-id]') ?? element : item)) || '(item)'
   if (fixed) return clean(fixed)

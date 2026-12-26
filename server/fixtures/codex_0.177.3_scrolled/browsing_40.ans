@@ -1,0 +1,40 @@
+[2m╭───────────────────────────────────────
+──────────╮[0m
+[2m│ [0;1m[38;5;75m✨ Update available![0m [1m0.177.3 ->[0m
+[2m│[0m
+[2m│ [0;1m0.180.0[0m
+[2m│[0m
+[2m│ [0mRun [38;5;75mnpm install -g @openai/codex[39m to
+[2m│[0m
+[2m│ [0mupdate.
+[2m│[0m
+[2m│[0m
+[2m│[0m
+[2m│ [0mSee full release notes:
+[2m│[0m
+[2m│ [0;4m[38;5;75m]8;;https://github.com/openai/codex/releases/latest\https://github.com/openai/codex/[0m]8;;\
+[4m[38;5;75m]8;;https://github.com/openai/codex/releases/latest\releases/latest[0;2m]8;;\ │[0m
+[2m╰───────────────────────────────────────
+──────────╯[0m
+
+
+  [38;5;75m>_ [1m[39mOpenAI Codex[0;2m (v0.177.3)[0m
+     [2m~/apps/tether/server[0m
+
+[38;5;255m[48;5;238m
+[1;2m› [0;7m[38;5;255m[48;5;238mPrint the numbers 1 to 120, one per[0m[38;5;255m[48;5;238m
+  [7mline, then stop. Do not run tools.[0m[38;5;255m[48;5;238m
+
+[39m[49m
+[2m• [0m1
+  2
+  3
+  4
+
+[2m[38;5;244m────────────────────────────────────────
+[1m[39m›[0;2m Ask Codex to do anything
+[38;5;244m────────────────────────────────────────
+[0m  [38;5;223mGPT-6.2-Sol medium[39m · [38;5;151m~/apps/tether/[39m
+  [38;5;151mserver[39m · [38;5;111mNo changes[39m · [38;5;183mApprove for me[39m ·
+  [38;5;216mContext 3% used[39m · [38;5;175mweekly 100% left[39m
+  [38;5;75mBrowsing[2m[39m · [0;1m↵[0;2m rewind · [0;1mesc[0;2m back[0m

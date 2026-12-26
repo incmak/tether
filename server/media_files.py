@@ -26,10 +26,16 @@ PRIVATE = {'.ssh', '.gnupg', '.config', '.aws', '.azure', '.claude', '.codex', '
            '.pki', '.mozilla', '.git', '.npm', '.cargo', '.gemini', '.vscode-server'}
 
 
-def _calls_credentials(path):
-    """True for the urgent calls credential folder and its file, wherever the Tether config folder is."""
-    calls = paths.CALLS_CONFIG.parent.resolve()
-    return path == calls or calls in path.parents
+def closed_folders():
+    """Tether's own folders that Files and chat links never open, also while the secret window is open: the urgent calls
+    credentials, and the small copies of pictures. A copy stays after its picture moves to a secret path. Tether keeps no
+    copies behind a link (file_thumbs.py), so a link at that name does not close the folder it points to."""
+    thumbs = paths.FILE_THUMBS
+    return paths.CALLS_CONFIG.parent.resolve(), thumbs.parent.resolve() / thumbs.name
+
+
+def in_closed(path, closed):
+    return any(path == folder or folder in path.parents for folder in closed)
 
 
 def resolve(name, folder, home=None, text_limit=TEXT_LIMIT):
@@ -49,7 +55,7 @@ def resolve(name, folder, home=None, text_limit=TEXT_LIMIT):
         raise ValueError('Tether opens files in your home folder only.')
     if any(part in PRIVATE for part in path.relative_to(home).parts[:-1]):
         raise ValueError('Tether does not open files in that folder.')
-    if SECRET.search(path.name) or _calls_credentials(path):
+    if SECRET.search(path.name) or in_closed(path, closed_folders()):
         raise ValueError('Tether does not open files that may hold secrets.')
     kind = TYPES.get(path.suffix.lower()) or (TEXT if path.suffix.lower() in TEXT_SUFFIXES or path.name in TEXT_NAMES else DOWNLOAD)
     if not path.is_file():

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import antigravity
 import approval_identity
 import claude_hooks
 import coordinator
@@ -33,7 +34,8 @@ SCREENS = {
 
 def agy_note(screen):
     """The version note of a refusal on this 1.5.25 tab. On any question with numbered rows (B1415) it names the
-    version agy reports and 1.5.30, the version Tether checked; on a screen with no question it names 1.5.29."""
+    version agy reports and 1.5.30, the version Tether checked; on a screen with no question it names
+    AGY_CHECKED_VERSION."""
     card = terminal.approval(screen, agent='antigravity')
     question = card or terminal.agy_question_on_screen(screen.splitlines())
     # B1415 r2 #5: a chooser Tether knows by its words, such as one with a renamed row, takes that chooser's note on
@@ -41,10 +43,12 @@ def agy_note(screen):
     if card and card['_agy_question'] or question and terminal.agy_question_words({}, screen):
         return r'Tether knows this question from Antigravity CLI 1\.5\.30\. This tab runs Antigravity CLI 1\.5\.25\.$'
     if terminal.agy_question_on_screen(screen.splitlines()):
-        # B1415 r1 #6: a question Tether does not know, such as a renamed row, names 1.5.30 too, never 1.5.29.
+        # B1415 r1 #6: a question Tether does not know, such as a renamed row, names 1.5.30 too, never
+        # AGY_CHECKED_VERSION.
         return (r"This tab runs Antigravity CLI 1\.5\.25\. "
                 r"Tether checked Antigravity's questions on Antigravity CLI 1\.5\.30\.$")
-    return r'Antigravity CLI 1\.5\.25 may have changed the screen\. Tether recognizes Antigravity CLI 1\.5\.29\.$'
+    return (r'Antigravity CLI 1\.5\.25 may have changed the screen\. Tether recognizes Antigravity CLI '
+            + re.escape(terminal.AGY_CHECKED_VERSION) + r'\.$')
 
 
 ANTIGRAVITY_COMMANDS = ('antigravity_1.5.25_approval/command_120.ansi',
@@ -314,6 +318,10 @@ class ApprovalIdentityTests(unittest.TestCase):
         self.use_agent('antigravity')
         self.entry['agent_version'] = '1.5.25'
         self.screen = plain((FIXTURES / path).read_text())
+        # B1382: Approve needs the transcript to hold the command these captures show.
+        call = {'name': 'run_command', 'args': {'CommandLine': '"sleep 2"'}}
+        self.enterContext(patch.object(antigravity, 'pending_snapshot', return_value={
+            'anchor': 'one', 'record': {'type': 'PLANNER_RESPONSE', 'tool_calls': [call]}}))
 
     def test_antigravity_command_quick_approve_sends_only_enter(self):
         for path in ANTIGRAVITY_COMMANDS:
@@ -629,7 +637,8 @@ class ApprovalLabelTests(unittest.TestCase):
                 card = terminal.antigravity_approval((FIXTURES / path).read_text())
                 self.assertTrue(card['actionable'])
                 self.assertEqual(card['_numbers'], [1, 2, 3, 4])
-                self.assertEqual((card['_selected'], card['_once'], card['_reject']), (0, 0, 3))
+                # B1382: the screen alone never approves a command.
+                self.assertEqual((card['_selected'], card['_once'], card['_reject']), (0, None, 3))
                 for agent in (None, 'codex'):
                     self.assertIsNone(terminal.approval((FIXTURES / path).read_text(), agent=agent)['_once'])
 

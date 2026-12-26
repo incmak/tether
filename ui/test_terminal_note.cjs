@@ -76,7 +76,7 @@ async function main() {
     })
 
     const composer = page.locator('.composer textarea:enabled')
-    const chip = page.getByRole('button', { name: /^(\/\S+|\d+ commands) ran in the terminal$/ })
+    const chip = page.getByRole('button', { name: /^(\/\S+|\d+ commands) (?:ran in|sent to) the terminal$/ })
     const queue = page.getByRole('button', { name: '1 queued', exact: true })
     const note = page.locator('.terminal-note')
     const live = page.locator('.chat-panel > .visually-hidden[role="status"]')
@@ -136,6 +136,8 @@ async function main() {
       { name: 'idle side question', text: '/btw What now?' },
       { name: 'answered side question while working', text: '/btw What now?', data: { state: 'Working',
         messages: [{ ...record('side', 'Fixture side answer', 'assistant'), kind: 'side', title: 'What now?' }] } },
+      { name: 'instant command while Claude works', text: '/rename Fixture name', data: { state: 'Working', queued: [] } },
+      { name: 'instant command beside another queued one', text: '/rename Fixture name', data: { state: 'Working', queued: [{ id: 'q', text: '/compact' }] } },
       { name: 'expired note', item: { terminal: { lastId: null } }, age: 31 * 60 * 1000 },
     ]
     for (const scenario of clears) {
@@ -145,7 +147,9 @@ async function main() {
     }
     // A card that the command did not open (an approval, a menu) must not clear a command still queued behind the work.
     // A bare /btw is not a side question; it keeps the normal queue rule while the agent works, also after 10 s.
-    for (const scenario of [{ data: { state: 'Working' } }, { text: 'Normal prompt' }, { text: '/btw', data: { state: 'Working' }, age: 11000 }, ...unrelatedCards.map(card => ({ data: { ...card.data, state: 'Working' } }))]) {
+    // A command in Claude's own queue still waits. An unread Codex queue (null) proves nothing.
+    for (const scenario of [{ data: { state: 'Working', queued: [{ id: 'q', text: '/context' }] } },
+      { data: { state: 'Working', agent: 'codex', queued: null } }, { data: { state: 'Working', agent: 'codex', queued: [{ kind: 'queued', text: '/context' }] } }, { data: { state: 'Working', agent: 'antigravity' } }, { data: { state: 'Working' } }, { text: 'Normal prompt' }, { text: '/btw', data: { state: 'Working' }, age: 11000 }, ...unrelatedCards.map(card => ({ data: { ...card.data, state: 'Working' } }))]) {
       await open(scenario)
       await queue.waitFor()
       assert.equal(await chip.count(), 0)
@@ -157,6 +161,22 @@ async function main() {
     assert.equal((await readPending())[0].failed, 'Offline')
     console.log('Records, cards, thread changes, /btw, and expiry clear silently. Working commands, failed sends, and normal prompts keep their queue behavior')
 
+    // Codex can run or refuse a command while it works. The note stays through new output of the turn.
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 800 })
+      const first = record('tail', 'Working reply', 'assistant')
+      await open({ text: '/compact', data: { state: 'Working', agent: 'codex', queued: [], messages: [first] } })
+      await chip.waitFor()
+      assert.equal(await chip.textContent(), '/compact sent to the terminal')
+      assert.equal(await queue.count(), 0)
+      chat = { ...chat, messages: [first, record('next', 'More output', 'assistant')], version: 'more' }
+      await page.getByText('More output').waitFor()
+      await chip.click()
+      assert.match(await note.innerText(), /Sent, not queued\. See the result in the terminal\./)
+      if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/codex-note-${width}.png` })
+      await note.getByRole('button', { name: 'Dismiss note: /compact sent to the terminal' }).click()
+      await cleared()
+    }
     await open({ text: '/status fast', data: { agent: 'codex' } })
     assert.equal(await chip.textContent(), '/status ran in the terminal')
     await chip.click()
@@ -176,7 +196,7 @@ async function main() {
       await open({ data: { messages: [tail] } })
       await chip.waitFor()
       assert.deepEqual((await readPending())[0].terminal, { lastId: tail.id })
-      chat = { ...chat, messages }
+      chat = { ...chat, messages, version: 'changed' }  // the server gives changed chat data a new version
       await chip.waitFor({ state: 'detached' })
       await cleared()
     }
@@ -189,7 +209,9 @@ async function main() {
     await chip.waitFor({ state: 'detached' })
     await queue.waitFor()
     assert.deepEqual((await readPending()).map(item => item.text), ['Next prompt'])
-    assert.deepEqual(writes, [['message', { session: pane.id, thread, message: 'Next prompt' }]])
+    const [[endpoint, { send, ...message }], ...others] = writes
+    assert.match(send, /^[0-9a-f-]{36}$/, 'the send carries its own id, for the delivery check')
+    assert.deepEqual([[endpoint, message], ...others], [['message', { session: pane.id, thread, message: 'Next prompt' }]])
     console.log('Codex /status fast also shows a note. Dismiss, new chat activity, a late record, and a new send remove notes')
 
     const start = Date.now()

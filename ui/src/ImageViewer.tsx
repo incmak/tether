@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { ArrowDownToLine, ChevronLeft, ChevronRight, Ellipsis, FolderOpen, X, ZoomIn, ZoomOut } from 'lucide-react'
+import type { ReactNode } from 'react'
+import { ArrowDownToLine, ChevronLeft, ChevronRight, Ellipsis, Film, FolderOpen, MessageSquarePlus, Music, X, ZoomIn, ZoomOut } from 'lucide-react'
 import { useModal } from './hooks'
 import { holdThemeColor } from './schemes'
 import './ImageViewer.css'
 import { wheelSideways } from './wheelSideways'
 
-export type Media = { name: string; url: string; kind?: 'image' | 'video' | 'audio'; error?: string; downloadUrl?: string; thumbnailUrl?: string }
+export type Media = { name: string; url: string; kind?: 'image' | 'video' | 'audio'; error?: string; downloadUrl?: string; thumbnailUrl?: string
+  /** A fast copy that shows until the full file loads. standInSide: the longest side it can have (1024 px). */
+  standInUrl?: string; standInSide?: number }
 
 // One viewer for chat images, attachments, Files and Share. Navigation stays in the caller's group.
-export function ImageViewer({ image, close, onShow, onDetails, items = [], onSelect }: {
-  image: Media | null; close: () => void; onShow?: () => void; onDetails?: () => void; items?: Media[]; onSelect?: (image: Media) => void
+export function ImageViewer({ image, close, notice, onAdd, onShow, onDetails, items = [], onSelect }: {
+  image: Media | null; close: () => void; /** A message shown over the viewer. */ notice?: ReactNode; onAdd?: { label: string; run: () => void }; onShow?: () => void; onDetails?: () => void; items?: Media[]; onSelect?: (image: Media) => void
 }) {
   const { ref, onCancel } = useModal(!!image, close)
   // The installed app draws its window controls in the theme color: match the dark surface while it shows.
@@ -17,20 +20,24 @@ export function ImageViewer({ image, close, onShow, onDetails, items = [], onSel
   useEffect(() => showing ? holdThemeColor('#0b0c0e') : undefined, [showing])
   const index = image ? items.findIndex(item => item.url === image.url) : -1
   const grouped = index >= 0 && items.length > 1 && !!onSelect
-  const move = (delta: number) => { const next = items[index + delta]; if (grouped && next) onSelect?.(next) }
+  const show = (at: number) => { const next = items[at]; if (grouped && next && at !== index) onSelect?.(next) }
+  const move = (delta: number) => show(index + delta)
   return <dialog ref={ref} onCancel={onCancel} className="image-viewer" aria-label={image?.name ?? 'Media viewer'}
     onTouchStart={event => event.stopPropagation()} onTouchMove={event => event.stopPropagation()}
     onTouchEnd={event => event.stopPropagation()} onTouchCancel={event => event.stopPropagation()}
     onKeyDown={event => {
       if (event.altKey || event.ctrlKey || event.metaKey || (event.target as HTMLElement).closest('video, audio, .viewer-stage.zoomed')) return
       if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); event.stopPropagation(); move(event.key === 'ArrowLeft' ? -1 : 1) }
-    }}>{image && <ViewerContent image={image} close={close} onShow={onShow} onDetails={onDetails}
+      // In the error text, Home and End scroll the text.
+      if (grouped && !(event.target as HTMLElement).closest('.viewer-error') && (event.key === 'Home' || event.key === 'End')) { event.preventDefault(); event.stopPropagation(); show(event.key === 'Home' ? 0 : items.length - 1) }
+    }}>{image && <ViewerContent image={image} close={close} onAdd={onAdd} onShow={onShow} onDetails={onDetails}
       move={move} index={grouped ? index : 0} total={grouped ? items.length : 1} items={grouped ? items : []} onSelect={onSelect} />}
+    {image && notice}
   </dialog>
 }
 
-function ViewerContent({ image, close, onShow, onDetails, move, index, total, items, onSelect }: {
-  image: Media; close: () => void; onShow?: () => void; onDetails?: () => void
+function ViewerContent({ image, close, onAdd, onShow, onDetails, move, index, total, items, onSelect }: {
+  image: Media; close: () => void; onAdd?: { label: string; run: () => void }; onShow?: () => void; onDetails?: () => void
   move: (delta: number) => void; index: number; total: number; items: Media[]; onSelect?: (image: Media) => void
 }) {
   const [zoom, setZoom] = useState({ url: image.url, value: false })
@@ -156,6 +163,7 @@ function ViewerContent({ image, close, onShow, onDetails, move, index, total, it
       <div className="viewer-actions" role="toolbar" aria-label="Media actions">
         {kind === 'image' && !image.error && !failed && <button type="button" className="viewer-button" onClick={() => toggle()} aria-label={zoomed ? 'Zoom out' : 'Zoom in'} aria-pressed={zoomed} title={zoomed ? 'Zoom out' : 'Zoom in'}>{zoomed ? <ZoomOut size={21} strokeWidth={1.8} /> : <ZoomIn size={21} strokeWidth={1.8} />}</button>}
         {!image.error && <a className="viewer-button" href={image.downloadUrl ?? image.url} download={image.name.split('/').pop()} aria-label="Download" title="Download"><ArrowDownToLine size={21} strokeWidth={1.8} /></a>}
+        {onAdd && <button type="button" className="viewer-button" onClick={onAdd.run} aria-label={onAdd.label} title={onAdd.label}><MessageSquarePlus size={21} strokeWidth={1.8} /></button>}
         {onShow && <button type="button" className="viewer-button" onClick={onShow} aria-label="Show in Files" title="Show in Files"><FolderOpen size={21} strokeWidth={1.8} /></button>}
         {onDetails && <button type="button" className="viewer-button" onClick={onDetails} aria-label="File details and actions" title="File details and actions"><Ellipsis size={21} /></button>}
       </div>
@@ -211,7 +219,7 @@ function ViewerContent({ image, close, onShow, onDetails, move, index, total, it
         : kind === 'video' ? <video src={image.url} controls autoPlay playsInline onError={() => setFailure(image.url)} />
         : kind === 'audio' ? <audio src={image.url} controls autoPlay onError={() => setFailure(image.url)} />
         : <div ref={track} className="viewer-track" style={{ width: zoomed ? Math.max(size.width, width) : size.width, height: zoomed ? Math.max(size.height, height) : size.height }}>
-          {(items.length ? items.slice(Math.max(0, index - 1), index + 2) : [image]).filter(item => !zoomed || item.url === image.url).map(item => {
+          {(items.length ? items.slice(Math.max(0, index - 1), index + 2) : [image]).filter(item => item.url === image.url || !zoomed && (item.kind ?? 'image') === 'image').map(item => {
             const current = item.url === image.url
             const offset = current ? 0 : items.findIndex(candidate => candidate.url === item.url) - index
             return <div className="viewer-slide" key={item.url} data-current={current ? 'true' : undefined} aria-hidden={!current} style={{ transform: `translateX(${offset * 100}%)` }}>
@@ -220,34 +228,54 @@ function ViewerContent({ image, close, onShow, onDetails, move, index, total, it
             </div>
           })}
         </div>}
-
     </div>
+    {/* Large targets at the picture's edges for a mouse. The footer has the same buttons for keys and screen readers. */}
+    {total > 1 && !zoomed && <div className="viewer-sides" aria-hidden="true">
+      <button type="button" className="viewer-side" tabIndex={-1} disabled={index === 0} onClick={() => move(-1)}><ChevronLeft size={26} strokeWidth={1.8} /></button>
+      <button type="button" className="viewer-side" tabIndex={-1} disabled={index === total - 1} onClick={() => move(1)}><ChevronRight size={26} strokeWidth={1.8} /></button>
+    </div>}
     {total > 1 && <footer className="viewer-footer">
       <nav className="viewer-filmstrip" aria-label="Media navigation">
         {/* Keep focus on the navigation controls when the selected image reaches an edge. */}
         <button type="button" className="viewer-button viewer-previous" onClick={() => move(-1)} aria-disabled={index === 0} aria-label="Previous image" title="Previous image"><ChevronLeft size={22} strokeWidth={1.8} /></button>
         <div ref={wheelSideways} className="viewer-thumbnails">{items.slice(Math.max(0, Math.min(index - 2, items.length - 5)), Math.max(5, index + 3)).map(item => <button
           type="button" className="viewer-thumbnail" key={item.url} aria-label={`View ${item.name}`} aria-current={item.url === image.url ? 'true' : undefined}
-          title={item.name} onClick={() => onSelect?.(item)}><img src={item.thumbnailUrl ?? item.url} alt="" loading="lazy" draggable={false} /></button>)}</div>
+          title={item.name} onClick={() => onSelect?.(item)}><FilmPicture item={item} /></button>)}</div>
         <button type="button" className="viewer-button viewer-next" onClick={() => move(1)} aria-disabled={index === total - 1} aria-label="Next image" title="Next image"><ChevronRight size={22} strokeWidth={1.8} /></button>
       </nav>
     </footer>}
   </>
 }
 
+function FilmPicture({ item }: { item: Media }) {
+  const [broken, setBroken] = useState(false)
+  if (item.kind === 'video' || item.kind === 'audio') { const Icon = item.kind === 'video' ? Film : Music; return <Icon size={18} aria-hidden="true" /> }
+  return <img src={broken || !item.thumbnailUrl ? item.url : item.thumbnailUrl} alt="" loading="lazy" draggable={false} onError={() => setBroken(true)} />
+}
+
 // Each URL owns a DOM image and fitted dimensions. Neighbors decode before they enter the viewport.
+// A neighbor with a fast copy loads only that copy: a folder of large originals must not load three at a time.
 function GalleryImage({ image, size, zoomed, active, onMeasure, onError, onDoubleClick }: {
   image: Media; size: { width: number; height: number }; zoomed: boolean; active: boolean
   onMeasure: (size: { width: number; height: number }) => void; onError: () => void; onDoubleClick: (event: React.MouseEvent<HTMLImageElement>) => void
 }) {
   const [natural, setNatural] = useState({ width: 0, height: 0 })
+  const [standIn, setStandIn] = useState({ width: 0, height: 0 })
   const [failed, setFailed] = useState(false)
   useLayoutEffect(() => { if (active && failed) onError() }, [active, failed, onError])
   const fit = natural.width ? Math.min(size.width / natural.width, size.height / natural.height, 1) * (zoomed ? 2.5 : 1) : 0
   useLayoutEffect(() => { if (active && natural.width) onMeasure(natural) }, [active, natural, onMeasure])
+  const waits = !natural.width
+  const wanted = active || !image.standInUrl || !!natural.width
+  // A copy that reaches the limit was made smaller, so it may fill the stage. A smaller one is the picture's own size.
+  const room = standIn.width ? Math.min(size.width / standIn.width, size.height / standIn.height) : 0
+  const standInFit = Math.max(standIn.width, standIn.height) < (image.standInSide ?? 1024) ? Math.min(room, 1) : room
   return <>
-    {!natural.width && active && <span className="viewer-loading" role="status" aria-label="Loading image" />}
-    <img src={image.url} alt={active ? image.name : ''} draggable={false} decoding="async"
+    {waits && image.standInUrl && !failed && <img src={image.standInUrl} alt="" draggable={false} className="viewer-stand-in"
+      style={{ width: standIn.width * standInFit, height: standIn.height * standInFit, visibility: standIn.width ? 'visible' : 'hidden' }}
+      onLoad={event => setStandIn({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} />}
+    {active && waits && !standIn.width && <span className="viewer-loading" role="status" aria-label="Loading image" />}
+    <img src={wanted ? image.url : undefined} alt={active ? image.name : ''} draggable={false} decoding="async" fetchPriority={active ? 'high' : undefined}
       style={{ width: natural.width * fit, height: natural.height * fit, visibility: natural.width ? 'visible' : 'hidden' }}
       onLoad={event => setNatural({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
       onError={() => setFailed(true)} onDoubleClick={onDoubleClick} />

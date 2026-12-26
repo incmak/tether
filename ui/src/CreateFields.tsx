@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
-import { ArrowUp, Check, ChevronDown, Folder, FolderOpen, FolderPlus, Sparkles } from 'lucide-react'
+import { ArrowUp, Check, ChevronDown, Folder, FolderOpen, FolderPlus, Tag } from 'lucide-react'
 import { errorText } from './api'
 import type { Api } from './api'
 import { baseName, crumbs, filesUrl, joinPath, parentOf } from './files'
@@ -13,7 +13,7 @@ import { wheelSideways } from './wheelSideways'
 type NameKind = 'session' | 'stack' | 'tab'
 export interface NameContext { task?: string; folder?: string; tabs?: string[]; taken?: string[] }
 
-/** The name of a new stack or session. The sparkle asks the server for names (server/suggest_names.py). */
+/** The name of a new stack or session. The suggest button asks the server for names (server/suggest_names.py). */
 export function NameField({ api, kind, label, value, onChange, problem, context, mainModel, disabled, autoFocus }: {
   api: Api; kind: NameKind; label: string; value: string; onChange: (value: string) => void; problem?: string
   context: () => NameContext; mainModel?: MainModel; disabled?: boolean; autoFocus?: boolean
@@ -45,7 +45,7 @@ export function NameField({ api, kind, label, value, onChange, problem, context,
       <input id={id} value={value} maxLength={kind === 'session' ? 64 : 40} disabled={disabled} autoComplete="off" spellCheck={false} autoFocus={autoFocus}
         aria-invalid={!!problem || undefined} aria-describedby={hint} onChange={event => { onChange(event.target.value); setError('') }} />
       <button type="button" className="create-suggest" disabled={disabled || asking} aria-label={asking ? 'Suggesting names…' : 'Suggest names'} title="Suggest names" onClick={() => void suggest()}>
-        {asking ? <Spinner size={15} /> : <Sparkles size={15} />}
+        {asking ? <Spinner size={15} /> : <Tag size={15} aria-hidden="true" />}
       </button>
     </div>
     {names.length > 1 && <div className="create-names" role="group" aria-label="Suggested names">

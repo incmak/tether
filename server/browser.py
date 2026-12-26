@@ -228,6 +228,10 @@ class Connection:
             self.pending_sessions.pop(ident, None)
             return self.waiting.pop(ident, None)
 
+    def cancel(self, ident):
+        """Drop a pending forwarded callback if no reply has arrived yet. Return True if removed."""
+        return self._pop_waiting(ident) is not None
+
     def register_sink(self, session, sink):
         # A sink update is a single dict operation. The reader must never wait on a pipe writer.
         self.sinks[session] = sink
@@ -260,6 +264,12 @@ class Connection:
             pass
         finally:
             self._shut()
+            # Only the reader closes read_fd, after its last read: a number closed while the reader could still read
+            # goes to the next pipe or socket, and the old reader takes its data.
+            try:
+                os.close(self.read_fd)
+            except OSError:
+                pass
 
     def _dispatch(self, raw):
         try:
@@ -304,7 +314,7 @@ class Connection:
 
     def _shut(self):
         """Mark the connection closed and fail every pending command at once, without self.lock: a writer may hold it
-        in a blocked os.write. Only closing the descriptors waits for that writer, and never on the reader thread."""
+        in a blocked os.write. Only closing write_fd waits for that writer, and never on the reader thread."""
         with self.pending_lock:
             if self.closed:
                 return
@@ -324,11 +334,10 @@ class Connection:
 
     def _close_fds(self):
         with self.lock:  # never close write_fd under a writer that is still in os.write
-            for fd in (self.read_fd, self.write_fd):
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+            try:
+                os.close(self.write_fd)
+            except OSError:
+                pass
         if self.on_close:
             self.on_close()
 
@@ -375,7 +384,8 @@ def launch(chrome, profile, extra=()):
                (os.POSIX_SPAWN_DUP2, to_child_r, 3),
                (os.POSIX_SPAWN_DUP2, from_child_w, 4)]
     try:
-        pid = os.posix_spawn(chrome, args, {**os.environ, 'TZ': tether_zone.name()}, file_actions=actions, setsid=True)
+        pid = os.posix_spawn(chrome, args, {**os.environ, 'TZ': tether_zone.name()}, file_actions=actions,
+                             setpgroup=0)  # not setsid: uv's Python builds lack it, and _reap() needs only the group
     except OSError:
         os.close(from_child_r)
         os.close(to_child_w)

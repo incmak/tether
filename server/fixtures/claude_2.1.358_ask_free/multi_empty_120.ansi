@@ -1,0 +1,12 @@
+[49m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [1mAsk [7m Color [0m[38;5;248m [39m Size   Submit
+
+  Which colours?
+   [38;5;153m [38;5;248m1. [39m[ ] Red
+           [38;5;248mWarm accent colour.
+    2. [39m[ ] Blue
+           [38;5;248mCool accent colour.[39m
+  [38;5;153m❯[39m [38;5;248m3. [39m[ ] [2mType something else[0m
+       [1mNext[0m
+
+  [38;5;248m↑/↓ to navigate · enter to confirm · ctrl+g to edit in Vim · esc to cancel[39m

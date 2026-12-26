@@ -3,7 +3,7 @@
 /* The eye starts the right-hand group, so the buttons after it stay beside it. */
 .chat-header .review-toggle ~ :is(.side-pin-toggle, .search-toggle, .terminal-toggle) { margin-left: 0; }
 .review-toggle[aria-expanded="true"] { color: var(--accent-ink); }
-.review-count { position: absolute; top: 2px; right: 0; min-width: 14px; height: 14px; padding: 0 3px; border-radius: var(--radius-sm); background: var(--surface); box-shadow: 0 0 0 1px var(--line); color: var(--muted); font-size: 10px; font-weight: 600; line-height: 14px; text-align: center; font-variant-numeric: tabular-nums; }
+.review-count { position: absolute; top: 2px; right: 0; display: inline-flex; align-items: center; justify-content: center; min-width: 14px; height: 14px; padding: 0 3px; border-radius: var(--radius-sm); background: var(--surface); box-shadow: 0 0 0 1px var(--line); color: var(--muted); font-size: 10px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; }
 
 .sheet.popover.review-pop { width: 300px; padding: 6px; }
 .review-pop section + section { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
@@ -11,13 +11,13 @@
 .review-pop ul { margin: 0; padding: 0; list-style: none; }
 .review-row { display: flex; align-items: center; gap: 2px; }
 .review-go { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 8px; border-radius: 8px; font-size: 13.5px; text-align: left; }
-.review-go:hover:not(:disabled) { background: var(--hover); }
+@media (hover: hover) { .review-go:hover:not(:disabled) { background: var(--hover); } }
 .review-go svg { flex-shrink: 0; }
 .review-text { flex: 1; min-width: 0; display: grid; gap: 1px; padding: 4px 0; }
 .review-text small { color: var(--muted); font-size: 12px; line-height: 1.35; }
 .review-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .review-stop { flex-shrink: 0; display: grid; place-items: center; width: 36px; height: 44px; border-radius: 8px; color: var(--muted); }
-.review-stop:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+@media (hover: hover) { .review-stop:hover:not(:disabled) { background: var(--hover); color: var(--text); } }
 .review-go:focus-visible, .review-stop:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 @media (pointer: fine) {
   .review-go { min-height: 34px; }
@@ -30,7 +30,7 @@
 .review-picker .task-agents { margin: 0; justify-self: stretch; }
 .review-picker .task-agents button { flex: 1 1 auto; justify-content: center; white-space: nowrap; padding: 0 8px; }
 .review-picker .hint { margin: 0; }
-.review-picker-list { max-height: 40dvh; overflow-y: auto; }
+.review-picker-list { max-height: 40dvh; overflow-y: auto; overscroll-behavior: contain; }
 .review-picker-list small { flex-shrink: 0; max-width: 35%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
 
 /* A paused review that Mak can extend (B627): the text and button line up with the section heading. */

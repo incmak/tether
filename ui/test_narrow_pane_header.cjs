@@ -89,6 +89,7 @@ async function main() {
       storedPrefs = prefsStore({ prefs })
       await page.evaluate(prefs => {
         indexedDB.deleteDatabase('tether-prefs')
+        sessionStorage.clear()  // each window keeps its own layout here (B1216)
         localStorage.setItem('tmux-chat.prefs.synced', '1')
         localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(prefs))
         localStorage.removeItem('tmux-chat.prefs.pending')

@@ -1,0 +1,45 @@
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Trust this repository and your home folder?
+
+ /srv/tmp/screens-abcdefgh
+ Opened from /srv/tmp/screens-abcdefgh/trust-120
+
+ Files here can run code without asking. Learn more
+
+ ❯ No, exit
+   Yes, I trust this repository and my home folder
+
+ enter to confirm · esc to cancel
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

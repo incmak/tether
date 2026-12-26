@@ -22,6 +22,7 @@ class FakeTmux:
         self.names = {'$1': 'alpha', '$2': 'beta'}
         self.pane_names = {'%1': 'Review'}
         self.markers = {}
+        self.current_path = '/tmp'
         self.projects = {}
         self.calls = []
         self.faults = {}
@@ -109,7 +110,8 @@ class FakeTmux:
 
     def format(self, fmt, session, window='', pane=''):
         fields = {'session_id': session, 'session_name': self.names.get(session, ''), 'window_id': window,
-                  'pane_id': pane, 'pane_current_path': '/tmp', '@chat_name': self.pane_names.get(pane, ''),
+                  'pane_id': pane, 'pane_current_path': self.current_path if pane else '',
+                  'pane_start_path': '/start' if pane else '', '@chat_name': self.pane_names.get(pane, ''),
                   '@project': self.projects.get(session, ''), '@tether_breakout': self.markers.get(pane, ''),
                   '@project_rev': ''}
         fields.update({'@groups': '', '@tether_role': ''})
@@ -156,6 +158,27 @@ class TmuxMergeRecoveryTests(unittest.TestCase):
         self.assertEqual(self.fake.panes('$3'), ['%1'])
         self.assertEqual(self.fake.panes('$1'), ['%2'])
         self.assertEqual(set(self.fake.sessions), {'$1', '$2', '$3'})
+
+    def test_breakout_uses_the_start_folder_when_tmux_gives_no_current_path(self):
+        for current, folder in (('/tmp', '/tmp'), ('', '/start')):
+            with self.subTest(current=current):
+                self.fake = FakeTmux()
+                self.fake.current_path = current
+                self.run_tmux = self.fake.run
+                self.assert_broke_out(self.break_out())
+                created, = self.calls('new-session')
+                self.assertEqual(created[created.index('-c') + 1], folder)
+
+    def test_breakout_refuses_when_the_pane_closes_before_its_folder_is_read(self):
+        def run(argv, **kwargs):
+            if '#{pane_current_path}' in argv[-1]:
+                self.fake.remove_pane('%1')
+            return self.fake.run(argv, **kwargs)
+
+        self.run_tmux = run
+        with self.assertRaisesRegex(ValueError, 'gone'):
+            self.break_out()
+        self.assertEqual(self.calls('new-session'), [])
 
     def test_break_pane_timeout_after_move_finishes_breakout(self):
         self.fake.fail('break-pane', applied=True)

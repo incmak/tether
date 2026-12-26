@@ -19,8 +19,8 @@ GONE = 4
 NEEDS_INPUT = 5
 NO_TURN = 6
 POLL = 2
-# Allow 120 s for Git, 60 s for dependencies, and 10 s for the request to finish.
-WORKTREE_TIMEOUT = 190
+# Allow 120 s for Git, 60 s for dependencies, 30 s for the agent to start, and 10 s for the request to finish.
+WORKTREE_TIMEOUT = 220
 
 
 class Parser(argparse.ArgumentParser):
@@ -34,7 +34,7 @@ def arguments(argv):
     start = actions.add_parser('start')
     start.add_argument('--agent', choices=('claude', 'codex', 'antigravity'))
     start.add_argument('--channel', choices=('tui', 'acp'),
-                       help='Antigravity transport channel: tui (default) or acp (structured pilot)')
+                       help='Claude or Antigravity: tui (terminal, default) or acp (direct connection, pilot)')
     start.add_argument('--signin', choices=('plan', 'foundry', 'google', 'gemini-key', 'vertex'),
                        help='the sign-in for this tab; default: the one chosen in Plan usage (Google sign-in for '
                             "Antigravity). vertex requires --test. A paid sign-in needs Mak's paid switch for the "
@@ -77,7 +77,7 @@ def arguments(argv):
     link = actions.add_parser('link', help='link an open worker and reviewer')
     link.add_argument('--worker', required=True)
     link.add_argument('--reviewer', required=True)
-    actions.add_parser('list', help='show this tab’s links')
+    actions.add_parser('list', help='show this tab’s links, test tabs, and the tabs it opened whose agent exited')
     send = actions.add_parser('send')
     send.add_argument('--pane', required=True)
     send.add_argument('text')
@@ -107,8 +107,8 @@ def arguments(argv):
             body['test'] = True
         elif args.signin == 'vertex' and args.agent in (None, 'antigravity'):
             parser.error('Vertex AI is only for test tabs: add --test --signin vertex.')
-        if args.channel == 'acp' and args.agent not in (None, 'antigravity'):
-            parser.error('--channel acp is only supported with --agent antigravity.')
+        if args.channel == 'acp' and args.agent == 'codex':
+            parser.error('--channel acp is only supported with --agent claude or antigravity.')
         if args.tier is not None and not args.reviews_me:
             parser.error('--tier requires --reviews-me.')
         message = sys.stdin.read() if args.task == '-' else args.task
@@ -188,7 +188,7 @@ def main(argv=None):
         opener, request = connection(body)
         if not waiting:
             timeout = (WORKTREE_TIMEOUT if 'worktree' in body
-                       else 60 if body['action'] == 'send' or body.get('test') or body.get('channel') == 'acp'
+                       else 60 if body['action'] in ('send', 'start')
                        else 30)
             with opener.open(request, timeout=timeout) as response:
                 result = json.loads(response.read(262144))
@@ -199,6 +199,8 @@ def main(argv=None):
                 print(result['name'])
                 return FINISHED
             print(json.dumps(result))
+            if isinstance(result.get('launch_notice'), str) and result['launch_notice']:
+                print(result['launch_notice'], file=sys.stderr)
             for dep in (result.get('worktree') or {}).get('deps', []):
                 # A linked install prints only its hint; its detail holds the tool's own output lines.
                 if dep['status'] != 'linked' or dep.get('hint'):

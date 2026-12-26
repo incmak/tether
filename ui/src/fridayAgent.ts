@@ -364,7 +364,7 @@ export class FridayAgent {
     })
   }
 
-  send(t: 'state' | 'event' | 'say' | 'note' | 'voice' | 'spoken' | 'interrupt' | 'stats' | 'bye' | 'draft_shown' | 'think_watch_started', d: unknown) {
+  send(t: 'state' | 'event' | 'say' | 'note' | 'text' | 'voice' | 'spoken' | 'interrupt' | 'stats' | 'bye' | 'draft_shown' | 'think_watch_started', d: unknown) {
     try { this.client?.sendClientMessage(t, d) } catch { /* not connected yet */ }
   }
   private hasApprovalBinding() {
@@ -374,10 +374,18 @@ export class FridayAgent {
   }
   state(chats: AgentChats) {
     const { approvals, ...state } = chats
-    this.send('state', { ...state, send_binding: true, close_binding: true, ...(this.hasApprovalBinding() ? { approvals } : {}) })
+    this.send('state', { ...state, send_binding: true, close_binding: true, write_auth: true, ...(this.hasApprovalBinding() ? { approvals } : {}) })
   }
   event(event: AgentEvent) { this.send('event', event) }
   say(text: string, priority?: SayPriority) { this.send('say', priority ? { text, priority } : { text }) }
+  /** Send a typed user turn in the active Friday conversation (B354). */
+  sendText(text: string) {
+    const clean = text.trim()
+    if (!clean) return
+    this.voice.stop()
+    this.setTurn('thinking')
+    this.send('text', { text: clean })
+  }
   note(text: string) { this.send('note', { text }) }
   /** Stop Friday now. Phones on speaker often hide the user's voice from the server, so a tap must work too. */
   interrupt(source = 'tap', phase?: string) { this.send('interrupt', { source, ...(phase !== undefined ? { phase } : {}) }); this.voice.stop(); this.setTurn('listening') }

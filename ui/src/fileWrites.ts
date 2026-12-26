@@ -1,5 +1,6 @@
 // The Files explorer's writes and Tether hand-offs (POST /mobile/api/files/*, contract in .work-notes/2026-11-02/explorer/API.md).
 import { useSyncExternalStore } from 'react'
+import { errorText } from './api'
 import type { Api } from './api'
 
 /** "@~/a @~/b " for a chat draft. A path with a space goes in quotes, so the mention stays one token. */
@@ -23,9 +24,34 @@ export const writes = {
   copy: (api: Api, list: string[], to: string) => api<Transfer>('files/copy', { paths: list, to }),
   move: (api: Api, list: string[], to: string) => api<Transfer>('files/move', { paths: list, to }),
   trash: (api: Api, list: string[]) => api<Trashed>('files/delete', { paths: list }),
+  /** Take items back out of the trash. items: `done` from the trash call. */
+  restore: (api: Api, items: Trashed['done']) => api<Transfer>('files/restore', { items }),
   size: (api: Api, list: string[], signal?: AbortSignal) => api<SizeInfo>(`files/size?${pathQuery(list)}`, undefined, signal),
   /** A browser URL: the streamed zip. Call size first; errors come back as JSON before any bytes. */
   zipUrl: (list: string[]) => `/mobile/api/files/zip?${pathQuery(list)}`,
+}
+
+/** Undo a move or a rename: put the items back where they were, under their old names. Returns where they are now. */
+export async function putBack(api: Api, moved: Done[]): Promise<{ done: string[]; failed: Failed[] }> {
+  const folderOf = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/'
+  const back: string[] = [], failed: Failed[] = []
+  for (const folder of new Set(moved.map(item => folderOf(item.from)))) {
+    const items = moved.filter(item => folderOf(item.from) === folder)
+    // A renamed item never left its folder: only its name goes back.
+    const away = items.filter(item => folderOf(item.path) !== folder)
+    const result = away.length ? await writes.move(api, away.map(item => item.path), folder).catch((failure: unknown) => ({ done: [], failed: away.map(item => ({ path: item.from, error: errorText(failure) })) })) : { done: [], failed: [] }
+    failed.push(...result.failed)
+    const now = new Map(result.done.map(item => [item.from, item.path]))
+    for (const item of items) {
+      const path = away.includes(item) ? now.get(item.path) : item.path
+      const name = item.from.slice(item.from.lastIndexOf('/') + 1)
+      if (!path) continue
+      if (path.endsWith(`/${name}`)) { back.push(path); continue }
+      // The old name can be taken by now. The item then keeps the name it has, and the others still go back.
+      try { back.push((await writes.rename(api, path, name)).path) } catch (failure) { failed.push({ path: item.from, error: `${errorText(failure)} It is now ${path.slice(path.lastIndexOf('/') + 1)}.` }) }
+    }
+  }
+  return { done: back, failed }
 }
 
 /** One line for a toast: what worked, what the server left out, and the first failure. */
@@ -48,9 +74,12 @@ const queue = new Map<number, File>()
 let current: XMLHttpRequest | null = null
 const emit = () => listeners.forEach(listener => listener())
 const change = (id: number, patch: Partial<Upload>) => { uploads = uploads.map(item => item.id === id ? { ...item, ...patch } : item); emit() }
-/** Called after each finished file: the explorer reloads the folder it shows. */
-let onFinished: ((upload: Upload) => void) | null = null
-export const setUploadDone = (callback: ((upload: Upload) => void) | null) => { onFinished = callback }
+const finished = new Set<(upload: Upload) => void>()
+/** Runs after each finished file: every explorer on the page reloads the folder it shows. Returns the way to stop. */
+export function onUploadDone(callback: (upload: Upload) => void): () => void {
+  finished.add(callback)
+  return () => { finished.delete(callback) }
+}
 
 function send(upload: Upload, file: File) {
   return new Promise<void>(resolve => {
@@ -73,7 +102,8 @@ function send(upload: Upload, file: File) {
       try { data = JSON.parse(xhr.responseText) } catch { /* not JSON */ }
       if (xhr.status !== 200) { fail(data.error || `Upload failed (${xhr.status}).`); return }
       change(upload.id, { state: 'done', sent: upload.size, path: data.path, name: data.name || upload.name })
-      onFinished?.(uploads.find(item => item.id === upload.id) ?? upload)
+      const done = uploads.find(item => item.id === upload.id) ?? upload
+      finished.forEach(callback => callback(done))
       resolve()
     }
     change(upload.id, { state: 'sending' })

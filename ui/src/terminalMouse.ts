@@ -10,6 +10,46 @@ type DragTerm = {
   buffer: { active: { getLine(y: number): { isWrapped: boolean; translateToString(trim: boolean): string } | undefined } }
 }
 
+type TouchTerm = Pick<DragTerm, 'element' | 'cols'> & { rows: number }
+
+// Mouse reports with buttons that no mouse has: split_mouse in pane_view.py scrolls its history one line for each, not the
+// three of a wheel step, and gives a full-screen app a normal wheel step.
+const TOUCH_UP = 96, TOUCH_DOWN = 97
+
+/** A one-finger vertical drag scrolls: one report for each terminal row the finger passes, so the text follows the finger.
+ * xterm does not turn touches into reports. A tap and a horizontal drag stay with the browser. */
+export function touchScroll(win: Window, term: TouchTerm, send: (data: string) => void): void {
+  const marked = win as Window & { __tetherTouchScroll?: boolean }
+  const screen = term.element?.querySelector<HTMLElement>('.xterm-screen')
+  if (!screen || marked.__tetherTouchScroll) return
+  marked.__tetherTouchScroll = true
+  screen.style.touchAction = 'pan-x pinch-zoom'
+  let gesture: { x: number; y: number; stepY: number; axis?: 'horizontal' | 'vertical' } | undefined
+
+  win.addEventListener('touchstart', event => {
+    const touch = event.touches[0]
+    gesture = event.touches.length === 1 && screen.contains(event.target as Node | null)
+      ? { x: touch.clientX, y: touch.clientY, stepY: touch.clientY } : undefined
+  }, { capture: true, passive: true })
+  win.addEventListener('touchmove', event => {
+    if (!gesture || event.touches.length !== 1) return
+    const touch = event.touches[0]
+    const dx = touch.clientX - gesture.x, dy = touch.clientY - gesture.y
+    if (!gesture.axis && Math.hypot(dx, dy) >= 8) gesture.axis = Math.abs(dx) > Math.abs(dy) ? 'horizontal' : 'vertical'
+    if (gesture.axis !== 'vertical') return
+    event.preventDefault()
+    const rect = screen.getBoundingClientRect()
+    if (!rect.width || !rect.height || term.rows < 1 || term.cols < 1) return
+    const cellHeight = rect.height / term.rows
+    const steps = Math.trunc((touch.clientY - gesture.stepY) / cellHeight)
+    const col = Math.max(1, Math.min(term.cols, Math.floor((touch.clientX - rect.left) * term.cols / rect.width) + 1))
+    const row = Math.max(1, Math.min(term.rows, Math.floor((touch.clientY - rect.top) / cellHeight) + 1))
+    if (steps) send(`\x1b[<${steps > 0 ? TOUCH_UP : TOUCH_DOWN};${col};${row}M`.repeat(Math.abs(steps)))
+    gesture.stepY += steps * cellHeight
+  }, { capture: true, passive: false })
+  for (const type of ['touchend', 'touchcancel']) win.addEventListener(type, () => { gesture = undefined }, { capture: true, passive: true })
+}
+
 // A full pane row continues into the next part, even when tmux did not mark it wrapped.
 export function joinSelection(parts: string[], prevFull: boolean[]): string {
   return parts.map((part, k) => (k > 0 && !prevFull[k] ? '\n' : '') + part).join('')

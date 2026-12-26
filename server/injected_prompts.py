@@ -218,6 +218,20 @@ def track_send(entry, text, kind, *, tabs=None, sender=None, body=None):
         yield f'{text}\n\n[Tether id {delivery_id}]'
 
 
+def sent(entry, text, delivery_id, kind):
+    """Whether a receipt says that Tether sent `text` with this delivery id to this conversation."""
+    path = _transcript(entry)
+    if path is None:
+        return False
+    try:
+        with _lock:
+            receipts = _read(_file(path)).get('receipts', ())
+    except ReceiptsUnreadable:
+        return False
+    return any(receipt.get('delivery_id') == delivery_id and receipt.get('hash') == _hash(_text(text))
+               and receipt.get('metadata', {}).get('prompt') == kind for receipt in receipts)
+
+
 def revision(entry):
     """Notify the chat stream if a receipt arrived after it read the native message."""
     path = _transcript(entry)
@@ -470,18 +484,7 @@ def agent_message_text(pointer, body):
     name = re.search(r'([0-9a-f]{32}\.txt)\'?\Z', pointer.strip())
     if not name or pointer.strip() != _pointer_line(f'{folder}/{name[1]}'):
         return None
-    folder_fd = None
-    try:
-        folder_fd = _open_folder(folder)
-        if os.fstat(folder_fd).st_uid != os.getuid():
-            return None
-        data = _read_safe(folder_fd, name[1])
-        text = data.decode('utf-8') if data is not None else None
-    except (OSError, UnicodeDecodeError):
-        return None
-    finally:
-        if folder_fd is not None:
-            os.close(folder_fd)
+    text = prompt_file_text(name[1])
     chars = body['chars']
     if text is None or chars <= 0 or chars > len(text):
         return None
@@ -489,9 +492,25 @@ def agent_message_text(pointer, body):
     return shown if hashlib.sha256(shown.encode()).hexdigest() == body['sha256'] else None
 
 
-def _pointer_line(path):
+def prompt_file_text(name):
+    """The text of the prompt file `name` that Tether wrote, or None when it cannot be read safely."""
+    folder_fd = None
+    try:
+        folder_fd = _open_folder((paths.CACHE / 'prompt-files').absolute())
+        if os.fstat(folder_fd).st_uid != os.getuid():
+            return None
+        data = _read_safe(folder_fd, name)
+        return data.decode('utf-8') if data is not None else None
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        if folder_fd is not None:
+            os.close(folder_fd)
+
+
+def _pointer_line(path, label=AGENT_MESSAGE_POINTER):
     """The pointer line for a prompt file, as terminal_input.tracked_tether_delivery writes it."""
-    return f'{AGENT_MESSAGE_POINTER} Read the full text in {shlex.quote(path)}'
+    return f'{label} Read the full text in {shlex.quote(path)}'
 
 
 def body_digest(text):

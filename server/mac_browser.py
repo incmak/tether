@@ -647,6 +647,8 @@ class MacAccess(signed.Access):
         finally:
             with self.lock:
                 self.reserved.discard(ident)
+        if self.on_grant_started and grant.mcp_identity is not None:
+            self.on_grant_started(slot['row']['pane'])
         return self.state()
 
     def end(self, ident, reason='tether_end'):
@@ -793,6 +795,24 @@ class RoutedAccess:
         states = [self.server.state(), self.mac.state()]
         return {**{key: [row for state in states for row in state[key]] for key in ('requests', 'grants')},
                 'ended': self.server.history.state(), 'auto': states[0]['auto']}
+
+    def set_on_grant_started(self, callback):
+        self.server.on_grant_started = callback
+        self.mac.on_grant_started = callback
+
+    def grant_for_pane(self, pane):
+        paused = None
+        for access in (self.server, self.mac):
+            try:
+                grant = access.grant_for_pane(pane)
+            except cdp.GrantPaused as exc:
+                paused = exc  # the other browser can hold a confirmed grant
+                continue
+            if grant is not None:
+                return access, grant
+        if paused:
+            raise paused
+        return None
 
     def has_grant(self, pane, identity, *, nonblocking=False):
         return (self.server.has_grant(pane, identity, nonblocking=nonblocking)

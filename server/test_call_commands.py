@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import attention
 import call_commands
+import call_worker
 import call_commands_eval
 from own_time import own_time
 import server
@@ -58,7 +59,7 @@ class InterpretTest(unittest.TestCase):
                 worker = mock.Mock(return_value={'action': 'answer'})
                 text = 'x' * 200
                 self.assertEqual(call_commands.interpret(text, now=NOW, zone=zone, classify=worker).action, 'answer')
-                worker.assert_called_once_with(text, local)
+                worker.assert_called_once_with(text, local, '')
 
     def test_snooze_default_and_valid_custom_minutes(self):
         for fields, minutes in (({}, 120), ({'minutes': 90}, 90), ({'minutes': 1}, 1), ({'minutes': 1440}, 1440)):
@@ -114,19 +115,28 @@ class InterpretTest(unittest.TestCase):
                          stamp('2026-11-01T01:45:00-05:00'))
 
     def test_unsure_keeps_a_question_or_supplies_the_default(self):
-        self.assertEqual(interpret('unsure', question=' Which one? ').question, 'Which one?')
+        self.assertEqual(interpret('unsure', question=' Which one? ').question,
+                         "Which one? Or reply 'send: <your text>' to send it to the tab.")
         self.assertEqual(interpret('unsure').question, call_commands.DEFAULT_QUESTION)
         self.assertEqual(interpret('unsure', question='  ').question, call_commands.DEFAULT_QUESTION)
 
     def test_worker_request_path_payload_and_timeout(self):
         with mock.patch.dict('os.environ', {'TETHER_CALL_WORKER_URL': 'http://127.0.0.1:8765/'}), \
                 mock.patch.object(call_commands, 'urlopen', return_value=BytesIO(b'{"action":"calls_on"}')) as open_url:
-            self.assertEqual(call_commands.classify('Calls on', '2026-11-22T14:40:00+05:30'), {'action': 'calls_on'})
+            self.assertEqual(call_commands.classify('Calls on', '2026-11-22T14:40:00+05:30', 'Merge?'), {'action': 'calls_on'})
         request, = open_url.call_args.args
         self.assertEqual(request.full_url, 'http://127.0.0.1:8765/command')
         self.assertEqual(request.get_method(), 'POST')
-        self.assertEqual(json.loads(request.data), {'text': 'Calls on', 'now_local': '2026-11-22T14:40:00+05:30'})
+        self.assertEqual(json.loads(request.data), {'text': 'Calls on', 'now_local': '2026-11-22T14:40:00+05:30',
+                                                    'question': 'Merge?'})
         self.assertEqual(open_url.call_args.kwargs, {'timeout': 8})
+
+    def test_worker_accepts_a_question_with_control_characters_or_too_long(self):
+        for question in ('Merge \x1b[31mPR 12\x1b[0m?\x00\ud800', 'x' * 900):
+            with self.subTest(question=question[:20]), \
+                    mock.patch.object(call_commands, 'urlopen', return_value=BytesIO(b'{"action":"calls_on"}')) as open_url:
+                call_commands.classify('Calls on', '2026-11-22T14:40:00+05:30', question)
+                self.assertTrue(call_worker.valid_request(json.loads(open_url.call_args.args[0].data), True))
 
     def test_only_explicit_worker_busy_response_survives_interpretation(self):
         for status, body, expected in ((503, b'{"busy":true}', 'BrainBusy'),
@@ -206,7 +216,7 @@ class ExecuteTest(unittest.TestCase):
         self.assertEqual(self.execute(interpret('calls_on')), {'result': 'command', 'reason': 'Calls are back on.'})
         self.planner.calls_back_on.assert_called_once_with()
         self.assertEqual(self.execute(interpret('unsure', question='Which one?')),
-                         {'result': 'question', 'reason': 'Which one?'})
+                         {'result': 'question', 'reason': 'Which one? ' + call_commands.SEND_HINT})
         self.attention.act.assert_not_called()
         self.planner.set_dnd.assert_not_called()
 
@@ -426,6 +436,13 @@ class TeamsAnswerTest(unittest.TestCase):
                 self.send.assert_not_called()
                 self.assertEqual(self.store.ask('%7', 'thread-a')['id'], newer['ask_id'])
 
+    def test_classifier_reads_the_answer_with_the_question_of_its_card(self):
+        self.worker.return_value = {'action': 'unsure'}
+        for extra, question in (({}, 'Pick a plan.'), ({'question': 'Until when?'}, 'Until when?')):
+            with self.subTest(question=question):
+                self.submit('Yes', dict(self.target, **extra))
+                self.assertEqual(self.worker.call_args.args, ('Yes', '2026-11-22T14:40:00+05:30', question))
+
     def test_empty_bypass_keeps_the_ask(self):
         self.assertEqual(self.submit('send:  ')['result'], 'failed')
         self.send.assert_not_called()
@@ -476,7 +493,7 @@ class AskPasteCases:
                       own_time(terminal, sleep=mock.Mock(), monotonic=count(step=.05).__next__)):
             self.enterContext(patch)
 
-    def read_draft(self, *_):
+    def read_draft(self, *_, **_options):
         loaded = ''
         for call in reversed(self.run.call_args_list):
             command = call.args[0][1]
@@ -488,7 +505,7 @@ class AskPasteCases:
         return loaded.splitlines()
 
     def test_unconfirmed_delivery_fails_and_keeps_the_ask(self):
-        def read(*args):
+        def read(*args, **_options):
             if any(call.args[0][1] == 'send-keys' for call in self.run.call_args_list):
                 raise RuntimeError('The input box is unreadable.')
             return self.read_draft(*args)
@@ -504,7 +521,7 @@ class AskPasteCases:
                          ['Enter'])
 
     def test_unverified_paste_fails_and_keeps_the_ask(self):
-        def read(*args):
+        def read(*args, **_options):
             return ['A different draft.']
 
         with mock.patch.object(terminal, 'prompt_draft', side_effect=read), \
@@ -518,7 +535,7 @@ class AskPasteCases:
         self.assertNotIn('send-keys', [call.args[0][1] for call in self.run.call_args_list])
 
     def test_replacement_draft_after_enter_fails_and_keeps_the_ask(self):
-        def read(*args):
+        def read(*args, **_options):
             if any(call.args[0][-1] == 'Enter' for call in self.run.call_args_list):
                 return ['The person typed a different draft.']
             return self.read_draft(*args)
@@ -554,7 +571,7 @@ class AskPasteCases:
 
         self.run.side_effect = run
         with mock.patch.object(terminal, 'prompt_draft',
-                               side_effect=lambda *_: [f'[Pasted Content {len(pasted)} chars]']):
+                               side_effect=lambda *_, **_options: [f'[Pasted Content {len(pasted)} chars]']):
             result = self.submit('Detail ' * 200)
         self.assertEqual(result['result'], 'failed')
         self.assertIn('unconfirmed', result['reason'])

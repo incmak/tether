@@ -93,11 +93,12 @@ def _runs(pid, command, started, *, strict=False):
 
 
 def _monitor_process(pid, task, started, ticks):
-    if not _runs(pid, task['command'], started):
+    if not _runs(pid, task['command'], None):
         return False
     if task.get('reported') is None:
         return False  # The stop needs both records. The listing can use older, incomplete starts.
-    # The Monitor process starts between its tool call and its result. Allow a scheduler clock tick.
+    # The Monitor process starts between its tool call and its result, however long an approval or a busy
+    # machine holds it back. Allow a scheduler clock tick.
     begun = procinfo.start_ms(ticks) / 1000
     if not started - .05 <= begun <= task['reported'] + .05:
         return False

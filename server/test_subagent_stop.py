@@ -21,7 +21,52 @@ from test_subagents import CLAUDE_332_TASK_RECORDS, shell_completion_record
 
 LIST_HINT = ('↑/↓ to select · Enter to view · f to foreground · x to stop · '
              'ctrl+x ctrl+k to stop all agents · Esc to close')
+HISTORY_HINT = '↑/↓ to navigate · enter to show · esc to close'
+TYPED = '──────────\n❯\xa0/tasks\n──────────\n'
 DETAIL_HINT = '← to go back · Esc/Enter/Space to close · x to stop · f to foreground'
+
+
+class Claude358TasksTests(unittest.TestCase):
+    """B1730: live 2.1.358 /tasks screens with several running agents."""
+    FOLDER = Path(__file__).parent / 'fixtures' / 'claude_2.1.358_more_agents'
+
+    def screen(self, name):
+        return terminal.ANSI_SGR.sub('', (self.FOLDER / f'{name}.ansi').read_text())
+
+    def test_the_new_footers_count_as_open_dialogs(self):
+        for name in ('tasks_list_120', 'tasks_list_60', 'tasks_detail_120', 'tasks_detail_60'):
+            with self.subTest(name=name):
+                screen = self.screen(name)
+                self.assertTrue(stop.dialog_open(screen))
+                self.assertTrue(stop.tasks_panel_open(screen))
+        history = self.screen('tasks_list_120').replace('x to stop · ', '').replace('f to foreground · ', '')
+        self.assertTrue(stop.dialog_open(history))
+
+    def test_only_the_dimmed_prompt_that_was_read_is_a_suggestion(self):
+        rule = '──────────'
+        for box, prompt, suggested in (
+                ('❯ \x1b[2mcheck\x1b[0m', ['❯ check'], True),
+                ('\x1b[2mnot a prompt\x1b[0m', ['❯ check'], False),
+                ('❯ \n  ', ['❯ ', '  '], False),
+                ('❯ \x1b[2mother\x1b[0m', ['❯ check'], False)):
+            with self.subTest(box=box), patch.object(terminal, 'capture', return_value=f'{rule}\n{box}\n{rule}\n'):
+                self.assertEqual(stop.only_suggested({}, None, prompt), suggested)
+
+    def test_lists_and_details_read_at_both_widths(self):
+        for name in ('tasks_list_120', 'tasks_list_60'):
+            with self.subTest(name=name):
+                screen = self.screen(name)
+                listed = stop.rows(screen)
+                self.assertEqual(len(listed), 7)
+                self.assertTrue(stop.verified_list(screen, listed))
+        for name, number in (('tasks_detail_120', 7), ('tasks_detail_60', 7)):
+            with self.subTest(name=name):
+                screen = self.screen(name)
+                self.assertTrue(stop.detail_open(screen))
+                target = {'task': False, 'labels': [f'Probe agent {number}'], 'kind': 'general-purpose',
+                          'body': 'Use Bash with command "sleep 900" in the foreground with timeout 600000, then reply done.'}
+                self.assertTrue(stop.verified_detail(screen, target, 0))
+                self.assertFalse(stop.verified_detail(screen, dict(target, labels=['Probe agent 2']), 0))
 
 
 class RowsTests(unittest.TestCase):
@@ -88,6 +133,13 @@ class RowsTests(unittest.TestCase):
                          ['Shell one', 'Shell two', 'Agent one', 'Agent two', 'Old agent'])
 
 
+def framed(text):
+    """A panel as Claude draws it: the rule at column 0, an indented body, a blank row and the key hints."""
+    body, hint = text.rstrip('\n').rsplit('\n', 1)
+    rows = body.rstrip('\n').split('\n') + ['', hint]
+    return '● Earlier chat text\n\n' + '▔' * 80 + '\n' + ''.join(f'  {row}'.rstrip() + '\n' for row in rows)
+
+
 class FakeTasks:
     def __init__(self, meta):
         self.meta = meta
@@ -113,20 +165,26 @@ class FakeTasks:
         self.agent_details = {}  # name index -> (elapsed text, prompt)
         self.shell_details = {}  # shell index -> (runtime text or None, command)
         self.summary_only = False
+        self.redraw = None  # Changes the drawn screen: redraw(screen) -> screen
 
     def screen(self):
+        drawn = self.draw()
+        return self.redraw(drawn) if self.redraw else drawn
+
+    def draw(self):
         if not self.open:
             return self.before or f'──────────\n❯ {self.draft}\n──────────\n'
         if self.detail:
             hint = DETAIL_HINT.replace(' · x to stop', '') if self.stopped else DETAIL_HINT
             if self.viewing is not None and self.viewing < len(self.shells):
                 runtime, command = self.shell_details.get(self.viewing, (None, self.shells[self.viewing]))
-                return ('Shell details\n\nStatus:   running\n' + (f'Runtime:  {runtime}\n' if runtime else '')
-                        + f'Command:  {command}\n\nOutput:\nNo output available\n\n{hint}')
+                shown_runtime = f'Runtime:  {runtime}\n' if runtime else ''
+                return framed(f"{self.detail_header or 'Shell details'}\n\nStatus:   running\n{shown_runtime}"
+                              f'Command:  {command}\n\nOutput:\nNo output available\n\n{hint}')
             index = len(self.names) - 1 if self.viewing is None else self.viewing - len(self.shells)
             elapsed, prompt = self.agent_details.get(index, ('28s', 'Wait'))
             header = self.detail_header or f'general-purpose › {self.names[index]}'
-            return (f'{header}\n{elapsed} · 42.3k tokens · 1 tool · Haiku 5.5\n\n   Progress\n   › Bash(sleep 600)\n\n'
+            return framed(f'{header}\n{elapsed} · 42.3k tokens · 1 tool · Haiku 5.5\n\n   Progress\n   › Bash(sleep 600)\n\n'
                     f'   Prompt\n   {prompt}\n\n{hint}')
         if self.after_move and any(key in (('Down',), ('Up',)) for key in self.keys):
             return self.after_move
@@ -136,11 +194,12 @@ class FakeTasks:
                          for index, name in enumerate(self.names))
         if self.summary_only:
             # Claude Code 2.1.325 with one kind of task: a summary line and no section header.
-            return f'Background\n{len(self.shells)} active shells\n\n{shells}\n\n{LIST_HINT}'
-        return ('Background\n2 active agents\n'
+            return framed(f'Background\n{len(self.shells)} active shells\n\n{shells}\n\n{LIST_HINT}')
+        return framed('Background\n2 active agents\n'
                 + (f'  Shells ({len(self.shells)})\n{shells}\n\n' if self.shells else '')
                 + '  Local agents (2)\n' + rows + '\n'
-                + ('❯' if self.stopped else ' ') + '   Earlier in this session (2)\n' + LIST_HINT)
+                + ('❯' if self.stopped else ' ') + '   Earlier in this session (2)\n\n'
+                + (HISTORY_HINT if self.stopped else LIST_HINT))
 
     def __call__(self, argv, **kwargs):
         self.commands.append(argv)
@@ -366,6 +425,17 @@ class StopTests(unittest.TestCase):
             self.stop()
         self.assertEqual(self.pane.commands, [])
 
+    def test_workflow_agent_refused_without_terminal_writes(self):
+        run = self.meta.parent / 'workflows' / 'wf_1'
+        run.mkdir(parents=True)
+        (run / 'journal.jsonl').write_text('{"type":"started","agentId":"flow"}\n')
+        os.utime(run / 'journal.jsonl', (1800000001, 1800000001))
+        source = self.meta.with_name(self.meta.name.replace('.meta.json', '.jsonl'))
+        (run / 'agent-flow.jsonl').write_bytes(source.read_bytes())
+        with self.assertRaisesRegex(stop.StopError, 'belongs to a workflow'):
+            self.stop('flow')
+        self.assertEqual(self.pane.commands, [])
+
     def test_invalid_ids_and_non_claude_refused_without_terminal_access(self):
         for identifier in ('../alpha', '', 'a/b', None, 'a' * 65):
             with self.subTest(identifier=identifier), self.assertRaises(stop.StopError):
@@ -393,18 +463,40 @@ class StopTests(unittest.TestCase):
         self.assertTrue(self.stop()['ok'])
         self.assertEqual(self.pane.keys[0], ('Escape',))
 
-    def test_dialog_that_will_not_close_gets_only_three_escapes(self):
+    def test_dialog_that_will_not_close_gets_one_escape(self):
         self.pane.closes = False
         with self.assertRaisesRegex(stop.StopError, 'tasks dialog did not close'):
             self.stop()
-        self.assertEqual(self.pane.keys.count(('Escape',)), 3)
+        self.assertEqual(self.pane.keys.count(('Escape',)), 1)
 
-    def test_leftover_dialog_that_will_not_close_gets_only_three_escapes(self):
+    def test_a_late_x_redraw_gets_one_escape_after_it_shows(self):
+        late = []
+
+        def redraw(drawn):
+            if self.pane.keys[-1:] != [('x',)]:
+                return drawn
+            late.append(drawn)
+            if len(late) <= 4:  # The old detail view, with its stop action.
+                return drawn.replace(DETAIL_HINT.replace(' · x to stop', ''), DETAIL_HINT)
+            self.pane.detail = False
+            return self.pane.draw()
+
+        self.pane.redraw = redraw
+        self.assertTrue(self.stop()['ok'])
+        self.assertGreater(len(late), 4)
+        self.assertEqual(self.pane.keys[-2:], [('x',), ('Escape',)])
+
+    def test_an_x_that_never_shows_gets_no_escape(self):
+        self.pane.redraw = lambda drawn: drawn.replace(DETAIL_HINT.replace(' · x to stop', ''), DETAIL_HINT)
+        self.stop()
+        self.assertEqual(self.pane.keys[-1], ('x',))
+
+    def test_leftover_dialog_that_will_not_close_gets_one_escape(self):
         self.pane.open = True
         self.pane.closes = False
         with self.assertRaisesRegex(stop.StopError, 'tasks dialog did not close'):
             self.stop()
-        self.assertEqual(self.pane.keys, [('Escape',)] * 3)
+        self.assertEqual(self.pane.keys, [('Escape',)])
 
     def test_readonly_panel_is_not_closed_with_escape(self):
         self.pane.before = 'Settings: Status   Config   Usage\nSome usage\nEsc to close'
@@ -413,19 +505,20 @@ class StopTests(unittest.TestCase):
         self.assertEqual(self.pane.keys, [])
 
     def test_changed_list_after_move_refuses_stop_and_closes(self):
-        self.pane.after_move = ('Background\nLocal agents (1)\n❯ ● Different task    running · Haiku 5.5\n' + LIST_HINT)
+        self.pane.after_move = framed('Background\nLocal agents (1)\n❯ ● Different task    running · Haiku 5.5\n' + LIST_HINT)
         with self.assertRaisesRegex(stop.StopError, 'Could not identify'):
             self.stop()
         self.assertNotIn(('x',), self.pane.keys)
         self.assertEqual(self.pane.keys[-1], ('Escape',))
 
-    def test_navigation_is_bounded_at_40_keys(self):
-        self.pane.after_move = (
+    def test_navigation_sends_no_second_down_on_an_unmoved_list(self):
+        self.pane.after_move = framed(
             'Background\nLocal agents (2)\n❯ ● Beta wait    running · Haiku 5.5\n'
             '  ● Alpha wait    running · Haiku 5.5\n' + LIST_HINT)
         with self.assertRaisesRegex(stop.StopError, 'Could not reach'):
             self.stop()
-        self.assertEqual(self.pane.keys.count(('Down',)), 40)
+        self.assertEqual(self.pane.keys.count(('Down',)), 1)
+        self.assertEqual(self.pane.keys[-1], ('Down',))
         self.assertNotIn(('x',), self.pane.keys)
 
     def test_key_failure_still_closes_and_does_not_expose_subprocess_output(self):
@@ -541,22 +634,131 @@ class ProcessStopTests(unittest.TestCase):
         self.pane.shell_details[1] = (None, 'sleep 600')  # The detail view shows the real command.
         self.assertTrue(self.stop('shell02')['ok'])
 
-    def test_task_detail_header_is_checked_before_x(self):
-        for header, success in (('Shell › sleep 600', True), ('Second wait', True), ('Unrelated task', False)):
-            with self.subTest(header=header):
+    def test_task_detail_command_is_checked_before_x(self):
+        # Claude opens the detail itself when only one task runs. 2.1.325 and 2.1.327 draw a different header.
+        for header, command, success in (('Shell details', 'sleep 600', True), ('Second wait\nshell', 'sleep 600', True),
+                                         ('sleep 600\nshell', 'other command', False)):
+            with self.subTest(header=header, command=command):
                 self.setUp()
                 self.make_tasks(bind_shell=success)
                 self.pane = FakeTasks(self.meta)
-                self.pane.detail = True
+                self.pane.shells, self.pane.shell_details = ['sleep 600'], {0: (None, command)}
+                self.pane.detail, self.pane.viewing = True, 0
                 self.pane.detail_header = header
                 self.pane.on_stop = self.terminal_stop
                 if success:
                     self.assertTrue(self.stop('shell02')['ok'])
                 else:
-                    with self.assertRaisesRegex(stop.StopError, 'Could not identify that task. Stop it in the terminal.'):
+                    with self.assertRaisesRegex(stop.StopError, 'Could not identify that task'):
                         self.stop('shell02')
                     self.assertNotIn(('x',), self.pane.keys)
                 self.assertEqual(self.pane.keys[-1], ('Escape',))
+
+    def assert_veto(self, keys, message='Could not identify'):
+        """The full key trace. Every veto ends the operation: no other key follows, not even Escape."""
+        with self.assertRaisesRegex(stop.StopError, message):
+            self.stop('shell02')
+        self.assertEqual(self.pane.keys, keys)
+
+    def shell_in_detail(self, command='sleep 600'):
+        self.make_tasks(bind_shell=False)
+        self.pane = FakeTasks(self.meta)
+        self.pane.shells, self.pane.shell_details = ['sleep 600'], {0: (None, command)}
+        self.pane.detail, self.pane.viewing = True, 0
+
+    def test_command_in_chat_above_the_panel_is_not_the_detail(self):
+        # Main read the first "Command:" row on the screen, pressed x on the other shell and then Escape.
+        self.shell_in_detail('sleep 9999')
+        self.pane.redraw = lambda drawn: drawn.replace('● Earlier chat text', '  Command:  sleep 600')
+        self.assert_veto([('-l', '/tasks'), ('Enter',)])
+
+    def test_command_in_the_output_is_not_the_detail(self):
+        self.shell_in_detail()
+        self.pane.redraw = lambda drawn: drawn.replace('Command:  sleep 600', '').replace(
+            'No output available', 'Command:  sleep 600')
+        self.assert_veto([('-l', '/tasks'), ('Enter',)])
+
+    def test_monitor_with_the_same_command_is_not_the_shell(self):
+        # Main pressed x on the monitor and then Escape.
+        self.shell_in_detail()
+        self.pane.redraw = lambda drawn: drawn.replace('Shell details', 'Monitor details').replace('Command:', 'Script: ')
+        self.assert_veto([('-l', '/tasks'), ('Enter',)])
+
+    def test_navigation_hint_in_chat_is_not_the_panels(self):
+        # Main pressed Down because it found the hint in the rows above the panel.
+        self.make_tasks(bind_shell=False)
+        self.pane.at = 0
+        self.pane.redraw = lambda drawn: drawn.replace('↑/↓ to select · ', '').replace(
+            '● Earlier chat text', '↑/↓ to select · Esc to close')
+        self.assert_veto([('-l', '/tasks'), ('Enter',)])
+
+    def test_x_to_stop_in_chat_is_not_a_panel_to_close(self):
+        # Main pressed Escape, which interrupts Claude.
+        self.make_tasks(bind_shell=False)
+        self.pane.before = '● Then press\n  x to stop\n──────────\n❯ \n──────────\n'
+        self.assert_veto([])
+
+    def test_x_to_stop_in_chat_after_tasks_did_not_open_gets_no_escape(self):
+        self.make_tasks(bind_shell=False)
+        self.pane.redraw = lambda drawn: ('● Then press\n  x to stop\n──────────\n❯ \n──────────\n'
+                                          if self.pane.open else drawn)
+        self.assert_veto([('-l', '/tasks'), ('Enter',)], 'did not open|Could not identify')
+
+    def test_list_that_changes_after_it_was_read_gets_no_enter(self):
+        self.make_tasks(bind_shell=False)
+        self.pane.at = 1
+        self.pane.redraw = lambda drawn: drawn.replace('▔' * 80, '═' * 80)
+        self.assert_veto([('-l', '/tasks'), ('Enter',)])
+
+    def test_question_that_opens_before_enter_gets_no_enter(self):
+        # Main pressed Enter, which would confirm "1. Background anyway (tasks will be stopped)".
+        self.make_tasks(bind_shell=False)
+        question = (Path(__file__).parent / 'fixtures/claude_2.1.330_agent_bar/background_session_dialog.txt').read_text()
+        self.pane.redraw = lambda drawn: question if self.pane.keys else drawn
+        self.assert_veto([('-l', '/tasks')], 'Could not verify /tasks')
+
+    def test_only_the_active_input_box_proves_tasks_was_typed(self):
+        folder = Path(__file__).parent / 'fixtures'
+        question = (folder / 'claude_2.1.330_agent_bar/background_session_dialog.txt').read_text()
+        panel = (folder / 'claude_2.1.358_tasks/list_history_selected.txt').read_text()
+        rule = '─' * 40 + '\n'
+        self.assertTrue(stop.tasks_typed(f'● Chat\n\n{rule}❯\xa0/tasks\n{rule}  ? for shortcuts\n'))
+        for name, screen in (
+                ('chat above a question', '---\n❯ /tasks\n\n' + question),
+                ('an old box above a question', f'{rule}❯ /tasks\n{rule}\n{question}'),
+                ('an old box above a panel', f'{rule}❯ /tasks\n{rule}\n{panel}'),
+                ('a second draft row', f'{rule}❯ /tasks\n  more text\n{rule}'),
+                ('no closing rule', f'{rule}❯ /tasks\n')):
+            with self.subTest(name=name):
+                self.assertFalse(stop.tasks_typed(screen))
+
+    def test_a_dialog_under_a_thin_rule_is_open(self):
+        # Claude 2.1.358 draws "─" over its dialogs since 2026-12-25. Before, the rule was "▔".
+        path = Path(__file__).parent / 'fixtures/claude_2.1.358_tasks/agent_detail_thin_rule.txt'
+        self.assertTrue(stop.dialog_open(path.read_text()))
+
+    def test_go_back_hint_in_chat_gets_no_left(self):
+        self.shell_in_detail('sleep 9999')
+        self.pane.redraw = lambda drawn: drawn.replace('← to go back · ', '').replace(
+            '● Earlier chat text', '  ← to go back')
+        self.assert_veto([('-l', '/tasks'), ('Enter',)])
+
+    def test_another_dialog_with_a_way_back_gets_no_escape(self):
+        other = framed('Plugin details\n\nexample\n\n← to go back · ↑/↓ to navigate · Esc to close')
+        self.assertTrue(stop.dialog_open(other))
+        with patch.object(stop, 'visible', return_value=other), patch.object(stop, 'press') as press, \
+                self.assertRaises(stop.ScreenVeto):
+            stop.close({}, None, lambda _: None)
+        press.assert_not_called()
+
+    def test_exact_process_fallback_still_works_after_a_veto(self):
+        self.shell_in_detail('sleep 9999')
+        self.pane.redraw = lambda drawn: drawn.replace('● Earlier chat text', '  Command:  sleep 600')
+        with patch.object(stop, 'stop_process', return_value=True) as signal, \
+                patch.object(stop, 'confirm', return_value={'ok': True}):
+            self.assertEqual(self.stop('shell02'), {'ok': True})
+        signal.assert_called_once()
+        self.assertEqual(self.pane.keys, [('-l', '/tasks'), ('Enter',)])
 
     def test_task_ambiguous_shells_refuse_with_task_error(self):
         self.make_tasks(bind_shell=False)
@@ -730,6 +932,7 @@ class ProcessStopTests(unittest.TestCase):
         sessions.mkdir(exist_ok=True)
         (sessions / f'{self.entry["owner_pid"]}.json').write_text(json.dumps({'version': '9.9.9'}))
         with patch.object(stop, 'SESSIONS', sessions):
+            self.assertIn('2.1.', stop.with_version(self.entry, 'Could not verify /tasks in the input box.'))
             message = stop.with_version(self.entry, 'Could not identify that agent. Stop it in the terminal.')
             self.assertIn('Claude Code 9.9.9', message)
             self.assertEqual(stop.with_version(self.entry, 'That agent is not running.'), 'That agent is not running.')
@@ -983,11 +1186,22 @@ class RealScreenTests(unittest.TestCase):
         chat = 'Background\nShells\n● sleep 600  running\n'
         self.assertEqual(stop.rows(chat + screen), stop.rows(screen))
 
+    def test_every_captured_panel_is_verified(self):
+        fixtures = Path(__file__).parent / 'fixtures'
+        captures = sorted(path for path in fixtures.glob('claude_2.1.*_tasks/*.txt') if 'no_sections' not in path.name)
+        self.assertGreater(len(captures), 10)
+        for path in captures:
+            screen = path.read_text()
+            with self.subTest(capture=f'{path.parent.name}/{path.name}'):
+                if not stop.dialog_open(screen):
+                    continue  # Too narrow for its key hints, or not the panel: main presses nothing here either.
+                self.assertEqual((stop.panel(screen) or {}).get('view'), 'detail' if stop.detail_open(screen) else 'list')
+
     def test_list_refuses_without_background_title(self):
         screen = (self.FOLDER_327 / 'list.txt').read_text().replace('  Background\n', '')
         self.assertEqual(stop.rows(screen), [])
         target = {'task': True, 'labels': ['sleep 600'], 'body': 'sleep 600'}
-        with patch.object(stop, 'visible', side_effect=['❯ /tasks', screen]), patch.object(stop, 'press') as press:
+        with patch.object(stop, 'visible', side_effect=[TYPED, screen]), patch.object(stop, 'press') as press:
             with self.assertRaisesRegex(stop.StopError, 'Could not identify that task'):
                 stop.stop_selected({}, target, None, lambda _: None)
         self.assertEqual([call.args[1:] for call in press.call_args_list], [('-l', '/tasks'), ('Enter',)])
@@ -1002,7 +1216,7 @@ class RealScreenTests(unittest.TestCase):
                     if only_match:
                         listed = listed.replace('  ❯ ● sleep 600             running\n', '').replace(
                             '    ● sleep 600', '  ❯ ● sleep 600')
-                    with patch.object(stop, 'visible', side_effect=['❯ /tasks', listed]), \
+                    with patch.object(stop, 'visible', side_effect=[TYPED, listed]), \
                             patch.object(stop, 'press') as press, \
                             self.assertRaisesRegex(stop.StopError, 'Could not identify that task'):
                         stop.stop_selected({}, target, None, lambda _: None)
@@ -1011,9 +1225,11 @@ class RealScreenTests(unittest.TestCase):
     def test_matching_monitor_suffix_appears_during_selection(self):
         screen = (self.FOLDER_327 / 'list.txt').read_text().replace('    Shells', '    Monitors').replace(
             '  ❯ ● Stop canary monitor', '    ● Stop canary monitor').replace('    ● sleep 600', '  ❯ ● sleep 600')
-        changed = screen.replace('Stop canary monitor   running', 'Stop canary monitor   running · unknown')
+        # The Up shows (the cursor is on the monitor) together with the new suffix.
+        changed = screen.replace('  ❯ ● sleep 600', '    ● sleep 600').replace(
+            '    ● Stop canary monitor   running', '  ❯ ● Stop canary monitor   running · unknown')
         target = {'task': True, 'labels': ['Stop canary monitor'], 'body': 'sleep 599'}
-        with patch.object(stop, 'visible', side_effect=['❯ /tasks', screen, changed]), \
+        with patch.object(stop, 'visible', side_effect=[TYPED, screen, changed]), \
                 patch.object(stop, 'press') as press, self.assertRaisesRegex(stop.StopError, 'Could not identify that task'):
             stop.stop_selected({}, target, None, lambda _: None)
         self.assertEqual([call.args[1:] for call in press.call_args_list], [('-l', '/tasks'), ('Enter',), ('Up',)])
@@ -1169,6 +1385,8 @@ class AgentBarTests(unittest.TestCase):
                 self.reads.append(position)
                 if callable(screen):
                     screen = screen()
+                if '-e' not in args:
+                    screen = terminal.ANSI_SGR.sub('', screen)
                 return subprocess.CompletedProcess(args, 0, screen, '')
             self.assertEqual(args[1], 'send-keys')
             self.assertEqual(args[4:], [key])
@@ -1356,10 +1574,9 @@ class AgentBarTests(unittest.TestCase):
     def test_second_down_with_a_rowless_redraw_cannot_authorize_escape(self):
         prompt, pill, *_ = self.wide_frames()
         refused = pill[0].replace('waiting on 1 shell, 1 monitor', 'waiting on 2 shells')
-        with self.assertRaisesRegex(stop.StopError, 'agent bar did not close') as raised:
+        with self.assertRaisesRegex(stop.StopError, 'Could not reach'):
             self.drive([prompt, pill, (refused, None)])
         self.assertEqual(self.keys, ['Down', 'Down'])
-        self.assertEqual(str(raised.exception.__cause__.__context__), stop.BAR_ID_ERROR)
 
     def test_prompt_footer_that_mimics_the_pill_never_gets_a_second_escape(self):
         frames = self.wide_frames()
@@ -1582,19 +1799,83 @@ class AgentBarTests(unittest.TestCase):
             self.drive(frames, fresh=lambda: self.agent.update(state='finished'))
         self.assertEqual(self.keys, ['Down', 'Down', 'Down', 'Escape'])
 
-    def test_navigation_stops_after_eight_down_keys(self):
+    def test_navigation_sends_no_key_while_the_last_one_does_not_show(self):
         prompt = self.screen('prompt_waiting_shell_monitor')
         with self.assertRaisesRegex(stop.StopError, 'Could not reach that agent'):
-            self.drive([(prompt, 'Down')] * 8 + [(prompt, None)])
-        self.assertEqual(self.keys, ['Down'] * 8)
+            self.drive([(prompt, 'Down'), (prompt, None)])
+        self.assertEqual(self.keys, ['Down'])
 
-    def test_cleanup_stops_after_three_escape_keys(self):
+    def test_a_late_redraw_gets_no_second_key(self):
+        """B1730: a second Down before the first showed moved the cursor past the agent that x then stopped."""
+        def late(before, after):
+            reads = []
+            return lambda: after if reads.append(1) or len(reads) > 3 else before
+
+        frames = self.wide_frames()
+        names = [screen for screen, _ in frames]
+        for index in range(1, 4):
+            frames[index] = (late(names[index - 1], names[index]), frames[index][1])
+        frames[4] = (late(names[3], names[4]), 'Escape')
+        frames[5] = (late(names[4], names[5]), None)
+        self.assertEqual(self.drive(frames), {'ok': True, 'state': 'stopped'})
+        self.assertEqual(self.keys, ['Down', 'Down', 'Down', 'x', 'Escape'])
+
+    def more_screen(self, name, styled=False):
+        folder = self.FOLDER.parent / 'claude_2.1.358_more_agents'
+        text = (folder / f'{name}.ansi').read_text()
+        return text if styled else terminal.ANSI_SGR.sub('', text)
+
+    def test_a_scrolled_list_under_a_status_line_reads(self):
+        """B1730: 5 agents show; "↓ N more" and "↑ N more" count the rest."""
+        cases = {'waiting_idle_120': ('prompt', None, 2), 'waiting_focus_first_120': ('row', 1, 2),
+                 'waiting_focus_middle_120': ('row', 5, 1), 'waiting_focus_last_120': ('row', 5, 0),
+                 'waiting_focus_last_60': ('row', 5, 0), 'focus_scrolled_60': ('row', 5, 0)}
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                bar = stop.agent_bar(self.more_screen(name))
+                self.assertEqual((bar['focus'], bar['selected'], bar['below']), expected)
+                self.assertEqual(len(bar['rows']), 6)
+        middle = self.more_screen('waiting_focus_middle_120')
+        self.assertIsNone(stop.agent_bar(middle.replace('↑ 1 more', 'unknown')))
+        self.assertIsNone(stop.agent_bar(middle.replace('↓ 1 more', '↓ 1 more\n  something else')))
+
+    def test_stop_reaches_an_agent_listed_or_below_the_list(self):
+        for number, names in ((1, ('idle_120', 'focus_first_120')),
+                              (7, ('idle_120', 'focus_first_120', 'focus_middle_120', 'focus_last_120'))):
+            with self.subTest(agent=number):
+                self.agent.update(description=f'Probe agent {number}', waiting={'shell': 1, 'monitor': 0})
+                *moves, last = [self.more_screen(f'waiting_{name}') for name in names]
+                frames = [*((screen, 'Down') for screen in moves), (last, 'x'),
+                          (last.replace('x to stop', 'x to clear'), 'Escape'),
+                          (self.more_screen('waiting_idle_120'), None)]
+                self.assertEqual(self.drive(frames), {'ok': True, 'state': 'stopped'})
+                self.assertEqual(self.keys, ['Down'] * len(moves) + ['x', 'Escape'])
+
+    def test_more_above_is_read_apart_from_more_below(self):
+        # A scroll changes "above"; an agent that starts changes only "below", which is no sign that Down showed.
+        for name, above, below in (('first', 0, 2), ('last', 2, 0)):
+            bar = stop.agent_bar(terminal.ANSI_SGR.sub('', self.more_screen(f'waiting_focus_{name}_120')))
+            self.assertEqual((bar['above'], bar['below']), (above, below))
+
+    def test_a_cut_name_below_the_list_refuses_before_any_key(self):
+        self.agent.update(description='Probe agent 7', waiting={'shell': 1, 'monitor': 0})
+        with self.assertRaisesRegex(stop.StopError, 'too narrow'):
+            self.drive([(self.more_screen('waiting_focus_last_60', styled=True), None)])
+        self.assertEqual(self.keys, [])
+
+    def test_a_dimmed_suggestion_is_not_a_draft_and_typed_text_is(self):
+        self.agent.update(description='Probe agent 7', waiting={'shell': 1, 'monitor': 0})
+        screen = self.more_screen('waiting_focus_last_60', styled=True)
+        with self.assertRaisesRegex(stop.StopError, 'unsent draft'):
+            self.drive([(screen.replace('\x1b[2mcheck', 'check'), None)])
+        self.assertEqual(self.keys, [])
+
+    def test_cleanup_sends_no_second_escape_while_the_first_does_not_show(self):
         frames = self.wide_frames()
         stopped = frames[4][0]
         with self.assertRaisesRegex(stop.StopError, 'agent bar did not close'):
-            self.drive([*frames[:4], (stopped, 'Escape'), (stopped, 'Escape'),
-                        (stopped, 'Escape'), (stopped, None)])
-        self.assertEqual(self.keys, ['Down', 'Down', 'Down', 'x', 'Escape', 'Escape', 'Escape'])
+            self.drive([*frames[:4], (stopped, 'Escape'), (stopped, None)])
+        self.assertEqual(self.keys, ['Down', 'Down', 'Down', 'x', 'Escape'])
 
 
 if __name__ == '__main__':

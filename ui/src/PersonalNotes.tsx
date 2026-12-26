@@ -7,6 +7,7 @@ import { agentTabs, startTab } from './backlogSend'
 import { usePanelPoll } from './panelProps'
 import { Bone } from './Skeleton'
 import { VoiceField } from './VoiceField'
+import { sendMessage } from './delivery'
 import './PersonalNotes.css'
 
 export type NoteKind = 'todo' | 'note' | 'later'
@@ -142,7 +143,7 @@ function KindRadioGroup({ value, onChange, label }: { value: NoteKind; onChange:
 /** Send directly to the conversation thread shown in the picker; the server rejects a changed thread (409). */
 async function sendBoundToTab(api: Api, pane: Pane, message: string) {
   if (!pane.thread) throw new Error('This tab has no active conversation yet.')
-  await api('message', { session: pane.id, thread: pane.thread, message })
+  await sendMessage(api, { session: pane.id, thread: pane.thread, message })
   return pane.thread
 }
 
@@ -352,7 +353,7 @@ function NoteCard({ item, category, categories, now, panes, api, busy, starting,
     </div>
     {unlinkedLaunch && (
       <div className="backlog-undo" role="status">
-        <span>{unlinkedLaunch.label} — link not saved ({unlinkedLaunch.error})</span>
+        <span>{unlinkedLaunch.label}: link not saved ({unlinkedLaunch.error})</span>
         <button type="button" className="link-button" disabled={busy} onClick={onRetryLink}>Retry link</button>
         {unlinkedPane && onOpenPane && <button type="button" className="link-button" onClick={() => onOpenPane(unlinkedPane)}>Open</button>}
         <button type="button" className="icon-button" aria-label="Dismiss" onClick={onDismissUnlinked}><X size={14} /></button>
@@ -700,7 +701,7 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
         <div className="backlog-empty pnotes-empty">
           <StickyNote size={26} aria-hidden="true" />
           <p><strong>Your manual space</strong></p>
-          <p>Keep personal todos, quick notes, and later action items here. Agents never auto-pick from this tab — tap <strong>Tab</strong> on any item when you want to hand it off.</p>
+          <p>Keep personal todos, quick notes, and later action items here. Agents never auto-pick from this tab. Tap <strong>Tab</strong> on any item when you want to hand it off.</p>
         </div>
       )}
 

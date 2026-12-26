@@ -19,7 +19,9 @@ export interface FileEntry {
 }
 export interface SecretsWire { on: boolean; expires_at: number | null }
 export interface FileList { path: string; parent?: string | null; repo?: string | null; entries: FileEntry[]; truncated: boolean; secrets?: SecretsWire }
-export interface FileSearch { path: string; q?: string; hits: FileEntry[]; truncated: boolean; timed_out?: boolean }
+export interface FileSearch { path: string; q?: string; hits: FileEntry[]; truncated: boolean; timed_out?: boolean; skipped?: { secret: number }; secrets?: SecretsWire }
+/** What a search did not look into, or an empty text. */
+export const secretsLeftOut = (count: number | undefined) => count ? `${count} secret ${count === 1 ? 'folder was' : 'folders were'} not searched.` : ''
 export interface FileStat {
   path: string
   name?: string
@@ -64,7 +66,19 @@ export const filesUrl = {
   secrets: () => 'files/secrets',
   /** Browser URLs (not through api()): image previews, the full view and downloads. */
   raw: (path: string, download = false) => `/mobile/api/files/raw?path=${q(path)}${download ? '&download=1' : ''}`,
+  /** A resized WebP copy: small (256 px) for grid tiles, large (1024 px) for the details pane. v changes with the file, so the browser asks again. */
+  thumb: (path: string, size: 'small' | 'large', modified: number | null) => `/mobile/api/files/thumb?path=${q(path)}&size=${size}&v=${modified ?? 0}`,
 }
+
+const RAW_THUMB_BYTES = 8_000_000
+/** Pictures to try for one grid tile, best first. The server cannot resize some kinds (SVG, AVIF, HEIC); a small original then stands in. */
+export function thumbSources(path: string, entry: { size: number | null; modified: number | null }): string[] {
+  const original = entry.size !== null && entry.size <= RAW_THUMB_BYTES ? [filesUrl.raw(path)] : []
+  return /\.svg$/i.test(path) ? original : [filesUrl.thumb(path, 'small', entry.modified), ...original]
+}
+/** The sources of one larger picture. A GIF keeps its motion, and the original always comes last. */
+export const pictureSources = (path: string, entry: { modified: number | null }): string[] =>
+  /\.(svg|gif)$/i.test(path) ? [filesUrl.raw(path)] : [filesUrl.thumb(path, 'large', entry.modified), filesUrl.raw(path)]
 
 /** The secrets window as the server sends it: {on, expires_at} in epoch seconds. */
 export function readSecrets(data: Partial<SecretsWire> | null | undefined): SecretsState {
@@ -141,3 +155,16 @@ export const gitText = (state: string | null | undefined) => ({
   M: 'Changed, not committed', modified: 'Changed, not committed', A: 'Added, not committed', added: 'Added, not committed',
   '?': 'Not tracked', '': 'No changes', untracked: 'Not tracked', D: 'Deleted', R: 'Renamed', clean: 'Clean', ignored: 'Ignored by git',
 } as Record<string, string>)[state ?? ''] ?? state ?? 'No changes'
+
+/** A typed or pasted path as the server takes it: quotes and file:// go, and a path without a start counts from `folder`. The server expands ~ and folds "..". */
+export function typedPath(text: string, folder: string): string {
+  let path = text.trim().replace(/^(["'])(.*)\1$/, '$2')
+  if (/^file:\/\//i.test(path)) {
+    path = path.replace(/^file:\/\/[^/]*/i, '')
+    try { path = decodeURIComponent(path) } catch { /* A bare % is part of the name. */ }
+  }
+  return path === '~' || path.startsWith('~/') || path.startsWith('/') ? path : joinPath(folder, path)
+}
+
+/** Said when a link or a typed path names a file the explorer hides. */
+export const SECRET_FILE = 'That file is in a secret folder. Turn on “Show secret folders” to see it.'

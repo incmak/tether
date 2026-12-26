@@ -109,6 +109,7 @@ class ProjectTests(unittest.TestCase):
         self.assertLess(text.index('## Claims of absence'), text.index('## Watchers'))
         self.assertLess(text.index('## Watchers'), text.index('## New tabs and reviewers'))
         self.assertIn('not evidence of absence', text)
+        self.assertIn('add a "Not checked:" line that names it', text)  # B1546: the same marker as the autonomy rule
         self.assertLess(text.index('## Naming tabs'), text.index('## Claims of absence'))
         self.assertLess(text.index('## Claims of absence'), text.index('## New tabs and reviewers'))
         self.assertLess(text.index('## Tab icon'), text.index('## New tabs and reviewers'))
@@ -405,7 +406,9 @@ class ProjectTests(unittest.TestCase):
             projects.unpin(PID, '../project.json', 4)
 
     def test_notes_list_new_badge_and_soft_delete(self):
+        self.assertFalse(projects.has_notes(PID))
         projects.write_note(PID, 'MEMORY.md', '- [Build](build.md)\n')
+        self.assertTrue(projects.has_notes(PID))
         projects.write_note(PID, 'build.md', '---\nname: build\ndescription: How to build\n---\nRun make.\n')
         names = {item['name']: item for item in projects.notes(PID)}
         self.assertEqual(names['build.md']['title'], 'build')

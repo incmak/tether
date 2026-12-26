@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import uuid
@@ -130,6 +131,9 @@ class Replay:
         elif 'agent' not in self.row_order:
             name = 'list'
             screen = self.list_without_sections.read_text().replace('❯ ●', '  ●')
+            if screen.startswith('  Background\n'):
+                # The 2.1.327 capture was saved without the rule that Claude draws above the panel.
+                screen = (FIXTURE / 'list.txt').read_text().splitlines(keepends=True)[0] + screen
             selected = {'subagent_shell': 'sleep 601', 'monitor': 'Stop canary monitor', 'shell': 'sleep 600'}
             screen = screen.replace(f'  ● {selected[kind]}', f'❯ ● {selected[kind]}')
             screen = screen.replace('sleep 600', COMMANDS['shell']).replace('Stop canary monitor', MONITOR)
@@ -388,7 +392,7 @@ class StopCanaryTests(unittest.TestCase):
                 self.assertEqual([kind for kind, _ in self.replay.opened],
                                  [*inspected, 'shell', 'monitor', 'shell', 'monitor'])
 
-    def test_failed_detail_keeps_every_frame_in_order_including_text_above_dialog(self):
+    def test_unverified_detail_ends_the_run_and_keeps_every_frame_including_text_above_dialog(self):
         email = '@'.join(('person', 'example' + '.com'))
         before = f'Heading /private/example/log and {email}\n'
 
@@ -400,7 +404,8 @@ class StopCanaryTests(unittest.TestCase):
         self.assertEqual(self.run_canary(change)[0], 1)
         report = json.loads(self.report.read_text())
         self.assertIn('dialog changed', report['tasks']['agent']['error'])
-        self.assertEqual(self.replay.stopped, ['shell', 'monitor'])
+        self.assertEqual(self.replay.stopped, [])
+        self.assertEqual(self.replay.mode, 'detail')  # No Escape goes to a panel that is not verified (B1499).
         directory = Path(report['screens_dir'])
         self.assertEqual(directory, self.report.with_name('report-screens'))
         names = report['screens']
@@ -495,10 +500,15 @@ class StopCanaryTests(unittest.TestCase):
 
                 self.assertEqual(self.run_canary(change)[0], 1)
                 if name == 'list':
-                    self.assertEqual(self.replay.keys, [('-l', '/tasks'), ('Enter',), ('Escape',)] * 3)
+                    # An unknown hint gets no further key, not even Escape, and ends the run (B1499).
+                    self.assertEqual(self.replay.keys, [('-l', '/tasks'), ('Enter',)])
                     self.assertEqual(self.replay.stopped, [])
-                else:
+                elif replacement == 'k to stop':
+                    # Still a panel Claude can draw, so Escape closes it and the other tasks go on.
                     self.assertEqual(self.replay.stopped, ['shell', 'monitor'])
+                else:
+                    self.assertEqual(self.replay.mode, 'detail')
+                    self.assertEqual(self.replay.stopped, [])
                 self.assertFalse(self.state.exists())
 
     def test_unconfirmed_stop_fails_without_skipping_other_stops(self):
@@ -662,6 +672,39 @@ class StopCanaryTests(unittest.TestCase):
         self.assertIn('The subagent must not start any other tools.', literal[end:])
         self.assertIn('Use Bash with command "sleep 600", run_in_background true', literal[end:])
         self.assertIn('Use Monitor with description "Stop canary monitor", command "sleep 599"', literal[end:])
+
+    def test_2_1_349_running_agent_is_ready_once_its_own_shell_runs(self):
+        # 2.1.349 keeps a waiting subagent running instead of finished and waiting.
+        agent = {'id': 'a1', 'background': True, 'description': AGENT, 'state': 'running'}
+        shell = {'kind': 'shell', 'command': COMMANDS['shell'], 'state': 'running', 'parent': None}
+        monitor = {'kind': 'monitor', 'description': MONITOR, 'command': COMMANDS['monitor'],
+                   'state': 'running', 'parent': None}
+        child = {'kind': 'shell', 'command': 'sleep 601', 'state': 'running', 'parent': 'a1'}
+        listed = {'agents': [agent], 'tasks': [shell, monitor, child]}
+        self.assertIsNone(canary.expected_tasks({**listed, 'tasks': [shell, monitor]}, agent_shell=True))
+        self.assertIsNone(canary.expected_tasks({**listed, 'tasks': [shell, monitor, {**child, 'parent': 'other'}]},
+                                                agent_shell=True))
+        # 2.1.330 to 2.1.348 and 2.1.352 run the child shell before the agent turns waiting; only waiting counts there.
+        self.assertIsNone(canary.expected_tasks(listed, waiting_agent=True))
+        tasks = canary.expected_tasks(listed, agent_shell=True)
+        self.assertEqual(tasks, {'agent': agent, 'shell': shell, 'monitor': monitor})
+
+    def test_each_version_waits_for_its_own_agent_ready_state(self):
+        class Ready(Exception):
+            pass
+
+        registry = self.fixtures.parent / 'registry.json'
+        for version, waiting in (('2.1.327', False), ('2.1.330', True), ('2.1.348', True), ('2.1.349', False),
+                                 ('2.1.351', False), ('2.1.352', True), ('2.1.353', True), ('2.1.354', True),
+                                 ('2.1.355', True), ('2.1.356', True),
+                                 ('2.1.357', True), ('2.1.358', True)):
+            registry.write_text(json.dumps({'version': version}))
+            with self.subTest(version=version), \
+                    patch.object(canary, 'expected_tasks', side_effect=Ready) as expected, self.assertRaises(Ready):
+                canary.exercise(SimpleNamespace(listing=lambda _entry: {}), {'registry': registry},
+                                {'version': version}, None, None, None, None)
+            self.assertEqual(expected.call_args.kwargs,
+                             {'waiting_agent': waiting, 'agent_shell': version in ('2.1.349', '2.1.351')})
 
     def test_cleanup_stops_claude_then_tmux_and_waits_for_descendants(self):
         events = []

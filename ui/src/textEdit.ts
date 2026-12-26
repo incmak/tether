@@ -1,7 +1,8 @@
 import { Sha256 } from './sha256'
 
-/** What an editor gives its viewer: the current text, and a way to make the current text the new clean point after a save. */
-export type EditorHandle = { text: () => string; saved: () => void }
+/** What an editor gives its viewer. dirty: the text differs from the clean point now; onDirty can report that later.
+ *  saved: the text that a save wrote is the new clean point. Text typed during the save stays dirty. */
+export type EditorHandle = { text: () => string; dirty: () => boolean; saved: (text: string) => void }
 
 export type EditorProps = {
   /** The text the editor starts with. The editor reports dirty against it. */

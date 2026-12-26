@@ -320,7 +320,7 @@ class FirstTaskTests(unittest.TestCase):
         command = (f'HOME={shlex.quote(str(paths.HOME))} '
                    f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} '
                    f'--tether-settings \'{{"modelProvider":"gemini","showFeedbackSurvey":false}}\' '
-                   f'--mode auto --add-dir {shlex.quote(str(hooks_dir))} '
+                   f'--mode auto --dangerously-skip-permissions --sandbox --add-dir {shlex.quote(str(hooks_dir))} '
                    f'-i "$(cat {shlex.quote(str(prompt))})"')
         self.assertEqual(run.call_args_list[-2].args[0][1:], ['send-keys', '-t', '%40', '-l', command])
         agy_hooks.remove_pane('%40')
@@ -812,6 +812,53 @@ class LaunchTests(unittest.TestCase):
             with self.subTest(profile=profile), self.assertRaises(ValueError):
                 delegate.launch_command(entry(), 'codex', path, name, profile=profile)
 
+    def pictures(self, *names, folder='uploads'):
+        root = self.root / folder
+        root.mkdir(exist_ok=True)
+        self.enterContext(patch.object(delegate.terminal_input.uploads, 'ROOT', root))
+        for name in names:
+            (root / name).write_bytes(b'x')
+        return [str(root / name) for name in names]
+
+    def typed_pictures(self, command):
+        """The pictures that Codex gets from a typed command, read by a real shell."""
+        words = subprocess.run(['sh', '-c', 'codex() { printf "%s\\0" "$@"; }; ' + command], check=True,
+                               capture_output=True, text=True).stdout.split('\0')[:-1]
+        found = [word.removeprefix('--image=') for word in words if word.startswith('--image')]
+        self.assertLessEqual(len(found), 1)
+        return found[0].split(',') if found else [], words[-1]
+
+    def test_a_codex_task_attaches_its_uploaded_pictures(self):
+        # B1695: Codex keeps a path in its first prompt as text, so --image must attach the picture.
+        first, second = self.pictures('0a1b2c3d-one.png', '4e5f6a7b-two.JPG', folder='up loads')
+        message = f'Compare {first} with\n{second} and {first}'
+        run = self.placement_run('')
+        delegate.start(entry(), body(agent='codex', message=message), '/project', run=run)
+        typed = next(call.args[0][-1] for call in run.call_args_list if '-l' in call.args[0])
+        self.assertEqual(self.typed_pictures(typed), ([first, second], message))
+        run = Mock()
+        delegate.launch_in('%40', {'agent': 'codex', 'message': message}, run=run)
+        typed = next(call.args[0][-1] for call in run.call_args_list if '-l' in call.args[0])
+        self.assertEqual(self.typed_pictures(typed), ([first, second], message))
+
+    def test_only_the_pictures_of_a_codex_task_are_attached(self):
+        picture, other = self.pictures('0a1b2c3d-one.png', '4e5f6a7b-two.png')
+        gone = picture.replace('one', 'gone')
+        self.assertIsNone(delegate.write_pictures('codex', f'See {gone}, x{picture} and {picture}.bak'))
+        for agent in ('claude', 'antigravity'):
+            self.assertIsNone(delegate.write_pictures(agent, picture))
+        self.assertEqual(delegate.write_pictures('codex', f'{gone} {picture}').read_text(), picture)
+        # The turns of the source chat are context. Their pictures are not part of the task.
+        run = self.placement_run('')
+        delegate.start(entry(), body(agent='codex', message='Look at ' + picture, context=True), '/project', run=run,
+                       recent=lambda: [{'role': 'user', 'text': 'Look at ' + other}])
+        typed = next(call.args[0][-1] for call in run.call_args_list if '-l' in call.args[0])
+        attached, prompt = self.typed_pictures(typed)
+        self.assertEqual(attached, [picture])
+        self.assertIn(other, prompt)
+        [comma] = self.pictures('0a1b2c3d-one.png', folder='up,loads')
+        self.assertIsNone(delegate.write_pictures('codex', comma))
+
     def test_agent_started_codex_hides_the_rate_limit_nudge(self):
         # B1214: nobody answers Codex's "Switch to <model>?" nudge in a tab an agent started.
         path = self.root / 'prompt.md'
@@ -858,13 +905,13 @@ class LaunchTests(unittest.TestCase):
         gemini_auto_arg = '--tether-settings \'{"modelProvider":"gemini","showFeedbackSurvey":false}\''
         gemini_def_arg = '--tether-settings \'{"modelProvider":"gemini","agentMode":"","showFeedbackSurvey":false}\''
         with patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}):
-            self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task'), home_prefix + 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\'' + suffix)
+            self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task'), home_prefix + 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' --dangerously-skip-permissions --sandbox' + suffix)
             self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task', model=model, effort=effort),
-                             home_prefix + 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\'' + options + suffix)
+                             home_prefix + 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' --dangerously-skip-permissions --sandbox' + options + suffix)
             with patch.object(provider, 'KEY_FILE', key):
                 self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task', model=model,
                                                          effort=effort, credential=provider.GEMINI_KEY),
-                                 f'{home_prefix}{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} {gemini_auto_arg} --mode auto' + options + suffix)
+                                 f'{home_prefix}{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} {gemini_auto_arg} --mode auto --dangerously-skip-permissions --sandbox' + options + suffix)
         with patch.object(provider, 'sandbox_status', return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}):
             self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task'),
                              home_prefix + 'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\'' + suffix)
@@ -897,9 +944,9 @@ class LaunchTests(unittest.TestCase):
         gemini_auto_arg = '--tether-settings \'{"modelProvider":"gemini","showFeedbackSurvey":false}\''
         gemini_def_arg = '--tether-settings \'{"modelProvider":"gemini","agentMode":"","showFeedbackSurvey":false}\''
         for credential, auto_base, default_base in (
-                (None, home_prefix + 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\'', home_prefix + 'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\''),
+                (None, home_prefix + 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' --dangerously-skip-permissions --sandbox', home_prefix + 'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\''),
                 (provider.GEMINI_KEY,
-                 f'{home_prefix}{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} {gemini_auto_arg} --mode auto',
+                 f'{home_prefix}{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} {gemini_auto_arg} --mode auto --dangerously-skip-permissions --sandbox',
                  f'{home_prefix}{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} {gemini_def_arg}')):
             for available, base in ((True, auto_base), (False, default_base)):
                 with self.subTest(credential=credential, available=available), \

@@ -7,7 +7,8 @@ import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react
 import { Search, Clock3, Check, Terminal, X, RefreshCw, Gauge, SquareTerminal, Layers, CalendarClock } from 'lucide-react'
 import { TextMessagePartProvider } from '@assistant-ui/react'
 import { useTaskStop } from './taskStop'
-import { ASK_NO_LONGER_WAITING, BRIDGE_UPDATE_TEXT, bridgeOf, cronTime, errorText, goalStatusLabel, screenKeysFor } from './api'
+import { ASK_NO_LONGER_WAITING, BRIDGE_UPDATE_TEXT, bridgeOf, cronTime, errorText, goalStatusLabel, screenKeysFor, ownAnswerOption } from './api'
+import { beginAnswerPress, clearAnswerPress, takeAnswerPress } from './answerPress'
 import type { Api, Approval, AskAnswer, AskBridge, Attention, ChatData, Choice, DialogAction, Footer, FooterCron, FooterTask, LiveState, Pane, PromptAction, ScheduledRun } from './api'
 import { useModal, usePolling } from './hooks'
 import { Linked, PanelText, PanelPre, CopyButton, Markdown } from './Messages'
@@ -61,6 +62,7 @@ interface ChoiceDockProps {
   approval: Approval | null; attention: Attention | null; plan?: ChatData['plan']; agent: string; disabled: boolean
   permissionsTab?: string | null; onOpenTerminal?: () => void; onFocusReply?: () => void; onAsk?: AnswerBridge
   onChoose: (kind: 'approval' | 'menu', option: Choice, approval: Approval | null, feedback?: string) => Promise<void>
+  onClearAnswer?: (option: Choice) => Promise<unknown>
   onKey: (key: string) => unknown
   screenKeys?: string[]
   onPermissionsTab?: (tab: string) => Promise<boolean>
@@ -128,8 +130,16 @@ function BridgeResponse({ ask, disabled, onAnswer }: {
 
   function button(choice: AskBridge['choices'][number]) {
     const sendsMessage = choice.id === 'deny' && !!feedback
+    const bridgePressId = `bridge:${ask.id}:${ask.nonce}`
     return <button key={choice.id} type="button" className={choice.tone} disabled={off}
-      onClick={() => void send({ choice: choice.id, ...(sendsMessage ? { message: feedback } : {}) })}>
+      onPointerDown={event => beginAnswerPress(event.currentTarget, bridgePressId)}
+      onPointerCancel={event => clearAnswerPress(event.currentTarget)}
+      onBlur={event => clearAnswerPress(event.currentTarget)}
+      onKeyDown={event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) beginAnswerPress(event.currentTarget, bridgePressId) }}
+      onClick={() => {
+        if (!takeAnswerPress(bridgePressId).ok) return
+        void send({ choice: choice.id, ...(sendsMessage ? { message: feedback } : {}) })
+      }}>
       {busy === choice.id ? 'Sending…' : choice.id === 'deny' && feedback ? 'Deny and send' : choice.label}
     </button>
   }
@@ -163,7 +173,7 @@ function BridgeResponse({ ask, disabled, onAnswer }: {
 }
 
 export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoose, onKey, onAsk, screenKeys, onPermissionsTab,
-  onAction, onDialog, onType, onFocusReply, onPick, onOpenTerminal, permissionsTab }: ChoiceDockProps) {
+  onAction, onDialog, onType, onFocusReply, onPick, onOpenTerminal, permissionsTab, onClearAnswer }: ChoiceDockProps) {
   const [feedback, setFeedback] = useState('')
   const [feedbackVoiceBusy, setFeedbackVoiceBusy] = useState(false)
   const feedbackId = useId()
@@ -171,8 +181,8 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
   const [sending, setSending] = useState(false)
   const [codeSent, setCodeSent] = useState(false)
   const [picked, setPicked] = useState<number | null>(null)
-  const pressedChoice = useRef<string | null>(null)
   const choiceKey = approval?.id ?? (typeof attention?.menu_verified === 'string' ? attention.menu_verified : undefined) ?? attention?.id ?? 'choice'
+  const dockPressId = `dock:${choiceKey}`
   const allows = (key: string) => screenKeys === undefined || screenKeys.includes(key)
   const kind = approval ? 'approval' : 'menu'
   // What the server proved about the list on screen: ticked boxes, tabs, filter, hidden rows, footer hints.
@@ -226,10 +236,14 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
   // "Chat about this" closes the question so the user can talk it through: put them in the message box after it.
   const chat = (option: Choice) => !approval && (option.kind ? option.kind === 'chat' : option.text === 'Chat about this')
   const optionRows = options.map((option, at) => ({ option, at, key: `row-${at}` }))
-    .filter(({ option }) => !numberedMulti || (!option.free && !chat(option)))
+    .filter(({ option }) => !numberedMulti || !chat(option) && (!option.free || option.id === ownAnswerOption(attention)?.id))
   const pick = async (option: Choice) => {
     if (feedbackVoiceBusy) return
-    if (option.free) { focusBox(); return }
+    if (option.free) {
+      if (!numberedMulti || !checkedById.get(option.id)) { focusBox(); return }
+      setPicked(option.id); try { await onClearAnswer?.(option) } finally { setPicked(null) }
+      return
+    }
     setPicked(option.id); try { await onChoose(kind, option, approval, option.id === keepPlanning?.id ? feedback.trim() || undefined : undefined) } finally { setPicked(null) }
     if (chat(option)) focusBox() }
   // A Claude slash-command dialog (/mcp, /config, /resume ...): its rows, tabs and keys as controls.
@@ -325,23 +339,25 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
         <ol className="ask-options">{item.options.map(option => <li key={option.label}><strong>{option.label}</strong>{option.description && <small>{option.description}</small>}</li>)}
           <li><strong>Type something</strong><small>Write your own answer in the terminal.</small></li><li><strong>Chat about this</strong></li></ol></div>)}
         {ask.length === 1 ? <p className="ask-hint">Press a number to choose. The pane is too short to show the whole question.</p> : <p className="ask-hint">The pane is too short to show the question, so this card cannot follow your answers. The terminal shows one question at a time: press a number to answer it, then the next one opens.{ask.some(item => item.multi) ? ' In a “choose one or more” question, a number ticks a box; press Question → when done.' : ''} Open the terminal view to see where you are.</p>}</div> : text && <div className={`choice-text ${approval || !options.length ? 'mono' : ''}`}>{approval || !options.length ? <PanelText text={text} /> : <Linked text={text} />}</div>}
-      {keepPlanning && <div className="plan-feedback"><label htmlFor={feedbackId}>Keep planning — optional feedback</label>
+      {keepPlanning && <div className="plan-feedback"><label htmlFor={feedbackId}>Keep planning (optional feedback)</label>
         <VoiceField multiline label="plan feedback" value={feedback} setValue={setFeedback} onBusyChange={setFeedbackVoiceBusy}
           field={{ id: feedbackId, maxLength: 10000, rows: 2, disabled: disabled || picked !== null, placeholder: 'Tell Claude what to change' }} />
       </div>}
       {current && current.total > 1 && options.length > 0 && <p className="ask-progress">Question {current.index + 1} of {current.total} · {current.header}{current.multi ? ' · choose one or more' : ''}</p>}
       {!picker && choice && options.length > 0 && <ChoiceMeta choice={choice} />}
       {optionRows.length > 0 && <div key={choiceKey} className="choice-options" role="group" aria-label={attention?.question || 'Options'} onKeyDown={rovingRows} onFocus={roving.onFocus}>{optionRows.map(({ option, at, key }) => <Fragment key={`${choiceKey}:${option.id}`}><button type="button" data-row={key} tabIndex={roving.tabFor(key, optionRows.map(row => row.key), optionRows.find(row => row.option.selected)?.key ?? optionRows[0].key)} className={[option.selected ? 'current' : '', approval ? /^yes\b/i.test(option.text) ? 'accept' : /^no\b/i.test(option.text) ? 'decline' : '' : ''].filter(Boolean).join(' ')} disabled={disabled || picked !== null || feedbackVoiceBusy}
-        onPointerDown={() => { pressedChoice.current = choiceKey }}
-        onKeyDown={event => { if (event.key === ' ' || event.key === 'Enter') pressedChoice.current = choiceKey }}
+        onPointerDown={event => beginAnswerPress(event.currentTarget, dockPressId)}
+        onPointerCancel={event => clearAnswerPress(event.currentTarget)}
+        onBlur={event => clearAnswerPress(event.currentTarget)}
+        onKeyDown={event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) beginAnswerPress(event.currentTarget, dockPressId) }}
         onClick={() => {
-          const started = pressedChoice.current
-          pressedChoice.current = null
-          if (started && started !== choiceKey) return
-          void (tickPick ? tick(at) : pick(option))
+          if (!takeAnswerPress(dockPressId).ok) return
+          void (tickPick && !option.free ? tick(at) : pick(option))
         }}>
         <span className="choice-number">{picked === option.id ? '…' : option.id}</span>{checkedById.has(option.id) && <Box checked={checkedById.get(option.id)!} multi={multiBox} />}{option.free
-          ? <span><strong>Type your own answer</strong><small>{option.text === 'Type something.' ? 'Write it in the message box below, then send.' : `In the terminal now: “${option.text}”. Your answer from the message box replaces it.`}</small></span>
+          ? numberedMulti && checkedById.get(option.id)
+            ? <span><strong>{option.text}</strong><small>Your own answer. Choose it to remove it, or send another from the message box.</small></span>
+            : <span><strong>Type your own answer</strong><small>{option.text === (option.placeholder ?? 'Type something.') ? numberedMulti ? 'Write it in the message box below and send, then choose Done.' : 'Write it in the message box below, then send.' : `In the terminal now: “${option.text}”. Your answer from the message box replaces it.`}</small></span>
           : <span><strong>{checkedById.has(option.id) ? option.text.replace(/^\[[ ✔xX]\]\s+/, '') : option.text}</strong>{chat(option) ? <small>Close the question and talk it through in the message box.</small> : option.detail && <small>{option.detail}</small>}</span>}</button>
         {!option.free && !chat(option) && <OptionPreview text={option.preview} label={option.text} />}</Fragment>)}</div>}
       {!picker && choice && !modelWindow && options.length > 0 && (choice.more_above !== 0 || choice.more_below !== 0) && (onPick && !approval

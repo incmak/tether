@@ -30,6 +30,7 @@ from terminal_input import DeliveryUnknown, DraftError, UnconfirmedDelivery
 
 OWNER = '0f8fad5b-d9cb-469f-a165-70867728950e'
 HELPER = '1f8fad5b-d9cb-469f-a165-70867728950e'
+NEW_OWNER = '3f8fad5b-d9cb-469f-a165-70867728950e'
 OTHER = '2f8fad5b-d9cb-469f-a165-70867728950e'
 REVIEW_SEND = server.review_send
 UNCONFIRMED_HELPER = "Tether cannot confirm that helper's conversation right now. Try again in a moment."
@@ -70,6 +71,10 @@ class Tmux:
         self.calls.append((args, kwargs))
         if args == [paths.TMUX, 'display-message', '-p', '#{pid}:#{start_time}']:  # auto_resume.server_id on a close
             return subprocess.CompletedProcess(args, 0, stdout='10:20\n')
+        if args[:3] == [paths.TMUX, 'list-panes', '-a']:
+            rows = ''.join('\t'.join((pane, '', '', raw, '$1', '', '', '', '')) + '\n'
+                           for pane, raw in self.options.items())
+            return subprocess.CompletedProcess(args, 0, stdout=rows)
         if args[:4] == [paths.TMUX, 'display-message', '-p', '-t'] and args[5] == '#{pane_pid}\t#{pane_current_command}':
             assert kwargs == dict(capture_output=True, text=True, timeout=5)
             command = self.commands.get(args[4])
@@ -85,6 +90,8 @@ class Tmux:
             assert kwargs == dict(check=True, capture_output=True, timeout=5)
             self.options[args[4]] = args[6]
             return subprocess.CompletedProcess(args, 0)
+        if args[:2] == [paths.TMUX, 'capture-pane']:  # a waiting helper's screen: no usage-limit menu
+            return subprocess.CompletedProcess(args, 0, stdout='')
         raise AssertionError(args)
 
     def record(self):
@@ -182,6 +189,44 @@ class HelperTests(unittest.TestCase):
     def poll(self, now=1010, caller=True):
         return helpers.poll({'pane': '%13', 'session': '%12'}, self.entries[0] if caller else None,
                             self.entries, self.run, self.status, self.reply, self.timeline, now=lambda: now)
+
+    def test_rebind_moves_only_what_names_the_cleared_conversation_in_that_pane(self):
+        record = self.reset_record(home_pane='%12', home_thread=OWNER, root_pane='%12', root_thread=OWNER)
+        others = {'%14': dict(record, owner_pane='%99', home_pane='%99', root_pane='%99'),
+                  '%15': dict(record, owner_thread=OTHER, home_thread=OTHER, root_thread=OTHER),
+                  '%16': dict(record, owner_thread=OTHER, home_thread=OTHER)}
+        for pane, other in others.items():
+            self.run.options[pane] = json.dumps(other)
+        helpers.rebind('%12', OWNER, NEW_OWNER, self.run)
+        moved = dict(record, owner_thread=NEW_OWNER, home_thread=NEW_OWNER, root_thread=NEW_OWNER)
+        self.assertEqual(self.run.record(), moved)
+        self.assertEqual({pane: json.loads(self.run.options[pane]) for pane in others},
+                         dict(others, **{'%16': dict(others['%16'], root_thread=NEW_OWNER)}))
+
+    def test_rebind_moves_the_other_helpers_when_one_pane_is_gone(self):
+        record = self.reset_record()
+        self.run.options.update({'%14': json.dumps(record), '%15': json.dumps(record)})
+
+        def run(args, **kwargs):
+            if args[1] == 'display-message' and args[4] == '%13':
+                return subprocess.CompletedProcess(args, 1, stdout='\n')
+            return self.run(args, **kwargs)
+        with patch.object(helpers.syslog, 'syslog') as log:
+            helpers.rebind('%12', OWNER, NEW_OWNER, run)
+        self.assertEqual([json.loads(self.run.options[pane])['owner_thread'] for pane in ('%13', '%14', '%15')],
+                         [OWNER, NEW_OWNER, NEW_OWNER])
+        self.assertIn('%13', log.call_args.args[0])
+
+    def test_owner_sends_and_waits_after_clear(self):
+        self.entries[0]['thread'] = NEW_OWNER
+        self.assertEqual(self.request('send')[0], 409)
+        helpers.rebind('%12', OWNER, NEW_OWNER, self.run)
+        self.assertEqual(self.request('send')[0], 200)
+        self.reset_record()
+        helpers.rebind('%12', OWNER, NEW_OWNER, self.run)
+        self.assertEqual(self.request('wait')[0], 200)
+        self.entries[0]['thread'] = OTHER
+        self.assertEqual(self.request('send')[0], 409)
 
     def test_load_rejects_unowned_and_malformed_records_for_both_commands(self):
         for agent in ('claude', 'codex'):
@@ -623,6 +668,21 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(self.request('send'), (400, {'error': 'That session has ended. Select another tab.'}))
         self.send.assert_not_called()
 
+    def test_send_closes_the_usage_limit_menu_and_delivers_once(self):
+        self.status.return_value = {'state': 'Input needed'}
+        with patch.object(agent_tabs, 'clear_usage_limit_menu', return_value=True) as clear:
+            self.assertEqual(self.request('send')[0], 200)
+        clear.assert_called_once()
+        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.send.call_args.args[2], 'Idle')
+
+    def test_a_refused_send_presses_no_key_on_the_usage_limit_menu(self):
+        with patch.object(agent_tabs, 'clear_usage_limit_menu') as clear, \
+                patch.object(agent_tabs.review_links, 'check_agent_send', side_effect=ValueError(REVIEWER_SEND_ERROR)):
+            self.assertEqual(self.request('send'), (400, {'error': REVIEWER_SEND_ERROR}))
+        clear.assert_not_called()
+        self.send.assert_not_called()
+
     def test_load_rejects_missing_or_nonnumeric_sent_at(self):
         for sent_at in (None, True, False, '1000', [], {}):
             with self.subTest(sent_at=sent_at):
@@ -1013,6 +1073,7 @@ class HelperTests(unittest.TestCase):
             prompt.assert_not_called()
         with patch.object(delegate, 'start', return_value=('%13', 'Task')) as start, \
                 patch.object(agent_tabs, '_start_group', return_value=contextlib.nullcontext(('', 'Task', owner))), \
+                patch.object(agent_tabs, '_start_problem', return_value=None), \
                 patch.object(server, 'agent_folder', return_value=str(self.root)):
             self.assertEqual(self.request('start')[0], 201)
             self.assertEqual(start.call_args.kwargs['owner']['owner_thread'], OWNER)

@@ -181,6 +181,7 @@ class ContainerTests(unittest.TestCase):
         fresh.start()  # it does not know the old password, so it replaces the container
         self.assertEqual(len(self.runner.ran('run')), 2)
         self.assertEqual(len(self.runner.ran('rm')), 2)
+        self.assertTrue(all('-v' in call for call in self.runner.ran('rm')))  # no anonymous volume stays behind
 
     def test_failed_start_reports_and_leaves_no_password(self):
         self.runner.run_code = 125

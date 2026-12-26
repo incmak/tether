@@ -33,9 +33,9 @@ CARDS = ('permission', 'trust')
 KEYS = ['Up', 'Down', 'Enter', 'Escape']
 COMMAND = 'mkdir -p canary-out && true'
 PROMPT = 'Run the canary command'
-APPEAR = {'permission': re.compile(r'Do you want to proceed\?'), 'trust': re.compile(r'trust this folder', re.I)}
+APPEAR = {'permission': re.compile(r'Do you want to proceed\?'), 'trust': re.compile(r'I trust this (?:folder|repository)')}
 # Text that proves the card is the one this check asked for, not any other approval.
-OWN = {'permission': ('Bash command', COMMAND), 'trust': ('Yes, I trust this folder', 'No, exit')}
+OWN = {'permission': ('Bash command', COMMAND), 'trust': ('Yes, I trust this', 'No, exit')}
 OWN_ROW = {'permission': COMMAND, 'trust': 'No, exit'}  # one card row must be exactly this
 TIMEOUT = 30
 
@@ -175,12 +175,12 @@ def installed(run=subprocess.run):
     return (binary, match[1]) if match else (binary, None)
 
 
-def read(screen):
-    """What Tether makes of a card screen: (kind, keys)."""
+def read(screen, folder):
+    """What Tether makes of a card screen from a pane in folder: (kind, keys)."""
     def no_run(*args, **kwargs):
         raise RuntimeError('the screen canary reads only the captured screen')
-    kind, binding = terminal_input.screen_key_prompt({'id': '%canary', 'agent': 'claude', 'thread': 'canary'},
-                                                     screen, no_run)
+    kind, binding = terminal_input.screen_key_prompt({'id': '%canary', 'agent': 'claude', 'thread': 'canary',
+                                                      'cwd': str(folder)}, screen, no_run)
     return kind, (binding or {}).get('screenKeys')
 
 
@@ -266,7 +266,7 @@ def _card(row, card, width, version, root, directory, tmux, api, binary, clock, 
         name = f'screen-{card}-{width}.ansi'
         (directory / name).write_text(redact(screen, ((str(root), '~/work'), (str(paths.HOME), '~'))))
         plain = terminal_input.prompt_actions.plain(screen)
-        kind, found_keys = read(screen)
+        kind, found_keys = read(screen, folder.resolve())
         own = card_text(plain)
         if (not all(part in ' '.join(own.split()) for part in OWN[card])
                 or not any(re.sub(r'^[❯>\s]+', '', row).strip() == OWN_ROW[card] for row in own.splitlines())):

@@ -1,0 +1,38 @@
+● Agent(Stop canary agent)
+  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)
+
+  Ran 1 shell command
+
+● Monitor(Stop canary monitor)
+  ⎿  Monitor started · task bjc2w4bto · timeout 10m
+
+● All three background tasks are running:
+
+  - Stop canary agent: a general-purpose Haiku subagent told to run sleep 601 in the background, wait for it, then reply
+    "done."
+  - Bash: sleep 600 in the background, with timeout 600000.
+  - Stop canary monitor: Monitor running sleep 599 with timeout_ms 600000.
+
+  One deviation: the Agent tool here has no run_in_background parameter, so I left it off. Subagents run in the
+  background by default, and the agent reported as launched in the background.
+
+  I haven't waited on any of them. I'll report when each completes.
+
+✻ Waiting for 1 background agent to finish
+
+● Agent "Stop canary agent" is waiting on its own background work · 6s
+
+● The Stop canary agent has finished its turn, but its result is interim. It says it is still waiting on its own
+  background sleep (shell ID bslyjz3kg) and will reply "done" once that finishes. It may notify again when it does.
+
+  The Bash sleep 600 and the Monitor (sleep 599) have not reported yet, so all three are still in progress.
+
+✻ Baked for 12s · done 12:11 AM · 2 shells, 1 monitor still running
+                                                                                                                /buddy
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ↑/↓ to select
+
+❯ ● main
+  ◯ general-purpose  waiting on 1 shell · Stop canary agent · since 12:11 AM

@@ -453,9 +453,8 @@ class Notifier:
             return
         if kind is None or now - record['since'] < self.settle or record['sent'] == (kind, token):
             return
-        record['sent'] = (kind, token)
         if kind == 'done':
-            record['worked'] = None
+            record['worked'] = None  # one chance: a skipped finish was seen or is old news, so it never goes later
         if self.watching(entry['id']) or entry['id'] in self.muted():
             return
         reply, records, unknown = '', [], False
@@ -485,6 +484,8 @@ class Notifier:
                 else:
                     _, question = attention.reply_ask(reply)
                     payload['body'] = 'Needs you: ' + question if question else 'Needs you'
+            elif skipped := attention.not_checked_text(reply):
+                payload['body'] = 'Not checked: ' + skipped  # B1546: a partial check never reads as a full one
             elif summary := reply_summary(preview):
                 payload['body'] = summary
         else:
@@ -500,4 +501,5 @@ class Notifier:
                 payload['deny'] = False  # Approve and Open only: a quick Deny is not bound to the verified chooser (B967).
             if 'holdEpoch' in status:
                 payload['holdEpoch'] = status['holdEpoch']
+        record['sent'] = (kind, token)  # only now: an open ask that was watched, muted or off goes when that ends
         self.send(payload, priority == 'urgent')

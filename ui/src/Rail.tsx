@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode, type Ref } from 'react'
 import {
-  AudioLines, BellRing, Check, ClipboardList, Columns2, Columns3, Ellipsis, Folder,
+  AudioLines, BellRing, Check, ClipboardList, Columns2, Columns3, Ellipsis, Factory, Folder,
   FolderCog, Hand, Home, Images, Inbox, LayoutDashboard, LayoutGrid, LayoutTemplate, ListFilter, MessageCircle, PanelLeft, PanelsTopLeft,
   Rows2, Save, Settings, Square, SquareKanban, SquareSplitHorizontal, SquareSplitVertical, SquareTerminal, WifiOff,
 } from 'lucide-react'
@@ -75,6 +75,8 @@ interface RailProps {
   onBacklog: () => void
   reminders: { due: number; onOpen: () => void }
   work?: WorkLinks
+  onFactory?: () => void
+  factoryCount?: number
   usageOpen: boolean
   usageHidden: readonly string[]
   onUsage: () => void
@@ -166,8 +168,8 @@ function RailDivider() {
   return <span className="desktop-rail-divider" aria-hidden="true" />
 }
 
-export function LayoutChoices({ desk, zoomed, onCount, label = 'Layout choices' }: {
-  desk: DesktopLayout; zoomed: boolean; onCount: RailWorkspace['onCount']; label?: string
+export function LayoutChoices({ desk, zoomed, onCount, onSaved, label = 'Layout choices' }: {
+  desk: DesktopLayout; zoomed: boolean; onCount: RailWorkspace['onCount']; onSaved?: () => void; label?: string
 }) {
   return <div className="layout-switch" role="group" aria-label={label} onKeyDown={event => {
     if ((event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
@@ -182,6 +184,8 @@ export function LayoutChoices({ desk, zoomed, onCount, label = 'Layout choices' 
       <button key={label} type="button" aria-label={label} title={label}
         aria-pressed={!zoomed && desk.count === count && (count !== 2 || !!desk.stack === stack)}
         onClick={() => onCount(count, stack)}><Icon size={16} aria-hidden="true" /></button>)}
+    {onSaved && <button type="button" aria-label="Saved layouts" title="Save this layout or open a saved one" aria-haspopup="dialog"
+      onClick={onSaved}><Save size={16} aria-hidden="true" /></button>}
   </div>
 }
 
@@ -191,7 +195,7 @@ function LayoutMenu({ at, workspace, desk, close }: { at: Anchor; workspace: Rai
   const { zoomed, showSession, onCount, onSplit, recent, saved } = workspace
   const { newRight, newBelow, tmux } = useWords()
   const button = (direction: 'right' | 'down', name: string, title: string, icon: ReactNode) =>
-    <button type="button" aria-label={name} title={title} onClick={() => { close(); onSplit(direction) }}>{icon}{name}</button>
+    <button type="button" aria-label={name} title={title} data-ui={name} onClick={() => { close(); onSplit(direction) }}>{icon}{name}</button>
   return <PopMenu at={at} label="Layout" onClose={close} className="desktop-rail-menu">
     <div className="sheet-heading"><h2>Layout</h2></div>
     <div className="action-list">
@@ -252,7 +256,7 @@ function PanelsMenu({ at, workspace, desk, close }: { at: Anchor; workspace: Rai
 }
 
 export function Rail({ api, screen, desk, workspace, waiting, inboxCount, oldest, loading, error, sessions, selected,
-  onOpenPane, onScreen, onLive, layoutButton, onToggleInbox, onBacklog, reminders, work, usageOpen, usageHidden, onUsage, onSettings }: RailProps) {
+  onOpenPane, onScreen, onLive, layoutButton, onToggleInbox, onBacklog, reminders, work, onFactory, factoryCount, usageOpen, usageHidden, onUsage, onSettings }: RailProps) {
   const [menu, setMenu] = useState<{ kind: 'more' | 'layout' | 'panels' | 'running'; at: Anchor } | null>(null)
   const moreButton = useRef<HTMLButtonElement>(null)
   const close = () => setMenu(null)
@@ -318,6 +322,10 @@ export function Rail({ api, screen, desk, workspace, waiting, inboxCount, oldest
           title="Work board" onClick={work.onOpen}>
           <Figure count={work.asking}><SquareKanban /></Figure><span className="desktop-rail-label">Board</span>
         </button>}
+        {onFactory && <button type="button" className="app-rail-button" aria-label={factoryCount ? `Factory view, ${factoryCount} need you` : 'Factory view'}
+          title="Factory view" aria-haspopup="dialog" onClick={onFactory}>
+          <Figure count={factoryCount}><Factory /></Figure><span className="desktop-rail-label">Factory</span>
+        </button>}
       </div>
       <div className="desktop-rail-bottom">
         {connectionName && <span className="app-rail-button desktop-rail-connection" role="status" aria-label={connectionName}
@@ -332,8 +340,8 @@ export function Rail({ api, screen, desk, workspace, waiting, inboxCount, oldest
         {meters.length ? meters.map(({ id, name, used, tone, label }) =>
           <button key={id} type="button" className="app-rail-button desktop-rail-usage" data-tone={tone}
             aria-label={label} title={label} aria-haspopup="dialog" aria-expanded={usageOpen} onClick={onUsage}>
-            <strong>{used}%</strong>
-            <span className={`meter-bar ${tone}`} aria-hidden="true"><span style={{ width: `${used}%` }} /></span>
+            <strong>{used === null ? '–' : `${used}%`}</strong>
+            <span className={`meter-bar ${tone}`} aria-hidden="true"><span style={{ width: `${used ?? 0}%` }} /></span>
             {meters.length > 1 && <small>{name}</small>}
             <span className="desktop-rail-label">Used</span>
           </button>) : !allUsageHidden && <button type="button" className="app-rail-button desktop-rail-usage" aria-label="Plan usage"

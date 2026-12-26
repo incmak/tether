@@ -472,6 +472,16 @@ class Commands(unittest.TestCase):
         self.world.replies['%2'] = 'x' * (coordinator.MAX_REPLY + 5)
         result = self.world.act('%1', action='reply', pane='%2')
         self.assertEqual((len(result['reply']), result['truncated']), (coordinator.MAX_REPLY, True))
+        self.world.replies['%2'] = 'Short reply'
+        for cut in (True, False):
+            with self.subTest(cut=cut):
+                entries = self.world.fresh()
+                _, result = coordinator.act({'action': 'reply', 'pane': '%2'}, entries[0], entries, fresh=self.world.fresh,
+                                            lock=self.world.lock, run=self.world.tmux, status=self.world.status,
+                                            fresh_status=self.world.fresh_status, send=self.world.send,
+                                            last_reply=self.world.last_reply, timeline=lambda pane: {'finished': None},
+                                            reply_cut=lambda entry, reply: cut)
+                self.assertEqual((result['reply'], result['truncated']), ('Short reply', cut))
         self.assertEqual(self.world.act('%1', action='tabs')['events'], 'needs')
         self.world.act('%1', action='events', events='off')
         self.assertEqual(self.world.marked(), {'%1': 'off'})

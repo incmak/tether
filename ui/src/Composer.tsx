@@ -3,16 +3,13 @@ import { shortFolder } from './paneState'
 import { keyLabel } from './keys'
 import { history, loadHistory, remember } from './history'
 import { chatTitle } from './Sidebar'
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import { placeAttachLayer } from './attachLayer'
-import { isAndroidBrowser } from './androidBrowser'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useAttachMenu } from './AttachMenu'
 import { useComposerMorph } from './composerMorph'
-import { ArrowUp, Blocks, Camera, ChevronRight, CornerDownLeft, FolderOpen, Smartphone, ImagePlus, Mic, Paperclip, Plus, Square, X, AtSign, Slash } from 'lucide-react'
+import { ArrowUp, CornerDownLeft, Mic, Paperclip, Square, X } from 'lucide-react'
 import { errorText } from './api'
 import type { Api, Pane } from './api'
 import { takeShared, doneShared, releaseShared } from './shared'
-import { useBackStep } from './backNav'
-import { canPickFolder, forgetFolder, latestScreenshot } from './screenshot'
 import { Suggestions } from './Suggest'
 import type { SuggestHandle } from './Suggest'
 import { ImageViewer } from './ImageViewer'
@@ -65,19 +62,6 @@ export async function uploadFile(file: File, session: string, thread: string | n
 }
 
 interface ComposerProps { desktopCompact?: boolean; onTerminalEscape?: () => void; api: Api; pane: Pane; thread: string | null; disabled: boolean; onSend: (text: string) => Promise<boolean>; error: string; errorAction?: React.ReactNode; draft: string; setDraft: (edit: DraftEdit) => void; recoverable: [string, Draft][]; onRecover: (key: string) => void; working: boolean; onStop: () => void; micOk: boolean; hint?: string; chime: boolean; options?: React.ReactNode; onTools: () => void; handsFree: boolean; listenRequest: number; sent?: string[]; keepInputFocus: (input: HTMLTextAreaElement) => () => void }
-// With no accept list, Chrome on Android opens the system app chooser (Camera, Camcorder, Media picker).
-// showOpenFilePicker (Chrome 132+ on Android) opens the Files app directly, with every file type.
-// Older Android Chrome falls back to a list of document types, which also skips the chooser.
-const ANDROID = typeof navigator !== 'undefined' && isAndroidBrowser(navigator)
-const FILES_ACCEPT = ANDROID ? 'application/*,text/*' : undefined
-type OpenPicker = (options: { multiple: boolean }) => Promise<{ getFile(): Promise<File> }[]>
-const openPicker = () => ANDROID ? (window as unknown as { showOpenFilePicker?: OpenPicker }).showOpenFilePicker : undefined
-
-function attachmentItems(menu: HTMLElement) {
-  return [...menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')]
-    .filter(item => item.getClientRects().length > 0)
-}
-
 function hasChatSelection(box: HTMLElement | null) {
   const selection = window.getSelection()
   if (!selection || selection.isCollapsed || !selection.toString()) return false
@@ -145,71 +129,16 @@ function showMessageCaret(input: HTMLTextAreaElement) {
 
 export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, disabled, onSend, error, errorAction, draft, setDraft, recoverable, onRecover, working, onStop, micOk, chime, options, onTools, hint, handsFree, listenRequest, sent = [], keepInputFocus }: ComposerProps) {
   const host = useHost()
-  const [menu, setMenu] = useState<'first' | 'last' | false>(false)
-  const menuId = useId()
-  const attachButton = useRef<HTMLButtonElement>(null)
-  const closeMenu = () => { setMenu(false); attachButton.current?.focus({ preventScroll: true }) }
-  useBackStep(!!menu, closeMenu)
   const hintId = useId()
-  const camera = useRef<HTMLInputElement>(null)
-  const photos = useRef<HTMLInputElement>(null)
   const textarea = useRef<HTMLTextAreaElement>(null)
-  const menuRef = useRef<HTMLDivElement>(null)
-  const movedAttach = useRef<HTMLButtonElement | null>(null)  // the + button that the last move removed
-  useEffect(() => {
-    if (!menu) return
-    // The click that opened the menu can end on this composer's old +, which the move took out of the page (attachFirst).
-    // Focus that lands outside the menu and its + closes it too (APG menu button), for example a typed letter that App sends
-    // to the message box, also after a shortcut such as Alt+1 left focus on the page (B745).
-    const dismiss = (event: Event) => {
-      const target = event.target as Node
-      if (!menuRef.current?.contains(target) && !movedAttach.current?.contains(target)) setMenu(false)
-    }
-    document.addEventListener('click', dismiss)
-    document.addEventListener('focusin', dismiss)
-    return () => { document.removeEventListener('click', dismiss); document.removeEventListener('focusin', dismiss) }
-  }, [menu])
-  // The sheet sits in the top layer, above every chat overlay on every layout (attachLayer.ts).
-  const layer = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => {
-    const box = layer.current, anchor = menuRef.current
-    if (!menu || !box || !anchor) return
-    const place = () => placeAttachLayer(box, anchor, innerHeight)
-    place()
-    const items = attachmentItems(box)
-    items[menu === 'last' ? items.length - 1 : 0]?.focus()
-    window.addEventListener('resize', place)
-    return () => window.removeEventListener('resize', place)
-  }, [menu])
-  function menuKey(event: React.KeyboardEvent<HTMLDivElement>) {
-    if (event.key === 'Escape' || event.key === 'Tab') {
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation() }
-      // Tab continues in either direction from the trigger.
-      closeMenu()
-      return
-    }
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey ||
-        !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
-    const items = attachmentItems(event.currentTarget)
-    const at = items.indexOf(event.target as HTMLButtonElement)
-    if (at < 0) return
-    event.preventDefault()
-    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
-      : (at + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
-    items[next].focus()
-  }
   // Start a "/" or "@" suggestion from the menu: "/" only works at the start, "@" goes after the text.
   function insertTrigger(mark: '@' | '/') {
-    setMenu(false)
     setDraft(mark === '/' ? '/' + draft.replace(/^\//, '') : draft + (draft && !/\s$/.test(draft) ? ' ' : '') + '@')
     requestAnimationFrame(() => { const box = textarea.current; if (box) { box.focus(); box.setSelectionRange(mark === '/' ? 1 : box.value.length, mark === '/' ? 1 : box.value.length) } })
   }
-  // Gboard's image history cannot reach a web text box, so read the newest file in the Screenshots folder instead.
-  const [hasFolder, setHasFolder] = useState(() => { try { return localStorage.getItem('tether-screenshot-folder') === '1' } catch { return false } })
   const [files, setFiles] = useState<{ name: string; path: string; url?: string }[]>([])
   const [viewing, setViewing] = useState<{ name: string; url: string } | null>(null)
   const [uploading, setUploading] = useState('')
-  const picker = useRef<HTMLInputElement>(null)
   const suggest = useRef<SuggestHandle>(null)
   // A line that starts with "!" runs as a shell command in the agent's terminal on the server. The box shows it as a terminal prompt.
   const shellMode = pane.agent !== 'shell' && draft.startsWith('!')
@@ -340,6 +269,9 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
       document.removeEventListener('selectionchange', onSelectionChange)
     }
   }, [focused])
+  const attachMenu = useAttachMenu({ disabled: disabled || sending || !!uploading, attach, setError: text => setSpeechError(text), insertTrigger, onTools })
+  const menu = attachMenu.open
+  const attachTools = canAttach && attachMenu.button
   // A removed element fires no blur. Check focus after the sheet closes and collapse the idle box if focus left it.
   useEffect(() => {
     if (menu) return
@@ -359,16 +291,6 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
     return () => observer.disconnect()
   }, [])
   const attachFirst = canAttach && compact && attachLeads
-  // Moving + re-creates its button. React detaches the old button's ref before it removes the button,
-  // so keyboard focus that was on it moves to the new one.
-  const refocusAttach = useRef(false)
-  const holdAttach = useCallback((button: HTMLButtonElement) => {
-    attachButton.current = button
-    if (refocusAttach.current) button.focus({ preventScroll: true })
-    refocusAttach.current = false
-    return () => { refocusAttach.current = document.activeElement === button; movedAttach.current = button; attachButton.current = null }
-  }, [])
-  useLayoutEffect(() => { refocusAttach.current = false })
   useComposerMorph(form, !desktopCompact && compact)
   // Upload files in order and return how many worked. onSaved runs after each good upload.
   // A second batch (another drop during an upload) waits for the first, so Send stays off until all files are in.
@@ -404,46 +326,6 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
       }
     } catch (failure) { if (!signal.aborted) setSpeechError(errorText(failure)) }
     return count
-  }
-  async function attachLatest() {
-    closeMenu()
-    if (!canPickFolder()) { photos.current?.click(); return }
-    try {
-      const file = await latestScreenshot()
-      if (!file || lifetime.current?.signal.aborted) return
-      try { localStorage.setItem('tether-screenshot-folder', '1') } catch { /* private mode */ }
-      setHasFolder(true)
-      await attach([file])
-    } catch (failure) { if (!lifetime.current?.signal.aborted) setSpeechError(errorText(failure)) }
-  }
-  const filesFallback = useRef(false)
-  async function pickFiles() {
-    closeMenu()
-    const open = openPicker()
-    if (!open || filesFallback.current) { picker.current?.click(); return }
-    // Step names show where it stops: the phone gives no other trace, and nothing reaches the server.
-    let step = 'open the Files app'
-    try {
-      const handles = await open.call(window, { multiple: true })
-      if (lifetime.current?.signal.aborted) return
-      step = `read ${handles.length} file(s)`
-      const chosen = await Promise.all(handles.map(handle => handle.getFile()))
-      if (!chosen.length) throw new Error('No file came back')
-      await attach(chosen)
-    } catch (failure) {
-      if (lifetime.current?.signal.aborted) return
-      const name = (failure as Error)?.name || 'Error'
-      // Cancel and failure both look like AbortError on some phones, so say it and use the plain picker next time.
-      filesFallback.current = true
-      setSpeechError(`Files could not ${step} (${name}: ${(failure as Error)?.message || errorText(failure)}). Tap Files again to use the other picker.`)
-    }
-  }
-  async function changeFolder() {
-    await forgetFolder()
-    if (lifetime.current?.signal.aborted) return
-    try { localStorage.removeItem('tether-screenshot-folder') } catch { /* private mode */ }
-    setHasFolder(false)
-    await attachLatest()
   }
   // Attach files shared from another app (Gallery → Share → Tether) once a session that takes files is open.
   // Wait until the chat has loaded (disabled is false), so the upload carries the current thread.
@@ -576,33 +458,6 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
       box.setSelectionRange(at, at)
     }
   }
-  const attachTools = canAttach && <div className="attach-container" ref={menuRef}>
-      <button ref={holdAttach} type="button" className="icon-button attach" aria-label="Add photos and files" aria-haspopup="menu" aria-expanded={!!menu} aria-controls={menu ? menuId : undefined} disabled={disabled || sending || !!uploading}
-        onClick={() => { if (menu) closeMenu(); else setMenu('first') }}
-        onKeyDown={event => {
-          if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) return
-          event.preventDefault()
-          setMenu(event.key === 'ArrowDown' ? 'first' : 'last')
-        }}><Plus size={21} /></button>
-      {menu && <div className="attach-layer" popover="manual" ref={layer}><div className="attach-backdrop" aria-hidden="true" onClick={() => setMenu(false)} /><div id={menuId} className="attach-menu" role="menu" aria-label="Add to message" onKeyDown={menuKey}>
-        <span className="attach-grip" aria-hidden="true" />
-        <div className="attach-head" role="none"><button role="menuitem" type="button" tabIndex={-1} className="icon-button" aria-label="Close" onClick={closeMenu}><X size={22} /></button><h2 aria-hidden="true">Add to message</h2></div>
-        <div className="attach-tiles" role="group" aria-label="Photos and files">
-          <button role="menuitem" type="button" tabIndex={-1} onClick={() => { closeMenu(); camera.current?.click() }}><span><Camera size={24} /></span>Camera</button>
-          <button role="menuitem" type="button" tabIndex={-1} onClick={() => { closeMenu(); photos.current?.click() }}><span><ImagePlus size={24} /></span>Photos</button>
-          <button role="menuitem" type="button" tabIndex={-1} onClick={() => void pickFiles()}><span><Paperclip size={24} /></span>Files</button>
-        </div>
-        <div className="attach-group" role="group" aria-label="Screenshots">
-          <button role="menuitem" type="button" tabIndex={-1} onClick={() => void attachLatest()}><span className="attach-well"><Smartphone size={18} /></span><span className="attach-label">Latest screenshot</span></button>
-          {hasFolder && <button role="menuitem" type="button" tabIndex={-1} onClick={() => void changeFolder()}><span className="attach-well"><FolderOpen size={18} /></span><span className="attach-label">Change screenshot folder</span><ChevronRight className="attach-chevron" size={18} /></button>}
-        </div>
-        {pane.agent !== 'shell' && <div className="attach-group" role="group" aria-label="Context">
-          <button role="menuitem" type="button" tabIndex={-1} onClick={() => insertTrigger('@')}><span className="attach-well"><AtSign size={18} /></span><span className="attach-label">Mention a file</span></button>
-          <button role="menuitem" type="button" tabIndex={-1} onClick={() => insertTrigger('/')}><span className="attach-well"><Slash size={18} /></span><span className="attach-label">Commands & skills</span></button>
-          <button role="menuitem" type="button" tabIndex={-1} onClick={() => { closeMenu(); onTools() }}><span className="attach-well"><Blocks size={18} /></span><span className="attach-label">Plugins & MCP</span><ChevronRight className="attach-chevron" size={18} /></button>
-        </div>}
-      </div></div>}
-    </div>
   return <div className="composer-area">{!disabled && recoverable.length > 0 && <details className="draft-recovery">
     <summary>Recover drafts</summary>
     <ul>{recoverable.map(([key, saved], index) => {
@@ -623,7 +478,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
       // A leading + keeps the one row too, so the next Tab goes on to the text field beside it. So do the
       // Waiting pill and the mic button, which the phone's one row also shows: moving the mic on focus
       // shifts it under the tap before click fires (listening expands the box itself).
-      if (event.target.matches('.composer-input > textarea') || (!desktopCompact && !(attachFirst && event.target as Element === attachButton.current) && !event.target.closest('.wait-pill, button.mic'))) setFocused(true)
+      if (event.target.matches('.composer-input > textarea') || (!desktopCompact && !(attachFirst && (event.target as Element).matches('button.attach')) && !event.target.closest('.wait-pill, button.mic'))) setFocused(true)
     }} onBlur={event => {
       const next = event.relatedTarget as HTMLElement | null
       if (next && (event.currentTarget.contains(next) || next.closest('dialog') || next.hasAttribute('data-clipboard'))) return
@@ -635,11 +490,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
     }}>
     {files.length + pastes.length > 0 && <ul className="attachments" aria-label="Attached files and pasted text">{files.map((file, index) => <li key={file.path} className="chip">{file.url ? <button type="button" className="chip-view" aria-label={`View ${file.name}`} onClick={() => setViewing({ name: file.name, url: file.url! })}><img src={file.url} alt="" /><span>{file.name}</span></button> : <><Paperclip size={13} /><span>{file.name}</span></>}<button type="button" aria-label={`Remove ${file.name}`} onClick={() => setFiles(current => current.filter((_, at) => at !== index))}><X size={14} /></button></li>)}{pastes.map(paste => <PasteChip key={paste.id} paste={paste} open={openPaste === paste.id} onToggle={() => setOpenPaste(openPaste === paste.id ? null : paste.id)} onEdit={() => { setDraft(inlinePaste(draft, paste)); setPastes(current => current.filter(item => item.id !== paste.id)); setOpenPaste(null); textarea.current?.focus() }} onRemove={() => { setPastes(current => current.filter(item => item.id !== paste.id)); textarea.current?.focus() }} />)}</ul>}
     <ImageViewer image={viewing} close={() => setViewing(null)} items={files.flatMap(file => file.url ? [{ name: file.name, url: file.url }] : [])} onSelect={setViewing} />
-    {canAttach && <>
-      <input ref={picker} type="file" multiple accept={FILES_ACCEPT} hidden onChange={event => { const chosen = Array.from(event.target.files ?? []); event.target.value = ''; void attach(chosen) }} />
-      <input ref={photos} type="file" multiple accept="image/*,video/*" hidden onChange={event => { const chosen = Array.from(event.target.files ?? []); event.target.value = ''; void attach(chosen) }} />
-      <input ref={camera} type="file" accept="image/*" capture="environment" hidden onChange={event => { const chosen = Array.from(event.target.files ?? []); event.target.value = ''; void attach(chosen) }} />
-    </>}{attachFirst && attachTools}
+    {canAttach && attachMenu.inputs}{attachFirst && attachTools}
     <div className="composer-input">{pane.agent === 'shell' && <span className="terminal-sigil" aria-hidden="true">$</span>}{shellMode && <span className="shell-prompt" title={pane.dir ? `Runs in ${pane.dir}` : undefined}><span className="shell-folder">{shortFolder(pane.dir)}</span><span aria-hidden="true">$</span></span>}
     <textarea className={terminalInput ? 'shell-input' : undefined} onKeyDown={event => {
       if (browse.current && walk(event)) event.preventDefault()
@@ -651,7 +502,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
       const raw = event.clipboardData.getData('text/plain'), pasted = terminalText(raw), box = event.currentTarget
       if (canAttach && !box.readOnly && longPaste(pasted)) { event.preventDefault(); setPastes(current => [...current, pasteOf(pasted, !draft.slice(0, box.selectionStart).trim())]) }
       else if (!box.readOnly && pasted !== raw) { event.preventDefault(); const start = box.selectionStart, end = box.selectionEnd; setDraft(draft.slice(0, start) + pasted + draft.slice(end)); requestAnimationFrame(() => { box.setSelectionRange(start + pasted.length, start + pasted.length) }) } }} ref={textarea} aria-label={pane.agent === 'shell' ? 'Run a command' : shellMode ? 'Shell command' : `Message ${chatTitle(pane)}`} aria-describedby={shellMode ? hintId : undefined} spellCheck={!terminalInput} autoCapitalize={terminalInput ? 'none' : undefined} autoCorrect={terminalInput ? 'off' : undefined} placeholder={hint ?? (pane.agent === 'shell' ? 'Run a command' : `Message ${chatTitle(pane)}`)} rows={1} value={draft} readOnly={listening || transcribing || sending} disabled={disabled} onChange={event => setDraft(event.target.value)} /></div>
-    <div className="composer-controls"><div>{!attachFirst && attachTools}{!uploading && !listening && !transcribing && options}<span className="composer-status" aria-live="polite">{uploading || (listening ? `${source === 'server' ? 'Server voice' : 'Browser voice'} · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : transcribing ? 'Converting (server)…' : pane.agent === 'shell' ? 'Terminal input' : shellMode ? 'Shell mode' : '')}</span>{!draft && !files.length && !pastes.length && pane.agent !== 'shell' && !listening && !transcribing && !uploading && <span className="composer-keys" aria-hidden="true"><span><kbd>↵</kbd> send</span><span><kbd>⇧↵</kbd> new line</span><span><kbd>/</kbd> commands</span><span><kbd>!</kbd> shell</span></span>}</div><div>
+    <div className="composer-controls"><div>{!attachFirst && attachTools}{!uploading && !listening && !transcribing && options}<span className="composer-status" aria-live="polite">{uploading || (dictation.preparing ? 'Starting the mic…' : listening ? `${source === 'server' ? 'Server voice' : 'Browser voice'} · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : transcribing ? 'Converting (server)…' : pane.agent === 'shell' ? 'Terminal input' : shellMode ? 'Shell mode' : '')}</span>{!draft && !files.length && !pastes.length && pane.agent !== 'shell' && !listening && !transcribing && !uploading && <span className="composer-keys" aria-hidden="true"><span><kbd>↵</kbd> send</span><span><kbd>⇧↵</kbd> new line</span><span><kbd>/</kbd> commands</span><span><kbd>!</kbd> shell</span></span>}</div><div>
       {micOk && canRecord && (transcribing
         ? <button type="button" className="icon-button mic active" aria-label="Stop converting and keep the live text" onClick={() => dictation.cancelConverting()}><X size={19} /></button>
         : <button type="button" className={`icon-button mic ${listening ? 'active' : ''}`} aria-label={listening ? 'Stop recording' : 'Start voice input'} aria-pressed={listening} aria-keyshortcuts="Alt+V" title={`${listening ? 'Stop recording' : 'Voice input'} (${keyLabel('⌥V')})`} disabled={disabled || sending} onClick={() => void toggleMic()}>{listening ? <Square size={18} /> : <Mic size={20} />}</button>)}

@@ -1,4 +1,5 @@
-"""Tether backend bridge for Antigravity tabs driven through `agy acp` (B1363 stage 2).
+"""Tether backend bridge for tabs driven over ACP: Antigravity through `agy acp` (B1363 stage 2) and Claude through
+its ACP adapter (B1774, see claude_acp.py).
 
 Ported protocol helpers (question/elicitation schema parsing and user-input request detection) from t3code
 (github.com/pingdotgg/t3code) apps/server/src/provider/acp/AntigravityProtocol.ts at 1809b8df, MIT License,
@@ -31,6 +32,7 @@ import unicodedata
 import acp_jsonrpc
 import agy_acp_host
 import antigravity_provider
+import claude_acp
 import paths
 import procinfo
 
@@ -39,8 +41,13 @@ PILOT_LABEL = 'Antigravity, structured (pilot)'
 FILE_EDITS_LABEL = ('File edits run without asking in this mode, except some sensitive files such as '
                     '.env at the folder root; commands ask.')
 TRUST_REFUSAL = 'Trust this folder in a terminal Antigravity tab first.'
-SCREEN_WRITE_REFUSED = ('This Antigravity tab uses the structured (ACP) channel and does not accept '
-                        'terminal key writes.')
+SCREEN_WRITE_REFUSED = 'This tab uses a direct connection and does not accept terminal key writes.'
+# Only Claude tabs can change their connection (B1774), so only they get the way out (B1788).
+CLAUDE_SCREEN_WRITE_REFUSED = ('This needs the Claude terminal screen, and this tab uses a direct connection. '
+                               'Choose Switch to terminal in the tab menu, then try again.')
+# Claude's /mcp panel is where a server is signed in to. Without a screen Claude prints only a count and no link.
+CLAUDE_MCP_REFUSED = ('A direct connection cannot sign in to MCP servers or manage them. '
+                      'Choose Switch to terminal in the tab menu, then send /mcp there.')
 UNSUPPORTED_CREDENTIAL = ('Antigravity structured (pilot) tabs support Google sign-in and Vertex AI test tabs. '
                           'Gemini API key tabs stay on the terminal channel.')
 
@@ -49,6 +56,7 @@ SERVER_SCRIPT = Path(__file__).resolve().with_name('server.py')
 _DEFAULT_RUN = subprocess.run
 
 START_READY_TIMEOUT = 22.0
+IDLE_CLOSE_WAIT = 20.0  # the host's own close, stdin, SIGTERM and SIGKILL steps take up to 18 s
 START_PROMPT_TIMEOUT = 6.0
 START_TOTAL_TIMEOUT = START_READY_TIMEOUT + START_PROMPT_TIMEOUT
 START_WORKTREE_TOTAL_TIMEOUT = 150.0
@@ -80,6 +88,10 @@ class HostStale(HostError):
     """The pending request, turn, or host instance is no longer current (maps to HTTP 409)."""
 
 
+class PromptUncertain(HostError):
+    """The host got the prompt, but its answer was lost. Antigravity may have the prompt."""
+
+
 class HostMismatch(HostError):
     """A candidate socket's hello snapshot did not match its ready file."""
 
@@ -107,6 +119,31 @@ def is_acp(entry):
     return isinstance(entry, dict) and entry.get('agent_channel') == CHANNEL
 
 
+def screen_write_refused(entry):
+    """Why a direct tab refuses a write that needs a terminal screen."""
+    return CLAUDE_SCREEN_WRITE_REFUSED if entry.get('agent') == 'claude' else SCREEN_WRITE_REFUSED
+
+
+def agent_name(source):
+    """'Claude' or 'Antigravity' for a discover entry or a host snapshot."""
+    return 'Claude' if 'claude' in (source.get('agent'), source.get('program')) else 'Antigravity'
+
+
+def start_name(agent):
+    """How start messages name the program behind a direct tab."""
+    return 'Direct Claude' if agent == 'claude' else 'Antigravity ACP'
+
+
+def row_fields(entry):
+    """What a tab row tells the UI about its ACP channel. can_direct: a terminal Claude tab that can switch to one."""
+    if not is_acp(entry):
+        import claude_acp
+        return {'can_direct': True} if (entry.get('agent') == 'claude' and entry.get('writable')
+                                        and not claude_acp.refusal()) else {}
+    note = entry.get('acp_note') or (FILE_EDITS_LABEL if entry.get('agent') == 'antigravity' else '')
+    return {'agent_channel': CHANNEL, **({'acp_note': note} if note else {})}
+
+
 def is_agent_cli_request(headers):
     """Rule 4 (PROBES.md): only a browser request may answer an ACP approval or question."""
     if headers is None:
@@ -130,9 +167,13 @@ def is_trusted(cwd, *, credential=None, settings=None):
     return agy_acp_host.trusted(cwd, settings=settings or settings_path_for(credential))
 
 
-def require_trusted(cwd, *, credential=None, settings=None):
+def require_trusted(cwd, *, credential=None, settings=None, agent='antigravity'):
     if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
         raise ValueError('Choose an absolute path to an existing directory.')
+    if agent == 'claude':
+        if not claude_acp.trusted(cwd, settings):
+            raise ValueError(claude_acp.NOT_TRUSTED.format(cwd=cwd))
+        return
     if not is_trusted(cwd, credential=credential, settings=settings):
         raise ValueError(TRUST_REFUSAL)
 
@@ -157,6 +198,23 @@ def is_host_process(pid):
     return any(os.path.basename(arg) == 'agy_acp_host.py' for arg in args[1:4])
 
 
+def host_agent(pid):
+    """The agent a host process runs, from its own command line."""
+    args = _argv_strings(pid)
+    return 'claude' if ('--agent', 'claude') in zip(args, args[1:]) else 'antigravity'
+
+
+def pane_agent(pane):
+    """The agent of the live host that names pane in its ready file. antigravity when no host does."""
+    rdir = paths.acp_runtime()
+    try:
+        files = list(rdir.iterdir())
+    except OSError:
+        return 'antigravity'
+    hosts = [info for path in files if (info := _read_ready_file(path, rdir)) and info['pane'] == pane]
+    return 'claude' if any(host_agent(info['pid']) == 'claude' for info in hosts) else 'antigravity'
+
+
 def is_acp_agy_process(pid):
     """True when pid runs `agy acp` (or `agy_vertex.py acp`)."""
     args = _argv_strings(pid)
@@ -171,10 +229,10 @@ def is_acp_agy_process(pid):
 
 
 def find_host_in_tree(pane_pid, processes, tree):
-    """Return (host_pid, agy_pid) for an ACP pane's process tree, or (None, None).
+    """Return (host_pid, agent_pid) for an ACP pane's process tree, or (None, None).
 
     Requires a real `agy_acp_host.py` process in `tree`; a bare `agy acp` child under a normal TUI tab never
-    classifies the pane as ACP. `agy_pid` is selected only from descendants of `host_pid`.
+    classifies the pane as ACP. `agent_pid` (agy, or Claude below its adapter) is selected only from descendants of `host_pid`.
     """
     def depth(pid, root=pane_pid):
         steps = 0
@@ -200,11 +258,11 @@ def find_host_in_tree(pane_pid, processes, tree):
     host_pid = min(hosts, key=lambda p: (depth(p), p), default=None)
     if host_pid is None:
         return None, None
-    agy_pids = [pid for pid in tree if pid in processes
-                and processes[pid][1] in ('agy', 'exe')
-                and is_descendant(pid, host_pid)]
-    agy_pid = min(agy_pids, key=lambda p: (depth(p, host_pid), p), default=None)
-    return host_pid, agy_pid
+    claude = host_agent(host_pid) == 'claude'
+    agent_pids = [pid for pid in tree if pid in processes and is_descendant(pid, host_pid)
+                  and (claude_acp.is_claude(pid) if claude else processes[pid][1] in ('agy', 'exe'))]
+    agent_pid = min(agent_pids, key=lambda p: (depth(p, host_pid), p), default=None)
+    return host_pid, agent_pid
 
 
 def pane_tree_pids(pane, *, run=subprocess.run):
@@ -268,7 +326,7 @@ def clear_pane_markers(pane, *, run=subprocess.run):
     """Remove Tether ACP pane markers (`@agent_channel`, `@acp_socket`, `@project_rev`) after a failed start."""
     if not isinstance(pane, str) or not _PANE.fullmatch(pane):
         return
-    for opt in ('@agent_channel', '@acp_socket', '@project_rev'):
+    for opt in ('@agent_channel', '@acp_socket', '@project_rev', '@agy_launch_notice', '@agy_launch_notice_proc'):
         try:
             run([paths.TMUX, 'set-option', '-p', '-u', '-t', pane, opt],
                 check=False, capture_output=True, timeout=5)
@@ -701,6 +759,11 @@ def _flat_choices(option):
     return out
 
 
+def _effort_option(options):
+    """agy names the effort option 'thought_level', the Claude adapter 'effort'."""
+    return _find_config(options, 'thought_level') or _find_config(options, 'effort')
+
+
 def current_mode(snapshot):
     opt = _find_config((snapshot or {}).get('config_options'), 'mode')
     val = opt.get('currentValue') if opt else None
@@ -712,6 +775,11 @@ def current_mode(snapshot):
     return None
 
 
+def mode_key(entry, mode):
+    """The name the UI uses for an agent's mode id."""
+    return claude_acp.MODE_KEYS.get(mode, mode) if entry.get('agent') == 'claude' else mode
+
+
 def current_model_label(snapshot):
     opts = (snapshot or {}).get('config_options') or []
     model_opt = _find_config(opts, 'model')
@@ -719,7 +787,7 @@ def current_model_label(snapshot):
         return ''
     cur = model_opt.get('currentValue')
     label = next((c.get('name') or c['value'] for c in _flat_choices(model_opt) if c['value'] == cur), cur or '')
-    effort_opt = _find_config(opts, 'thought_level')
+    effort_opt = _effort_option(opts)
     if effort_opt and isinstance(effort_opt.get('currentValue'), str):
         eff_val = effort_opt['currentValue']
         eff_name = next((c.get('name') or c['value'] for c in _flat_choices(effort_opt) if c['value'] == eff_val),
@@ -731,16 +799,16 @@ def current_model_label(snapshot):
 
 # --- discovery integration ------------------------------------------------------------------------------------------
 
-def discover_pane(pane, *, allowed_pids=None, agy_root=None, runtime_dir=None, pool=None):
+def discover_pane(pane, *, allowed_pids=None, agy_root=None, runtime_dir=None, pool=None, agent='antigravity'):
     """Discover live ACP host state for `pane`. Returns fields to merge into an agents.discover entry."""
     pool = pool or POOL
     root = Path(agy_root) if agy_root else paths.ANTIGRAVITY
     sess = pool.connect(pane, allowed_pids=allowed_pids, runtime_dir=runtime_dir)
     if sess is None:
         return {
-            'agent': 'antigravity',
+            'agent': agent,
             'agent_channel': CHANNEL,
-            'acp_note': FILE_EDITS_LABEL,
+            **({} if agent == 'claude' else {'acp_note': FILE_EDITS_LABEL}),
             'writable': False,
             'pending_conversation': True,
         }
@@ -751,23 +819,26 @@ def discover_pane(pane, *, allowed_pids=None, agy_root=None, runtime_dir=None, p
     agent_info = snap.get('agent') if isinstance(snap.get('agent'), dict) else {}
     version = agent_info.get('version') if isinstance(agent_info.get('version'), str) else None
     out = {
-        'agent': 'antigravity',
+        'agent': agent,
         'agent_channel': CHANNEL,
         'acp_instance': snap['instance'],
         'acp_socket': sess.socket_path,
         'acp_pid': snap.get('pid'),
-        'acp_note': FILE_EDITS_LABEL,
-        'agy_root': str(root),
+        **({} if agent == 'claude' else {'acp_note': FILE_EDITS_LABEL, 'agy_root': str(root)}),
         'writable': bool(session_id) and state not in ('closing', 'exited'),
         'busy': state == 'working' or snap.get('turn') is not None,
     }
     if mode:
-        out['agy_mode'] = mode
-    if version:
+        out['acp_mode' if agent == 'claude' else 'agy_mode'] = mode_key({'agent': agent}, mode)
+    if version and agent != 'claude':  # The Claude host reports its adapter's version, not Claude Code's.
         out['agent_version'] = version
     if session_id:
         out['thread'] = session_id
-        out['transcript'] = str(root / 'brain' / session_id / '.system_generated/logs/transcript.jsonl')
+        if agent == 'claude':
+            import agents
+            out['transcript'] = str(agents.claude_transcript(snap['cwd'], session_id))
+        else:
+            out['transcript'] = str(root / 'brain' / session_id / '.system_generated/logs/transcript.jsonl')
         out['pending_conversation'] = False
     else:
         out['pending_conversation'] = True
@@ -790,9 +861,9 @@ def is_user_input_permission(pending_entry):
     return kind in ('question', 'user_input', 'ask_user_question')
 
 
-def _format_tool_call_text(tool_call):
+def _format_tool_call_text(tool_call, name_of_agent='Antigravity'):
     if not isinstance(tool_call, dict):
-        return 'Antigravity requests permission.'
+        return f'{name_of_agent} requests permission.'
     name = str(tool_call.get('name') or '')
     title = str(tool_call.get('title') or '').strip()
     raw = tool_call.get('rawInput') if isinstance(tool_call.get('rawInput'), dict) else (
@@ -833,7 +904,7 @@ def _format_tool_call_text(tool_call):
                     if isinstance(new_t, str) and new_t:
                         lines.append('+++ ' + new_t[:600])
     text = '\n'.join(line for line in lines if line).strip()
-    return text or 'Antigravity requests permission.'
+    return text or f'{name_of_agent} requests permission.'
 
 
 def _option_warning(opt):
@@ -871,8 +942,10 @@ def _parse_elicitation_schema(elicitation):
     props = schema.get('properties') if isinstance(schema, dict) and isinstance(schema.get('properties'), dict) else {}
     message = str(elicitation.get('message') or '').strip() if isinstance(elicitation, dict) else ''
     keys = list(props.keys())
-    other_companions = {k[:-6]: k for k in keys if k.endswith('_other') and k[:-6] in props}
-    primary_keys = [k for k in keys if not (k.endswith('_other') and k[:-6] in props)]
+    # The free-text companion field: agy names it `q0_other`, the Claude adapter `question_0_custom`.
+    other_companions = {base: k for k in keys for base, sep, tail in [k.rpartition('_')]
+                        if tail in ('other', 'custom') and base in props}
+    primary_keys = [k for k in keys if k not in other_companions.values()]
     if not primary_keys:
         primary_keys = keys
 
@@ -886,6 +959,8 @@ def _parse_elicitation_schema(elicitation):
             continue
         title = str(prop.get('title') or '').strip()
         desc = str(prop.get('description') or '').strip()
+        if not desc and message and len(primary_keys) == 1 and other_companions.get(key) == f'{key}_custom':
+            desc = message  # The Claude adapter puts a single question in the message; the title is its header.
         q_text = desc or title or (message if len(primary_keys) == 1 and message else key)
         if q_text in used_q:
             q_text = f'{q_text} ({idx + 1})'
@@ -1091,7 +1166,7 @@ def build_status(snap):
         'session_id': snap.get('session_id'),
         'turn': turn.get('token') if turn else None,
         'pending_count': len(pending),
-        'note': FILE_EDITS_LABEL,
+        **({} if agent_name(snap) == 'Claude' else {'note': FILE_EDITS_LABEL}),
     }
     if pending:
         req = pending[0]
@@ -1132,7 +1207,7 @@ def build_status(snap):
                 'attention': {
                     'id': token,
                     'reason': 'prompt',
-                    'text': str(elicit.get('message') or 'Antigravity asks a question.'),
+                    'text': str(elicit.get('message') or f'{agent_name(snap)} asks a question.'),
                     'screenKeys': [],
                 },
                 'acp': acp_meta,
@@ -1148,7 +1223,7 @@ def build_status(snap):
             options.append(item)
 
         if is_user_input_permission(req):
-            question_text = _format_tool_call_text(req.get('tool_call'))
+            question_text = _format_tool_call_text(req.get('tool_call'), agent_name(snap))
             rev = _menu_revision(snap['instance'], snap['session_id'], req['approval_id'],
                                  req['request_id'], req['tool_call_id'])
             return {
@@ -1176,7 +1251,7 @@ def build_status(snap):
 
         approve_id = next((o['id'] for o in options if o.get('kind') == 'allow_once'), None)
         reject_id = next((o['id'] for o in options if o.get('kind') == 'reject_once'), None)
-        text = _format_tool_call_text(req.get('tool_call'))
+        text = _format_tool_call_text(req.get('tool_call'), agent_name(snap))
         approval_card = {
             'id': token,
             'text_id': token,
@@ -1203,7 +1278,11 @@ def build_status(snap):
             out['working'] = snap['_working_text']
         return out
     if state == 'idle':
-        return {'state': 'Idle', 'approval': None, 'acp': acp_meta}
+        tasks = snap.get('tasks') if isinstance(snap.get('tasks'), list) else []
+        # Background work ends with the process, so a close, restart or switch asks first (helper_close reads both).
+        hold = ({'closeHold': 'background', 'tasks': [f"{len(tasks)} background task{'s' if len(tasks) > 1 else ''}"]}
+                if tasks else {})
+        return {'state': 'Idle', 'approval': None, 'acp': acp_meta, **hold}
     return {'state': 'Unavailable', 'approval': None, 'acp': acp_meta}
 
 
@@ -1242,21 +1321,21 @@ def active_mode(entry, *, pool=None):
     if sess is not None:
         mode = current_mode(sess.snapshot())
         if mode:
-            return mode
-    return entry.get('agy_mode')
+            return mode_key(entry, mode)
+    return entry.get('acp_mode') or entry.get('agy_mode')
 
 
 def footer_info(entry, *, pool=None):
     pool = pool or POOL
     sess = pool.connect(entry['id'], expected_instance=entry.get('acp_instance'))
     if sess is None:
-        mode = entry.get('agy_mode')
+        mode = entry.get('acp_mode') or entry.get('agy_mode')
         return {'mode': mode} if mode else {}
     snap = sess.snapshot()
     result = {}
     mode = current_mode(snap)
     if mode:
-        result['mode'] = mode
+        result['mode'] = mode_key(entry, mode)
     model = current_model_label(snap)
     if model:
         result['model'] = model
@@ -1272,13 +1351,13 @@ def _require_session(entry, *, pool=None, fresh=False, run=None, allowed_pids=No
     if allowed_pids is None and _is_custom_run(run):
         allowed_pids = pane_tree_pids(entry['id'], run=run)
         if allowed_pids is None:
-            raise HostStale('The Antigravity pane is no longer running.')
+            raise HostStale(f'The {agent_name(entry)} pane is no longer running.')
     sess = pool.connect(entry['id'], expected_instance=entry.get('acp_instance'), allowed_pids=allowed_pids)
     if sess is None:
-        raise HostError('Antigravity ACP host is not connected.')
+        raise HostError(f'{agent_name(entry)} ACP host is not connected.')
     snap = sess.snapshot(fresh=fresh)
     if entry.get('thread') and not entry.get('pending_conversation') and snap.get('session_id') != entry['thread']:
-        raise HostStale('The Antigravity conversation changed. Reload and try again.')
+        raise HostStale(f'The {agent_name(entry)} conversation changed. Reload and try again.')
     return sess, snap
 
 
@@ -1292,13 +1371,17 @@ def send_prompt(entry, message, *, proof=None, idle_only=False, pool=None, run=N
         raise ValueError('Message cannot be empty.')
     if any(unicodedata.category(c) == 'Cc' and c not in '\n\t' for c in message):
         raise RuntimeError('The message contains terminal control characters.')
+    if entry.get('agent') == 'claude' and message.split(None, 1)[0] == '/mcp':
+        raise RuntimeError(CLAUDE_MCP_REFUSED)
     sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
     if idle_only and (snap.get('state') != 'idle' or snap.get('turn') is not None):
-        raise RuntimeError('Antigravity is working. Wait for the turn to end.')
+        raise RuntimeError(f'{agent_name(entry)} is working. Wait for the turn to end.')
     reply = sess.call('prompt', timeout=15.0, session=snap['session_id'], text=message)
+    if reply is None or reply.get('code') == 'outcome_unknown':  # None: a reply raced the deadline
+        raise PromptUncertain((reply or {}).get('error') or f'{agent_name(entry)} did not confirm the prompt in time.')
     if not isinstance(reply, dict) or reply.get('ok') is not True:
         code = reply.get('code') if isinstance(reply, dict) else 'error'
-        msg = (reply.get('error') if isinstance(reply, dict) else None) or 'Could not send prompt to Antigravity.'
+        msg = (reply.get('error') if isinstance(reply, dict) else None) or f'Could not send prompt to {agent_name(entry)}.'
         if code == 'stale':
             raise HostStale(msg)
         raise RuntimeError(msg)
@@ -1314,17 +1397,30 @@ def stop_turn(entry, *, turn=None, pool=None, run=None):
     sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
     live_turn = snap.get('turn')
     if not isinstance(live_turn, dict) or not isinstance(live_turn.get('token'), str):
-        raise HostStale('Antigravity is not running a turn.')
+        raise HostStale(f'{agent_name(entry)} is not running a turn.')
     if live_turn['token'] != turn:
         raise HostStale('That turn has already ended.')
     reply = sess.call('cancel', timeout=15.0, session=snap['session_id'], turn=turn)
     if not isinstance(reply, dict) or reply.get('ok') is not True:
         code = reply.get('code') if isinstance(reply, dict) else 'error'
-        msg = (reply.get('error') if isinstance(reply, dict) else None) or 'Could not stop Antigravity.'
+        msg = (reply.get('error') if isinstance(reply, dict) else None) or f'Could not stop {agent_name(entry)}.'
         if code in ('stale', 'turn_ended'):
             raise HostStale(msg)
         raise RuntimeError(msg)
     return reply.get('result') or {}
+
+
+def stop_task(entry, task_id, *, pool=None, run=None):
+    """Stop one background task of a direct Claude tab. Returns only after Claude confirms the stop."""
+    sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
+    reply = sess.call('stop_task', timeout=15.0, session=snap['session_id'], task_id=task_id)
+    if isinstance(reply, dict) and reply.get('code') == 'invalid':  # the host started before it knew this operation
+        raise RuntimeError('This tab started before Tether could stop tasks on a direct connection. Restart the tab '
+                           'or choose Switch to terminal in the tab menu when Claude is idle.')
+    if not isinstance(reply, dict) or reply.get('ok') is not True:
+        msg = (reply.get('error') if isinstance(reply, dict) else None) or \
+            f'{agent_name(entry)} did not confirm the stop in time. The task may still stop.'
+        raise HostStale(msg) if isinstance(reply, dict) and reply.get('code') == 'stale' else RuntimeError(msg)
 
 
 def answer_approval(entry, identifier, action=None, *, choice=None, option_id=None, request_id=None,
@@ -1335,7 +1431,7 @@ def answer_approval(entry, identifier, action=None, *, choice=None, option_id=No
     ambiguous, or conflicting combination is refused rather than resolved by precedence.
     """
     if feedback is not None and (not isinstance(feedback, str) or feedback.strip()):
-        raise ValueError('Antigravity ACP approvals do not support feedback text.')
+        raise ValueError(f'{agent_name(entry)} ACP approvals do not support feedback text.')
     if choice is None and option_id is None and action is None:
         raise ValueError('Invalid approval action.')
     if action is not None and action not in ('approve', 'reject'):
@@ -1361,23 +1457,23 @@ def answer_approval(entry, identifier, action=None, *, choice=None, option_id=No
     resolved = []
     if option_id is not None:
         if not isinstance(option_id, str):
-            raise ValueError('Antigravity did not offer this choice.')
+            raise ValueError(f'{agent_name(entry)} did not offer this choice.')
         matches = [o for o in options if o.get('optionId') == option_id]
         if len(matches) != 1:
-            raise ValueError('Antigravity did not offer this choice.')
+            raise ValueError(f'{agent_name(entry)} did not offer this choice.')
         resolved.append(matches[0])
     if choice is not None:
         if not isinstance(choice, int) or isinstance(choice, bool) or not 1 <= choice <= len(options):
-            raise ValueError('Antigravity did not offer this choice.')
+            raise ValueError(f'{agent_name(entry)} did not offer this choice.')
         resolved.append(options[choice - 1])
     if action is not None:
         want_kind = 'allow_once' if action == 'approve' else 'reject_once'
         matches = [o for o in options if o.get('kind') == want_kind]
         if len(matches) != 1:
-            raise ValueError('Antigravity did not offer a unique choice for this action.')
+            raise ValueError(f'{agent_name(entry)} did not offer a unique choice for this action.')
         resolved.append(matches[0])
     if not resolved:
-        raise ValueError('Antigravity did not offer this choice.')
+        raise ValueError(f'{agent_name(entry)} did not offer this choice.')
     first_id = resolved[0].get('optionId')
     if any(opt.get('optionId') != first_id for opt in resolved[1:]):
         raise ValueError('Conflicting approval selectors were provided.')
@@ -1445,7 +1541,7 @@ def answer_question(entry, body, *, pool=None, run=None):
     nonce = body.get('nonce')
     choice = body.get('choice')
     if choice == 'handoff':
-        raise ValueError('Antigravity ACP questions cannot be answered in the terminal. Answer in chat instead.')
+        raise ValueError(f'{agent_name(entry)} ACP questions cannot be answered in the terminal. Answer in chat instead.')
     parsed = _parse_approval_token(token)
     if parsed is None or not isinstance(nonce, str) or choice not in ('answer', 'deny'):
         raise ValueError('Invalid question answer.')
@@ -1484,9 +1580,9 @@ def answer_question(entry, body, *, pool=None, run=None):
     return {'status': 'submitted'}
 
 
-def _model_options_from_config(config_options):
+def _model_options_from_config(config_options, agent='antigravity'):
     model_opt = _find_config(config_options, 'model')
-    effort_opt = _find_config(config_options, 'thought_level')
+    effort_opt = _effort_option(config_options)
     efforts = [c['value'] for c in _flat_choices(effort_opt)] if effort_opt else []
     current_effort = effort_opt.get('currentValue') if effort_opt else None
     current_model = model_opt.get('currentValue') if model_opt else None
@@ -1500,7 +1596,7 @@ def _model_options_from_config(config_options):
         for c in _flat_choices(model_opt)
     ]
     return {
-        'agent': 'antigravity',
+        'agent': agent,
         'channel': CHANNEL,
         'models': models,
         'efforts': efforts,
@@ -1511,23 +1607,24 @@ def _model_options_from_config(config_options):
 
 def model_options(entry, *, pool=None, run=None):
     _sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
-    return _model_options_from_config(snap.get('config_options') or [])
+    return _model_options_from_config(snap.get('config_options') or [], entry.get('agent') or 'antigravity')
 
 
 def set_model(entry, model, effort=None, *, label=None, active=False, confirm=True, pool=None, run=None):
+    agent = entry.get('agent') or 'antigravity'
     sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
     opts = snap.get('config_options') or []
     model_opt = _find_config(opts, 'model')
     if model_opt is None:
-        raise RuntimeError('Antigravity did not expose model options.')
+        raise RuntimeError(f'{agent_name(entry)} did not expose model options.')
     choices = _flat_choices(model_opt)
     target = next((c for c in choices if c['value'] == model), None)
     if target is None:
-        raise ValueError(f'Antigravity does not offer model {model!r}.')
+        raise ValueError(f'{agent_name(entry)} does not offer model {model!r}.')
     shown = target.get('name') or target['value']
     if label is not None and shown != label:
         raise HostStale('The model list changed. Refresh and choose again.')
-    effort_opt = _find_config(opts, 'thought_level')
+    effort_opt = _effort_option(opts)
     effort_choices = [c['value'] for c in _flat_choices(effort_opt)] if effort_opt else []
     if active:
         if not effort:
@@ -1535,32 +1632,32 @@ def set_model(entry, model, effort=None, *, label=None, active=False, confirm=Tr
         if model_opt.get('currentValue') != model:
             raise HostStale('The current model changed. Refresh and choose again.')
         if not effort_opt or effort not in effort_choices:
-            raise ValueError(f'Antigravity does not offer effort {effort!r}.')
+            raise ValueError(f'{agent_name(entry)} does not offer effort {effort!r}.')
         if not confirm:
             return {
                 'model': shown,
                 'effort': effort,
                 'dry_run': True,
-                **_model_options_from_config(opts),
+                **_model_options_from_config(opts, agent),
             }
         reply = sess.call('set_config', timeout=35.0, session=snap['session_id'],
-                          config_id='thought_level', value=effort)
+                          config_id=effort_opt['id'], value=effort)
         if not isinstance(reply, dict) or reply.get('ok') is not True:
             raise RuntimeError((reply.get('error') if isinstance(reply, dict) else None) or 'Could not change effort.')
         updated = (reply.get('result') or {}).get('config_options') or opts
         return {
             'message': f"Effort set to {effort}.",
-            **_model_options_from_config(updated),
+            **_model_options_from_config(updated, agent),
         }
 
     if effort and effort_opt and effort not in effort_choices:
-        raise ValueError(f'Antigravity does not offer effort {effort!r}.')
+        raise ValueError(f'{agent_name(entry)} does not offer effort {effort!r}.')
     if not confirm:
         return {
             'model': shown,
             'effort': effort or (effort_opt.get('currentValue') if effort_opt else None),
             'dry_run': True,
-            **_model_options_from_config(opts),
+            **_model_options_from_config(opts, agent),
         }
 
     reply = sess.call('set_config', timeout=35.0, session=snap['session_id'], config_id='model', value=model)
@@ -1570,25 +1667,25 @@ def set_model(entry, model, effort=None, *, label=None, active=False, confirm=Tr
     shown = next((c.get('name') or c['value'] for c in _flat_choices(_find_config(updated, 'model'))
                   if c['value'] == model), model)
     if effort:
-        effort_opt = _find_config(updated, 'thought_level')
+        effort_opt = _effort_option(updated)
         if not effort_opt or not any(c['value'] == effort for c in _flat_choices(effort_opt)):
             raise RuntimeError(
                 f'Model changed to {shown}, but effort could not be set to {effort}: '
                 f'{shown} does not offer {effort} effort.'
             )
         eff_reply = sess.call('set_config', timeout=35.0, session=snap['session_id'],
-                              config_id='thought_level', value=effort)
+                              config_id=effort_opt['id'], value=effort)
         if not isinstance(eff_reply, dict) or eff_reply.get('ok') is not True:
             err = (eff_reply.get('error') if isinstance(eff_reply, dict) else None) or 'Could not change effort.'
             raise RuntimeError(f'Model changed to {shown}, but effort could not be set to {effort}: {err}')
         updated = (eff_reply.get('result') or {}).get('config_options') or updated
         return {
             'message': f'Model set to {shown} with {effort} effort.',
-            **_model_options_from_config(updated),
+            **_model_options_from_config(updated, agent),
         }
     return {
         'message': f'Model set to {shown}.',
-        **_model_options_from_config(updated),
+        **_model_options_from_config(updated, agent),
     }
 
 
@@ -1597,40 +1694,58 @@ def set_mode(entry, mode, *, pool=None, run=None):
     opts = snap.get('config_options') or []
     mode_opt = _find_config(opts, 'mode')
     if mode_opt is None:
-        raise RuntimeError('Antigravity did not expose mode options.')
+        raise RuntimeError(f'{agent_name(entry)} did not expose mode options.')
     offered = [c['value'] for c in _flat_choices(mode_opt)]
+    if isinstance(mode, str) and entry.get('agent') == 'claude':
+        mode = claude_acp.MODE_IDS.get(mode, mode)
     if not isinstance(mode, str) or mode not in offered:
-        raise ValueError(f"Choose one of: {', '.join(offered)}.")
+        raise ValueError(f"Choose one of: {', '.join(mode_key(entry, item) for item in offered)}.")
     reply = sess.call('set_config', timeout=35.0, session=snap['session_id'], config_id='mode', value=mode)
     if not isinstance(reply, dict) or reply.get('ok') is not True:
         raise RuntimeError((reply.get('error') if isinstance(reply, dict) else None) or 'Could not change mode.')
     updated = (reply.get('result') or {}).get('config_options') or opts
-    return {'mode': current_mode({'config_options': updated}) or mode, 'config_options': updated}
+    return {'mode': mode_key(entry, current_mode({'config_options': updated}) or mode), 'config_options': updated}
 
 
-def close_host(pane, *, expected_instance=None, allowed_pids=None, run=None, timeout=5.0, wait_exit=2.0, pool=None):
-    """Ask a pane's ACP host to send session/close and shut down cleanly before kill-pane."""
+def close_host(pane, *, expected_instance=None, allowed_pids=None, run=None, timeout=5.0, wait_exit=2.0, pool=None,
+               only_idle=False):
+    """Ask a pane's ACP host to send session/close and shut down cleanly before kill-pane.
+
+    only_idle: the host checks that no work runs in the same step that starts the close. HostError when it refuses,
+    cannot be reached or does not end: then the caller must leave the pane alone."""
+    if only_idle:
+        wait_exit = IDLE_CLOSE_WAIT
     pool = pool or POOL
     if not isinstance(pane, str) or not _PANE.fullmatch(pane) or not pool._candidates(pane, paths.acp_runtime()):
         pool.forget(pane)
+        if only_idle:  # no ready file, or an unreadable folder, does not prove that the host has exited
+            raise HostError('Tether could not reach the agent in this tab. Try again.')
         return False
     if allowed_pids is None and _is_custom_run(run):
         allowed_pids = pane_tree_pids(pane, run=run)
     sess = pool.connect(pane, expected_instance=expected_instance, allowed_pids=allowed_pids, timeout=2.0)
     if sess is None:
         pool.forget(pane)
+        if only_idle:
+            raise HostError('Tether could not reach the agent in this tab. Try again.')
         return False
     snap = sess.snapshot()
     pid = snap.get('pid')
     try:
-        sess.call('close', timeout=timeout, session=snap['session_id'])
-    except (OSError, TimeoutError, RuntimeError):
-        pass
+        reply = sess.call('close', timeout=timeout, session=snap['session_id'], **({'only_idle': True} if only_idle else {}))
+        if only_idle and (not isinstance(reply, dict) or reply.get('ok') is not True):
+            raise HostError((reply.get('error') if isinstance(reply, dict) else None) or 'The agent did not close. Try again.')
+    except (OSError, TimeoutError, RuntimeError) as exc:
+        if only_idle:
+            raise exc if isinstance(exc, HostError) else HostError('The agent did not answer the close. Try again.') from exc
     deadline = time.monotonic() + wait_exit
     while time.monotonic() < deadline:
         if sess.closed and (not isinstance(pid, int) or _pid_gone(pid)):
             break
         time.sleep(0.05)
+    else:
+        if only_idle:
+            raise HostError('The agent has not stopped yet. Open the tab to check.')
     pool.forget(pane)
     return True
 
@@ -1650,7 +1765,7 @@ def split_model_effort(model, effort=None):
 
 def host_command(cwd, *, pane, resume=None, model=None, effort=None, mode=None, full_auto=False,
                  credential=None, agy_binary=None, runtime_dir=None, settings=None,
-                 port=None, tether_host=None, server_script=None):
+                 port=None, tether_host=None, server_script=None, agent='antigravity'):
     """Build the shell command that launches `server/agy_acp_host.py` inside a tmux pane."""
     if credential not in (None, antigravity_provider.VERTEX):
         raise ValueError(UNSUPPORTED_CREDENTIAL)
@@ -1669,6 +1784,8 @@ def host_command(cwd, *, pane, resume=None, model=None, effort=None, mode=None, 
         '--server-script', str(script),
         '--runtime-dir', rdir,
     ]
+    if agent == 'claude':
+        argv += ['--agent', 'claude']
     if resume:
         argv += ['--resume', resume]
     if agy_binary:
@@ -1679,20 +1796,21 @@ def host_command(cwd, *, pane, resume=None, model=None, effort=None, mode=None, 
         argv.append('--full-auto')
     if settings is not None:
         argv += ['--settings', os.fspath(settings)]
-    acp_model, acp_effort = split_model_effort(model, effort)
+    acp_model, acp_effort = (model, effort) if agent == 'claude' else split_model_effort(model, effort)
     if acp_model:
         argv += ['--config', f'model={acp_model}']
     if acp_effort:
-        argv += ['--config', f'thought_level={acp_effort}']
+        argv += ['--config', f"{'effort' if agent == 'claude' else 'thought_level'}={acp_effort}"]
     if mode:
         argv += ['--config', f'mode={mode}']
     return shlex.join(argv)
 
 
 def wait_ready(pane, *, timeout=START_READY_TIMEOUT, run=subprocess.run, runtime_dir=None, pool=None,
-               sleep=time.sleep):
+               sleep=time.sleep, agent='antigravity'):
     """Wait for the ACP host inside `pane`'s process tree to publish its ready file and verify via hello."""
     pool = pool or POOL
+    name = agent_name({'agent': agent})
     deadline = time.monotonic() + float(timeout)
     saw_host = False
     while time.monotonic() < deadline:
@@ -1719,14 +1837,14 @@ def wait_ready(pane, *, timeout=START_READY_TIMEOUT, run=subprocess.run, runtime
             probe = run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_dead}\t#{pane_current_command}'],
                         capture_output=True, text=True, timeout=2)
             if probe.returncode != 0:
-                raise HostError('The Antigravity ACP pane closed before the host became ready.')
+                raise HostError(f'The {name} ACP pane closed before the host became ready.')
             dead, _, cmd = probe.stdout.strip().partition('\t')
             if dead == '1':
-                raise HostError('The Antigravity ACP host exited before becoming ready.')
+                raise HostError(f'The {name} ACP host exited before becoming ready.')
             if _PYTHON.fullmatch(cmd.strip()):
                 saw_host = True
             elif saw_host and cmd.strip() in ('sh', 'bash', 'zsh', 'fish', 'dash'):
-                raise HostError('The Antigravity ACP host exited before becoming ready.')
+                raise HostError(f'The {name} ACP host exited before becoming ready.')
         except HostError:
             raise
         except (OSError, subprocess.SubprocessError):
@@ -1734,4 +1852,4 @@ def wait_ready(pane, *, timeout=START_READY_TIMEOUT, run=subprocess.run, runtime
         pause = min(0.15, deadline - time.monotonic())
         if pause > 0:
             sleep(pause)
-    raise HostError(f'Antigravity ACP host did not become ready within {timeout:g} s.')
+    raise HostError(f'{name} ACP host did not become ready within {timeout:g} s.')

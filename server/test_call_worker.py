@@ -2,8 +2,10 @@
 import unittest_isolated  # noqa: F401
 from concurrent.futures import Future
 from email.message import Message
+import asyncio
 import io
 import json
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -22,7 +24,7 @@ class WorkerTests(unittest.TestCase):
         self.worker = call_worker.Worker(self.synth, self.stt, self.brain)
         self.turn = dict(tab='Tab name', urgent='Urgent ask', context='Context.', last_reply='Last reply',
                          transcript='Mak’s words', phase='turn', other_asks=2)
-        self.command = dict(text='Stop calling for 2 hours', now_local='2026-11-22T10:11:12+05:30')
+        self.command = dict(text='Stop calling for 2 hours', question='Pick a plan.', now_local='2026-11-22T10:11:12+05:30')
 
     def request(self, path, data=None, kind='application/json', *, headers=None, ready=True):
         handler = object.__new__(call_worker.Handler)
@@ -125,6 +127,15 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(self.request('/command', self.command)[1], {'action': 'unsure'})
         for bad in ('2026-10-25', '2026-10-25T10:30:00', '2026-02-31T10:30:00+05:30', None):
             self.assertEqual(self.request('/command', dict(self.command, now_local=bad))[0], 400)
+        for bad in (None, 5, 'x' * 601):
+            self.assertEqual(self.request('/command', dict(self.command, question=bad))[0], 400)
+        self.assertEqual(self.request('/command', dict(self.command, question=''))[0], 200)
+        older = {key: self.command[key] for key in ('text', 'now_local')}
+        self.assertEqual(self.request('/command', older)[0], 200)
+        self.assertEqual(self.brain.call_args.args[1], {**older, 'question': ''})
+        for key in older:
+            self.assertEqual(self.request('/command', {k: v for k, v in self.command.items() if k != key})[0], 400)
+        self.assertEqual(self.request('/command', dict(self.command, extra=''))[0], 400)
 
     def test_brain_transport_error_is_unavailable(self):
         self.brain.side_effect = TimeoutError('private text')
@@ -149,3 +160,60 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.request('/command', self.command), (200, {'action': 'calls_on'}, 'application/json'))
         brain.lock.acquire.assert_called_with(timeout=3)
         brain.lock.release.assert_called_once_with()
+        brain._request.assert_called_with(call_worker.COMMAND_PROMPT, self.command, 4, True)
+
+    def test_json_schema_shapes_pass_decision_schema(self):
+        samples = dict(until='2026-11-22T11:00:00+05:30', minutes=60, text='Yes.', say='It passed.', question='Pause?', means='Wants quiet.')
+        for command in (False, True):
+            shapes = call_worker.decision_json_schema(command)['anyOf']
+            for shape in shapes:
+                self.assertFalse(shape['additionalProperties'])
+                self.assertEqual(shape['required'], list(shape['properties']))
+                fields = {name: samples[name] for name in shape['properties'] if name not in ('action', 'about')}
+                about = {'about': shape['properties']['about']['enum'][0]} if command else {}
+                for action in shape['properties']['action']['enum']:
+                    with self.subTest(command=command, action=action, fields=fields):
+                        raw = json.dumps({**about, 'action': action, **fields})
+                        expected = {'action': action, **{k: v for k, v in fields.items() if k != 'means'}}
+                        self.assertEqual(call_worker.decision_schema(raw, command), expected)
+            actions = {a for shape in shapes for a in shape['properties']['action']['enum']}
+            self.assertEqual(actions, set(call_worker.COMMANDS if command else call_worker.ACTIONS))
+
+    def test_midnight_written_as_24_00_is_the_end_of_that_day(self):
+        for until in ('2026-11-30T24:00:00+05:30', '2026-11-30T24:00+05:30'):
+            result = call_worker.decision_schema(json.dumps({'action': 'dnd', 'until': until}), True)
+            self.assertEqual(result, {'action': 'dnd', 'until': '2026-12-01T00:00:00+05:30'})
+        for until in ('2026-11-30T24:30:00+05:30', '2026-11-30T24:00:00'):
+            self.assertEqual(call_worker.decision_schema(json.dumps({'action': 'dnd', 'until': until}), True),
+                             {'action': 'unsure'})
+
+    def claude_brain(self, reply):
+        import friday_agent
+        env = {'TETHER_FRIDAY_BRAIN': 'claude', 'ANTHROPIC_API_KEY': 'sk-ant-test'}
+        brain = object.__new__(call_worker.Brain)
+        brain.config, brain.auth = friday_agent.load_brain(env)
+        client = mock.MagicMock()
+        client.__aenter__.return_value = client
+        client.messages.create = mock.AsyncMock(return_value=reply)
+        sdk = SimpleNamespace(AsyncAnthropic=mock.Mock(return_value=client))
+        return brain, client, sdk
+
+    def test_claude_brain_sends_schema_and_returns_finished_text(self):
+        text = SimpleNamespace(type='text', text='{"action":"more","say":"It passed."}')
+        brain, client, sdk = self.claude_brain(SimpleNamespace(stop_reason='end_turn', content=[text]))
+        with mock.patch.dict(sys.modules, anthropic=sdk):
+            self.assertEqual(asyncio.run(brain._request('Prompt.', {'transcript': 'more'}, 5)), text.text)
+            sdk.AsyncAnthropic.assert_called_once_with(api_key='sk-ant-test', max_retries=0, timeout=5)
+            kwargs = client.messages.create.await_args.kwargs
+            self.assertNotIn('temperature', kwargs)
+            self.assertEqual((kwargs['model'], kwargs['system'], kwargs['max_tokens']), ('claude-haiku-5-5', 'Prompt.', 1024))
+            self.assertEqual(kwargs['thinking'], {'type': 'disabled'})
+            self.assertEqual(kwargs['output_config'], {'effort': 'low', 'format': {
+                'type': 'json_schema', 'schema': call_worker.decision_json_schema(False)}})
+            self.assertEqual(kwargs['messages'], [{'role': 'user', 'content': '{"transcript": "more"}'}])
+            asyncio.run(brain._request('Prompt.', {}, 4, True))
+            self.assertEqual(client.messages.create.await_args.kwargs['output_config']['format']['schema'],
+                             call_worker.decision_json_schema(True))
+            for stop in ('max_tokens', 'refusal'):
+                client.messages.create.return_value = SimpleNamespace(stop_reason=stop, content=[text])
+                self.assertIsNone(asyncio.run(brain._request('Prompt.', {}, 5)))

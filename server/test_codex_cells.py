@@ -1,0 +1,382 @@
+"""Codex drafts with emoji of several code points, read from Codex's own output (B1677)."""
+import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import socket
+import subprocess
+import time
+import unittest
+from unittest.mock import patch
+
+from own_time import own_time
+
+import codex_cells
+import paths
+import terminal_input
+from test_tmux_isolation import private_tmux
+
+FIXTURES = Path(__file__).with_name('fixtures') / 'codex_vs16_draft'
+SENDS = {path.stem: json.loads(path.read_text(encoding='utf-8')) for path in sorted(FIXTURES.glob('*.json'))}
+HEARTS = '0.177.3_60_plain-vs16'
+CAPTURE = [paths.TMUX, 'capture-pane', '-e', '-p', '-t', '%1', ';', 'display-message', '-p', '-t', '%1',
+           codex_cells.WIDTH_FORMAT]
+
+
+def entry(name):
+    return {'id': '%1', 'agent': 'codex', 'agent_version': name.split('_')[0]}
+
+
+class Pane:
+    """A tmux pane that replays one recorded send. The paste shows the draft, and Enter empties the box.
+
+    As in tmux, output reaches the copy after the capture that shows it, during the next command."""
+
+    def __init__(self, name, piped='0', **changes):
+        self.send = {**SENDS[name], **changes}
+        self.piped, self.commands, self.writer = piped, [], None
+        self.screen, self.cursor, self.shown = self.send['empty'], [2, 0], self.send['shown']
+        self.queue = []
+
+    @property
+    def keys(self):
+        return [command[-1] for command in self.commands if command[1] == 'send-keys']
+
+    def paste(self):
+        self.draw(self.send['output'], self.send['capture'])
+        self.cursor = self.send['cursor']
+
+    def draw(self, output, screen=None):
+        self.queue.append(output)
+        self.screen = self.screen if screen is None else screen
+
+    def stop(self):
+        if self.writer is not None:
+            self.writer.close()
+            self.writer = None
+
+    def start(self, command):
+        """The program that tmux starts for a copy: it hands its input over."""
+        path = shlex.split(command)[-1]
+        self.writer, copy = socket.socketpair()
+        with copy, socket.socket(socket.AF_UNIX) as sender:
+            sender.connect(path)
+            socket.send_fds(sender, [b'x'], [copy.fileno()])
+
+    def format(self, text):
+        values = {'alternate_on': 1, 'cursor_flag': self.shown, 'cursor_x': self.cursor[0],
+                  'cursor_y': self.cursor[1], 'pane_width': self.send['width'],
+                  'pane_height': len(self.send['start']), 'pane_pipe': self.piped}
+        return re.sub(r'#\{(\w+)\}', lambda name: str(values.get(name[1], '')), text) + '\n'
+
+    def __call__(self, command, **kwargs):
+        self.commands.append(command)
+        if self.writer is not None and self.queue:
+            self.writer.sendall(self.queue.pop(0).encode())
+        out, parts = '', [[]]
+        for word in command[1:]:
+            if word == ';':
+                parts.append([])
+            else:
+                parts[-1].append(word)
+        for verb, *rest in parts:
+            if verb == 'pipe-pane' and '-O' in rest:
+                self.queue.clear()
+                self.start(rest[-1])
+            elif verb == 'pipe-pane':
+                self.stop()
+            elif verb in ('display', 'display-message'):
+                out += self.format(rest[-1])
+            elif verb == 'capture-pane' and parts[0][0] == 'pipe-pane':
+                out += '\n'.join(self.send['start']) + '\n'
+            elif verb == 'capture-pane':
+                out += self.screen if '-e' in rest else terminal_input.ANSI_SGR.sub('', self.screen)
+            elif verb == 'paste-buffer':
+                self.paste()
+            elif verb == 'send-keys':
+                self.screen, self.cursor = self.send['empty'], [2, 0]
+        return subprocess.CompletedProcess(command, 0, out, '')
+
+
+class CodexCellsTest(unittest.TestCase):
+    def read(self, name, **changes):
+        """The pane after the paste, with the copy of Codex's output."""
+        pane = Pane(name, **changes)
+        self.addCleanup(pane.stop)
+        cells = codex_cells.Cells('%1', pane)
+        self.addCleanup(cells.close)
+        self.assertIsNotNone(cells.grid)
+        pane.paste()
+        return pane, cells
+
+    def draft(self, name, run):
+        idle = terminal_input.empty_prompt(entry(name), Pane(name)).codex_status
+        return terminal_input.prompt_draft(dict(entry(name), codex_idle_status=idle), run, _size_retry=False,
+                                           _blank_hint=True)
+
+    def unchanged(self, pane, cells):
+        self.assertEqual(cells.run(CAPTURE).stdout.rpartition('tether-width=')[0], pane.send['capture'])
+
+    def test_the_draft_is_exactly_the_text_that_reached_the_box(self):
+        self.assertEqual(len(SENDS), 32)
+        for name, send in SENDS.items():
+            with self.subTest(name):
+                _, cells = self.read(name)
+                draft = self.draft(name, cells.run)
+                self.assertTrue(terminal_input._codex_draft_matches(draft, send['pasted']), list(draft))
+                self.assertEqual(terminal_input._codex_draft_matches(draft, send['message']),
+                                 send['pasted'] == send['message'])
+
+    def test_the_rows_without_a_draft_stay_as_tmux_captured_them(self):
+        # The colors too: Codex finds its filled box by them (B1681).
+        for name in SENDS:
+            with self.subTest(name):
+                pane, cells = self.read(name)
+                before, after = (run(CAPTURE).stdout.split('\n') for run in (pane, cells.run))
+                self.assertEqual(len(before), len(after))
+                style, plain = codex_cells._PLAIN, terminal_input.ANSI_SGR.sub
+                draft = [index for index, row in enumerate(before) if plain('', row) != plain('', after[index])]
+                self.assertLessEqual(len(draft), 4)
+                self.assertTrue(all(abs(index - pane.send['cursor'][1]) < 4 for index in draft))
+                old = new = style
+                for index, rows in enumerate(zip(before[:-2], after)):
+                    (was, old), (now, new) = codex_cells._styled(rows[0], old), codex_cells._styled(rows[1], new)
+                    if index not in draft:
+                        self.assertEqual(was, now, index)
+
+    def test_a_newer_screen_with_the_same_cursor_is_read_before_the_comparison(self):
+        for name in (HEARTS, '0.180.0_120_plain-vs16'):
+            with self.subTest(name):
+                pane, cells = self.read(name)
+                column, row = pane.send['cursor']
+                self.assertIn(' OK', cells.run(CAPTURE).stdout.split('\n')[row])
+                pane.draw(f'\x1b[?2026h\x1b[{row + 1};{column}HX\x1b[0m\x1b[{row + 1};{column + 1}H\x1b[?2026l')
+                draft = self.draft(name, cells.run)
+                self.assertTrue(terminal_input._codex_draft_matches(draft, 'See @sam❤️❤️❤️ OX'), list(draft))
+
+    def test_output_that_does_not_end_leaves_the_capture_unchanged(self):
+        pane, cells = self.read(HEARTS)
+        with patch.object(codex_cells, 'SYNC_WAIT', .05):
+            pane.queue += ['\x1b[0m'] * 100000
+            self.unchanged(pane, cells)
+
+    def test_a_tmux_error_while_reading_leaves_the_capture_unchanged(self):
+        pane, cells = self.read(HEARTS)
+        with patch.object(cells, '_text', side_effect=subprocess.TimeoutExpired('tmux', 5)):
+            self.unchanged(pane, cells)
+
+    def test_what_the_reader_does_not_know_leaves_the_capture_unchanged(self):
+        output = SENDS[HEARTS]['output']
+        for label, changes in {
+                'an unknown control': {'output': output + '\x1b[2S'},
+                'a relative cursor move': {'output': output + '\x1b[1C'},
+                'a line feed': {'output': output + '\n\x1b[1;1H'},
+                'a copy that starts inside a sequence': {'output': output[1:]},
+                'an unfinished sequence': {'output': output + '\x1b[3'},
+                'a cell past the right edge': {'output': output + '\x1b[1;60H❤️\x1b[1;1H'},
+                'a cursor in another place': {'cursor': [1, 1]},
+                'a hidden cursor': {'output': output + '\x1b[?25l'},
+                'an unfinished frame': {'output': output + '\x1b[?2026h'},
+                'a color that tmux does not write': {'output': output + '\x1b[38;9mx\x1b[1;1H'},
+                'another height': {'start': SENDS[HEARTS]['start'][1:]}}.items():
+            with self.subTest(label):
+                self.unchanged(*self.read(HEARTS, **changes))
+
+    def test_a_pane_that_changed_its_width_leaves_the_capture_unchanged(self):
+        pane, cells = self.read(HEARTS)
+        pane.send['width'] += 1
+        self.unchanged(pane, cells)
+
+    def test_a_copy_that_ended_leaves_the_capture_unchanged(self):
+        pane, cells = self.read(HEARTS)
+        pane.stop()
+        self.unchanged(pane, cells)
+        cells.close()  # Another copy may have replaced ours, so close leaves it.
+        self.assertNotIn([paths.TMUX, 'pipe-pane', '-t', '%1'], pane.commands)
+
+    def test_a_copy_that_the_user_started_stays(self):
+        pane = Pane(HEARTS, piped='1')
+        cells = codex_cells.Cells('%1', pane)
+        pane.paste()
+        self.unchanged(pane, cells)
+        cells.close()
+        self.assertFalse([command for command in pane.commands if 'pipe-pane' in command])
+
+    def test_an_emoji_under_the_draft_start_is_unknown_until_codex_draws_there(self):
+        text = lambda row: row and ''.join(ch for ch, _ in row).rstrip()
+        grid = codex_cells.Grid(['a ❤️ b', '1️⃣', '🇺🇸'], 8, 1)
+        self.assertEqual([grid.row(0), grid.row(1), grid.row(2)], [None] * 3)
+        grid.feed('\x1b[0m\x1b[1;1Ha ❤️\x1b[1;5H b\x1b[K\x1b[2;1H')
+        self.assertEqual([text(grid.row(0)), grid.row(1)], ['a ❤️ b', None])
+        grid.feed('\x1b[2;2H b\x1b[K\x1b[2;1H')
+        self.assertIsNone(grid.row(1))  # The digit is a part of the emoji, so it is not known either.
+
+    def test_a_row_that_stays_keeps_its_colors_after_a_corrected_row(self):
+        lines = ['\x1b[31mab', '❤️ c', 'd\x1b[39m']
+        pane, cells = self.read(HEARTS)
+        cells.grid = codex_cells.Grid(lines, 8, 1)
+        cells.grid.feed('\x1b[0m\x1b[1;1Hxy\x1b[1;3H\x1b[K\x1b[1;1H')
+        size = 'tether-width=8\n'
+        self.assertEqual(cells._corrected('\n'.join(lines) + '\n' + size),
+                         '\n'.join(['xy', '\x1b[31m❤️ c', 'd\x1b[39m']) + '\n' + size)
+
+    def test_half_of_a_wide_character_is_unknown(self):
+        grid = codex_cells.Grid([''], 8, 1)
+        grid.feed('\x1b[0m\x1b[1;1H❤️\x1b[1;1H')
+        self.assertTrue(grid.row(0))
+        grid.feed('\x1b[1;2Hx\x1b[1;1H')
+        self.assertIsNone(grid.row(0))
+
+    def test_only_a_character_of_several_code_points_needs_the_reader(self):
+        for text in ('❤️', '🇺🇸', '👍🏽', '👩‍💻', '1️⃣', 'e\u0301'):
+            self.assertTrue(codex_cells.needed(f'a {text} b'), text)
+        for text in ('plain', 'naïve “日本” 👍 🎉', ''):
+            self.assertFalse(codex_cells.needed(text), text)
+
+
+class CodexEmojiSendTest(unittest.TestCase):
+    """The whole send, from the empty box to Enter."""
+
+    def setUp(self):
+        self.enterContext(patch.object(terminal_input, 'verify'))
+        self.enterContext(patch.object(terminal_input, 'small_pane_reason', return_value=None))
+        self.enterContext(own_time(terminal_input))
+
+    def submit(self, name, piped='0'):
+        pane, folders = Pane(name, piped), []
+        self.pane = pane
+        self.addCleanup(pane.stop)
+        make = codex_cells.tempfile.mkdtemp
+
+        def mkdtemp(*args, **kwargs):
+            folders.append(make(*args, **kwargs))
+            return folders[-1]
+        with patch.object(codex_cells.tempfile, 'mkdtemp', mkdtemp):
+            try:
+                terminal_input.submit(entry(name), pane.send['message'], pane, proof={})
+            finally:
+                self.assertEqual([os.path.exists(folder) for folder in folders], [False] * (piped == '0'))
+                self.assertIsNone(pane.writer)
+        return pane
+
+    def test_the_message_is_sent_once(self):
+        for name, send in SENDS.items():
+            if send['pasted'] == send['message']:
+                with self.subTest(name):
+                    self.assertEqual(self.submit(name).keys, ['Enter'])
+
+    def test_another_text_gets_no_enter(self):
+        for name, send in SENDS.items():
+            if send['pasted'] != send['message']:
+                with self.subTest(name):
+                    with self.assertRaises(terminal_input.DraftUnverified):
+                        self.submit(name)
+                    self.assertEqual(self.pane.keys, [])
+
+    def test_a_text_that_changes_after_the_first_look_gets_no_enter(self):
+        # The cursor and the length stay the same (review of c57be3e7).
+        make = Pane.paste
+
+        def paste(pane):
+            make(pane)
+            column, row = pane.send['cursor']
+            pane.draw(f'\x1b[?2026h\x1b[{row + 1};{column}HX\x1b[0m\x1b[{row + 1};{column + 1}H\x1b[?2026l')
+        with patch.object(Pane, 'paste', paste), self.assertRaises(terminal_input.DraftUnverified):
+            self.submit(HEARTS)
+        self.assertEqual(self.pane.keys, [])
+
+    def test_without_the_copy_tmux_does_not_prove_the_draft(self):
+        # The user copies this pane's output, so Tether has only the capture.
+        with self.assertRaises(terminal_input.DraftUnverified):
+            self.submit(HEARTS, piped='1')
+        self.assertEqual(self.pane.keys, [])
+        self.assertFalse([command for command in self.pane.commands if 'pipe-pane' in command])
+
+
+class RealTmuxTest(unittest.TestCase):
+    def setUp(self):
+        self.tmux = private_tmux(self, 'b1677')
+
+    def pane(self, script):
+        pane = self.tmux.tmux('new-session', '-d', '-x', '40', '-y', '6', '-P', '-F', '#{pane_id}',
+                              'stty -echo; ' + script).stdout.strip()
+        self.assertTrue(pane)
+        return pane
+
+    def until(self, check):
+        deadline = time.monotonic() + 5
+        while not check() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(check())
+
+    def cells(self, pane):
+        cells = codex_cells.Cells(pane, self.tmux.run)
+        self.addCleanup(cells.close)
+        return cells
+
+    def piped(self, pane):
+        return self.tmux.tmux('display-message', '-p', '-t', pane, '#{pane_pipe}').stdout.strip()
+
+    def rows(self, pane, cells):
+        command = [pane if part == '%1' else part for part in CAPTURE]
+        captured = cells.run(command, capture_output=True, text=True).stdout
+        return terminal_input.ANSI_SGR.sub('', captured).split('\n')
+
+    def test_the_copy_starts_reads_and_ends(self):
+        # The pane draws ❤️❤️ as Codex does when it gets a line, then waits.
+        pane = self.pane(r"printf '\033[1;1Habc'; read _; "
+                         r"printf '\033[0m\033[2;1H❤️\033[2;3H❤️\033[2;5H ok\033[3;1H'; exec sleep 60")
+        self.until(lambda: 'abc' in self.tmux.tmux('capture-pane', '-p', '-t', pane).stdout)
+        cells = self.cells(pane)
+        self.assertEqual(self.piped(pane), '1')
+        self.tmux.tmux('send-keys', '-t', pane, 'Enter')
+        self.until(lambda: self.rows(pane, cells)[:3] == ['abc', '❤️❤️ ok', ''])
+        cells.close()
+        self.assertEqual(self.piped(pane), '0')
+
+    def test_each_capture_has_the_newest_text(self):
+        # Each line in gives a new number at the same cursor. tmux's own rows show it, and ours must not be older.
+        pane = self.pane(r"printf '\033[1;1Hready'; n=100; while read _; do n=$((n+1)); "
+                         r"printf '\033[0m\033[2;1H❤️\033[2;3H %s\033[3;1H%s\033[4;1H' $n $n; done")
+        self.until(lambda: 'ready' in self.tmux.tmux('capture-pane', '-p', '-t', pane).stdout)
+        cells, seen = self.cells(pane), set()
+        for number in range(101, 131):
+            self.tmux.tmux('send-keys', '-t', pane, 'Enter')
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                raw = []
+
+                def run(command, **options):
+                    raw.append(self.tmux.run(command, **options))
+                    return raw[-1]
+                with patch.object(cells, 'tmux', run):
+                    rows = self.rows(pane, cells)
+                shown = next(out.stdout.split('\n')[2] for out in raw if codex_cells._CURSOR in out.stdout)
+                if shown:
+                    self.assertGreaterEqual(rows[1].rsplit(' ', 1)[-1], shown)
+                if shown == str(number):
+                    seen.add(rows[1])
+                    break
+        self.assertEqual(len(seen), 30)
+        self.assertFalse(cells.grid.lost)
+
+    def test_a_copy_of_the_user_stays(self):
+        pane = self.pane('exec cat')
+        users = ('pipe-pane', '-O', '-t', pane, 'exec cat > /dev/null')
+        self.tmux.tmux(*users)
+        self.cells(pane).close()
+        self.assertEqual(self.piped(pane), '1')
+        self.tmux.tmux('pipe-pane', '-t', pane)
+        cells = self.cells(pane)
+        self.assertIsNotNone(cells.grid)
+        self.tmux.tmux('send-keys', '-t', pane, 'unread', 'Enter')
+        self.until(lambda: 'unread' in self.tmux.tmux('capture-pane', '-p', '-t', pane).stdout)
+        self.tmux.tmux(*users)  # The user's copy takes the place of ours.
+        cells.close()
+        self.assertEqual(self.piped(pane), '1')
+
+
+if __name__ == '__main__':
+    unittest.main()

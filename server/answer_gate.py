@@ -34,6 +34,8 @@ Limits: this closes the easy path, not every path.
 - A browser started inside a tmux pane is refused like an agent.
 - On macOS a failed lsof lookup reads as "another user", so that request passes (B1393).
 """
+import sys
+
 import ask_bridge
 import auth
 import caller_pane
@@ -67,10 +69,11 @@ POST_ROUTES = {
             'browser/bookmarks/add', 'browser/bookmarks/remove'),
     **_rows(MAK, 'decides a review: grant, stall, a link that resets the round cap, or a stop',
             'review-grant', 'review-stalled', 'review-link', 'review-stop'),
-    **_rows(MAK, 'changes what agents may do: autonomy, levels, gates, limits, launch flags, trust, roles, passkeys',
+    **_rows(MAK, 'changes what agents may do: autonomy, levels, gates, limits, launch flags, trust, roles, passkeys, '
+                 'approval rules',
             'autonomy', 'autonomy/decisions', 'autonomy/lessons', 'autonomy/review', 'autonomy/setup', 'codex-level',
             'commit-gate', 'auto-merge', 'claude-advisor', 'roles', 'optimizations', 'codex-trust', 'passkeys',
-            'coordinator-role', 'projects/instructions', 'projects/budget', 'urgent-calls', 'update'),
+            'approval-rules', 'coordinator-role', 'projects/instructions', 'projects/budget', 'urgent-calls', 'update'),
     **_rows(MAK, "acts with Mak's reach beyond a tab: stops processes or caps memory on the host (host-stats/action), "
                  'or opens the window that shows secret files (files/secrets)',
             'host-stats/action', 'files/secrets'),
@@ -82,6 +85,8 @@ POST_ROUTES = {
             'push/subscribe', 'push/unsubscribe', 'push/mute', 'push/level', 'push/settings', 'feedback',
             'friday-notes/draft-send', 'outbox/discard', 'auto-resume', 'task-tree/done', 'undo', 'activity',
             'activity/publish'),
+    **_rows(MAK, "Mak's Command Center routing, execution, records, and Factory goal bay organization",
+            'command/route', 'command/execute', 'command/record', 'factory/goals'),
     **_rows(MAK, "Mak's personal notes, todos, and later action items (agents do not edit personal notes)",
             'projects/personal-notes'),
     # --- agent-allowed ---
@@ -89,12 +94,12 @@ POST_ROUTES = {
                    'agent_watch_cli, agent_outcome_cli)',
             'agent-tab', 'coordinator', 'watches', 'outcomes'),
     **_rows(AGENT, 'an agent hook: the hook credential or HMAC proves it, and it only reports to Tether',
-            'ask-hook', 'command-history/friday', 'friday-think/friday-ticket', 'friday-ask/ask'),
+            'ask-hook', 'command-history/friday', 'command/friday-confirm', 'friday-think/friday-ticket', 'friday-ask/ask'),
     **_rows(AGENT, "an ordinary message to a tab (tether broadcast sends them); shell mode and the Mak's-reply cap "
                    'reset check the caller in code',
             'message', 'broadcast', 'input-draft'),
     **_rows(AGENT, 'starts, moves, names or closes tabs, which agents also do through agent-tab',
-            'start', 'session', 'split', 'fork', 'continue', 'continue-preview', 'delegate', 'resume', 'restart-tab',
+            'start', 'session', 'split', 'fork', 'continue', 'continue-preview', 'delegate', 'resume', 'restart-tab', 'tab-channel',
             'sleep', 'tmux-sessions', 'merge', 'side-shell', 'side-shell/end', 'rename', 'pane-name', 'pane-icon',
             'pane-icon/draw', 'quick-tab/start', 'quick-tab/move', 'quick-tab/route', 'task-tree/close',
             'task-tree/move', 'suggest-groups', 'suggest-name', 'tab-brief', 'task-models', 'groups/create',
@@ -113,14 +118,14 @@ POST_ROUTES = {
                    'checks the caller for them', 'prefs'),
     **_rows(AGENT, "files, uploads, previews and speech: an agent of this user already reads and writes these files",
             'files/copy', 'files/delete', 'files/duplicate', 'files/mkdir', 'files/move', 'files/rename',
-            'files/save', 'files/upload', 'upload', 'office/open', 'file-check', 'preview',
+            'files/restore', 'files/save', 'files/upload', 'upload', 'office/open', 'file-check', 'preview',
             'dev-preview', 'dev-preview/release', 'dev-preview/stop', 'share/delete', 'share/purge', 'share/rename',
             'share/restore', 'share/to-chat', 'share/upload', 'share/uploads', 'transcribe', 'tts', 'tts/voices',
             'voice-log', 'live/agent', 'live/brief', 'live/offer', 'live/summary', 'activity/export'),
     **_rows(AGENT, 'notes, reminders, backlog and task lists, which agents keep through their own tools too',
             'reminders', 'reminders/add', 'reminders/delete', 'reminders/done', 'reminders/edit', 'reminders/reopen',
             'reminders/resolve', 'reminders/restore', 'reminders/snooze', 'projects/backlog', 'projects/backlog-add',
-            'projects/backlog-start', 'projects/note', 'projects/note-delete', 'tasks/backlog', 'tasks/settings',
+            'projects/backlog-start', 'projects/backlog-claim', 'projects/note', 'projects/note-delete', 'tasks/backlog', 'tasks/settings',
             'tasks/sync', 'friday-notes/hold', 'friday-notes/drop', 'friday-notes/draft',
             'friday-notes/draft-edit', 'friday-notes/draft-close', 'friday-notes/draft-asked', 'friday-think',
             'friday-think/start', 'friday-think/say', 'friday-think/close', 'friday-think/asked',
@@ -130,6 +135,7 @@ POST_ROUTES = {
     **_rows(AGENT, 'sign-in or pairing that carries its own proof: the password, or the one-time code from '
                    'browser/extension/pair (mak-only)',
             '/mobile/login', 'browser/extension/exchange'),
+    **_rows(AGENT, 'an old page address: it only redirects to /chat/ and changes nothing', '/mobile/ui'),
     **_rows(AGENT, 'no POST action: the module answers 404 or 405', 'attention', 'attention/log', 'upkeep/ops/note',
             'friday-notes', 'friday-notes/target'),
 }
@@ -207,7 +213,8 @@ def refusal(handler, body, *, path, locate=None, grant=None):
         found = locate(handler)
     except caller_pane.Mismatch:
         found = None
-    except caller_pane.Unknown:
+    except caller_pane.Unknown as exc:
+        print(f'caller check failed for {path}: {exc}', file=sys.stderr)
         return 503, {'error': caller_pane.UNKNOWN_MESSAGE}
     pid, pane = found or (None, None)
     if profile is not None:

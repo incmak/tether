@@ -30,11 +30,15 @@ let tabSignature = '', loadingTabs = false, lastDraft = '';
 let preferredSession = null;
 const shellModes = new Set();
 try { for (const id of JSON.parse(localStorage.getItem('shell-modes') || '[]')) shellModes.add(id); } catch {}
-let pendingApproval = null, pendingAttention = null, approvalChoice = null, approvalSubmitPressed = null, refreshing = false;
+let pendingApproval = null, pendingAttention = null, approvalChoice = null, approvalSubmitPressed = null, menuPress = null, refreshing = false;
 let hookCard = null, hookNotice = null, holdEpoch, acpTurn = null;
 const pendingMessages = new Map();
 const MAX_PENDING = 10, PENDING_LIFETIME = 30 * 60000, SHRINK_AFTER = 20000;
 const newestId = () => { let best = -1; for (const id of rendered.keys()) best = Math.max(best, parseFloat(id) || -1); return best; };
+// B1657: a send whose result is not known yet, by session and thread. The draft stays until the chat shows the message.
+const unsureSends = new Map();
+const DELIVERY_CHECK = 10000, HOOK_WAIT = 50000, DELIVERY_UNKNOWN = 'Delivery unknown. Check the chat before you send it again.';
+let queuedNow = [];   // the agent's queue in the last chat read
 const launches = new Map();
 let startupTimer;
 function scheduleStartupPoll() { clearTimeout(startupTimer); startupTimer = setTimeout(refresh, 250); }
@@ -51,7 +55,7 @@ stopButton.addEventListener('click', async () => {
   stopButton.disabled = true;
   try {
     const response = await fetch('/mobile/api/key', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({session: selected, thread, holdEpoch, key: 'Escape', stop: agent === 'claude' || agent === 'antigravity',
+      body: JSON.stringify({session: selected, thread, holdEpoch, key: 'Escape', stop: agent !== 'shell',
         ...(acpTurn ? {turn: acpTurn} : {})})});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Could not stop.');
@@ -493,7 +497,7 @@ function updateAttention(value) {
   ].filter(Boolean).join(' ');
   const claude = agent === 'claude';
   const loginCode = claude && value.login?.code && value.login.url;
-  document.querySelector('#attention-type').style.display = info || (claude && !loginCode) ? 'none' : '';
+  document.querySelector('#attention-type').style.display = info || (claude && !loginCode) || codexModelCard(value) || noScreenKeys(value) ? 'none' : '';
   document.querySelector('#attention-keys').style.display = info ? 'none' : '';
   if (wasHidden || atBottom) text.scrollTop = text.scrollHeight;
   // A one-choice question the server verified (menu_verified holds its revision) reads as a chat card with tappable options.
@@ -539,20 +543,23 @@ function updateAttention(value) {
   if (list.dataset.signature !== signature) {
     list.dataset.signature = signature;
     const captured = {session: selected, thread, holdEpoch, revision: value.menu_verified, id: value.id};
+    const menuKey = JSON.stringify([captured.session, captured.thread ?? null, captured.holdEpoch ?? null, captured.id ?? null, captured.revision ?? null]);
     list.replaceChildren(...(trust ? [trustPaths(trust)] : []), ...answers.map(option => {
       const button = document.createElement('button'); button.type = 'button';
       const number = document.createElement('b'); number.textContent = option.id;
       const label = document.createElement('span'); label.textContent = option.text;
       if (option.detail) { const detail = document.createElement('small'); detail.textContent = option.detail; label.append(detail); }
       button.append(number, label);
-      let pressedRev = null;
-      const markPress = () => { pressedRev = captured.revision; };
+      const markPress = () => { menuPress = {target: button, key: menuKey}; };
+      const clearPress = () => { if (menuPress?.target === button) menuPress = null; };
       button.addEventListener('pointerdown', markPress);
-      button.addEventListener('keydown', event => { if (event.key === ' ' || event.key === 'Enter') markPress(); });
+      button.addEventListener('pointercancel', clearPress);
+      button.addEventListener('blur', clearPress);
+      button.addEventListener('keydown', event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) markPress(); });
       button.addEventListener('click', () => {
-        const started = pressedRev;
-        pressedRev = null;
-        if (started !== null && started !== captured.revision) return;
+        const started = menuPress;
+        menuPress = null;
+        if (started !== null && started.key !== menuKey) return;
         sendTerminalInput('/mobile/api/menu', {
           session: captured.session, thread: captured.thread, holdEpoch: captured.holdEpoch,
           choice: option.id, label: option.text, revision: captured.revision,
@@ -608,7 +615,8 @@ document.querySelector('#attention-type').addEventListener('submit', event => {
   if (!field.value) return;
   const login_url = agent === 'claude' ? pendingAttention?.login?.url : undefined;
   if (agent === 'claude' && (!pendingAttention?.login?.code || !login_url)) return;
-  sendTerminalInput('/mobile/api/type', {text: field.value, enter: true, login_url}); field.value = '';
+  sendTerminalInput('/mobile/api/type', {text: field.value, enter: true, login_url, screenPrompt: pendingAttention?.screenPrompt});
+  field.value = '';
 });
 const sameText = (a, b) => a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
 function storageKey() { return 'chat-draft:' + selected + ':' + thread; }
@@ -626,11 +634,47 @@ function showNotice(text, transient = false) {
 }
 const nearBottom = () => document.documentElement.scrollHeight - (scrollY + innerHeight) < 220;
 function bottom() { scrollTo({top: document.documentElement.scrollHeight, behavior: 'instant'}); latest.hidden = true; }
-function format(container, text, foldCode = false) {
+// B1546: a reply line that starts with "Not checked:", and the list below it, shows as a red callout (ui/src/notChecked.ts).
+const NOT_CHECKED_LINE = /^ {0,3}(?:\*\*|__)?Not checked(?:\*\*|__)?\s*:/i, NOT_CHECKED_START = /^\s*Not checked\s*:\s*/i;
+function separateNotChecked(text) {
+  let fence = '';
+  return text.split('\n').flatMap((line, at, lines) => {
+    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (match) {
+      if (!fence) fence = match[1]; else if (match[1].startsWith(fence) && !match[2].trim()) fence = '';
+    } else if (!fence && at > 0 && lines[at - 1].trim() && NOT_CHECKED_LINE.test(line)) return ['', line];
+    return [line];
+  }).join('\n');
+}
+function markNotChecked(block) {
+  for (const p of [...block.querySelectorAll('p')]) {
+    const first = p.firstChild;
+    if (first?.nodeType === Node.TEXT_NODE && NOT_CHECKED_START.test(first.data)) first.data = first.data.replace(NOT_CHECKED_START, '');
+    else if (first?.matches?.('strong, em') && /^\s*Not checked\s*:?\s*$/i.test(first.textContent)) {
+      const after = first.nextSibling;
+      if (!/:\s*$/.test(first.textContent) && !(after?.nodeType === Node.TEXT_NODE && /^\s*:/.test(after.data))) continue;
+      first.remove();
+      if (p.firstChild?.nodeType === Node.TEXT_NODE) p.firstChild.data = p.firstChild.data.replace(/^\s*:?\s*/, '');
+      if (p.firstChild?.nodeName === 'BR') p.firstChild.remove();
+    } else continue;
+    const note = document.createElement('div'), label = document.createElement('div'), icon = document.createElement('span');
+    note.className = 'not-checked'; note.setAttribute('role', 'note');
+    label.className = 'not-checked-label'; icon.textContent = '⚠'; icon.setAttribute('aria-hidden', 'true');
+    label.append(icon, ' Not checked');
+    p.before(note);
+    const bare = !p.textContent.trim(), next = p.nextElementSibling;
+    note.append(label);
+    if (bare) p.remove(); else note.append(p);
+    let follow = bare ? next : note.nextElementSibling;
+    if (bare && follow?.matches('p')) { note.append(follow); follow = note.nextElementSibling; }
+    if (follow?.matches('ul, ol')) note.append(follow);
+  }
+}
+function format(container, text, foldCode = false, notChecked = false) {
   const block = document.createElement('div');
   block.className = 'markdown';
   if (window.marked && window.DOMPurify) {
-    const html = marked.parse(text, {gfm: true, breaks: false, async: false});
+    const html = marked.parse(notChecked ? separateNotChecked(text) : text, {gfm: true, breaks: false, async: false});
     block.innerHTML = DOMPurify.sanitize(html, {USE_PROFILES: {html: true},
       FORBID_TAGS: ['img', 'style', 'form', 'iframe', 'object', 'embed', 'video', 'audio']});
     // Prose must stay visible even when the original Markdown contains details.
@@ -649,6 +693,7 @@ function format(container, text, foldCode = false) {
         pre.replaceWith(details); details.append(summary, pre);
       }
     }
+    if (notChecked) markNotChecked(block);
     for (const link of block.querySelectorAll('a[href]')) {
       link.target = '_blank'; link.rel = 'noopener noreferrer';
     }
@@ -870,6 +915,31 @@ function openStream() {
   };
   stream.addEventListener('idle', () => { lastPush = Date.now(); });
 }
+// The text that Send posts now: attached files go first, as plain paths. A lone shortcut name sends its full text.
+function composed() {
+  const typed = input.value.trim();
+  const alias = savedShortcuts.find(item => item.name.toLowerCase() === typed.toLowerCase());
+  const files = agent === 'shell' ? [] : attachments.get(attachmentKey()) || [];
+  return {files, message: [...files.map(file => file.path), alias ? alias.text : typed].filter(Boolean).join(' ')};
+}
+// How often the chat shows this text after a history position: as your message or in the agent's queue.
+function copies(data, text, after) {
+  return data.messages.filter(message => message.role === 'user' && message.source !== 'tether' && sameText(message.text, text) && !(parseFloat(message.id) <= after)).length
+    + (data.queued || []).filter(entry => sameText(entry.text, text)).length;
+}
+function checkUnsureSend(data) {
+  const key = selected + ':' + thread, item = unsureSends.get(key);
+  if (!item) return;
+  const arrived = copies(data, item.text, item.after) > item.seen, waited = Date.now() - item.time;
+  if (!arrived && (waited < DELIVERY_CHECK || (waited < DELIVERY_CHECK + HOOK_WAIT && (data.state === 'Working' || data.busy)))) return;
+  unsureSends.delete(key);
+  if (!arrived) { showNotice(DELIVERY_UNKNOWN); return; }
+  if (composed().message === item.text) {
+    input.value = ''; saveDraft(); resizeInput();
+    attachments.delete(key); renderAttachments();
+  }
+  showNotice('Delivered.', true);
+}
 async function refresh(pushed) {
   if (!selected || document.hidden) return;
   if (refreshing) { if (pushed) queuedPush = pushed; return; }
@@ -887,8 +957,17 @@ async function refresh(pushed) {
     if (version !== generation) return;
     if (thread !== data.thread) {
       if (hookNotice) showNotice('');
+      const oldKey = attachmentKey(), unsure = unsureSends.get(oldKey), first = !thread && unsure && {draft: input.value, files: attachments.get(oldKey)};
+      if (unsure) { unsureSends.delete(oldKey); if (!first) showNotice(DELIVERY_UNKNOWN); }
+      if (first) { input.value = ''; attachments.delete(oldKey); }
       saveDraft(); thread = data.thread; windowLimit = 150; loadingEarlier = null; rendered.clear(); chat.replaceChildren(); initial = true;
       try { input.value = localStorage.getItem(storageKey()) || ''; } catch { input.value = ''; }
+      // The first message gives a new conversation its thread. Its draft and its delivery check move there.
+      if (first) {
+        input.value = first.draft; saveDraft();
+        if (first.files) attachments.set(attachmentKey(), first.files);
+        unsureSends.set(attachmentKey(), unsure);
+      }
       resizeInput();
     }
     agent = data.agent; writable = data.writable;
@@ -983,7 +1062,7 @@ async function refresh(pushed) {
         details.append(summary, list); article.append(details);
       } else if (message.kind === 'terminal') {
         const output = document.createElement('pre'); output.className = 'terminal-output'; output.textContent = message.text; article.append(output);
-      } else format(article, message.text, agent === 'codex' && message.role === 'assistant');
+      } else format(article, message.text, agent === 'codex' && message.role === 'assistant', message.role === 'assistant' && !message.kind);
       if (existing) existing.element.replaceWith(article);
       else if (next) next.before(article);
       else chat.append(article);
@@ -1009,11 +1088,17 @@ async function refresh(pushed) {
     if (data.acp_note) {
       const paragraph = document.createElement('p'); paragraph.id = 'acp-note'; paragraph.textContent = data.acp_note; chat.append(paragraph);
     }
+    document.querySelector('#agy-launch-notice')?.remove();
+    if (data.agy_launch_notice) {
+      const paragraph = document.createElement('p'); paragraph.id = 'agy-launch-notice'; paragraph.textContent = data.agy_launch_notice; chat.append(paragraph);
+    }
     status.textContent = data.busy || data.state === 'Working' ? (agentNames[agent] || agent) + ' is working' : writable ? 'Connected' : 'Messaging unavailable';
     setState(selected, data.state || (data.busy ? 'Working' : 'Idle'));
     const pending = pendingMessages.get(selected + ':' + thread) || [];
     // Confirmed = a user message with the same text that arrived after this one was sent (by position in the history, not by clock).
     const confirmed = item => data.messages.some(message => message.role === 'user' && message.source !== 'tether' && sameText(message.text, item.text) && !(parseFloat(message.id) <= item.after));
+    queuedNow = data.queued || [];
+    checkUnsureSend(data);
     const matched = new Set(pending.filter(confirmed));
     let last = -1, dropped = 0;
     pending.forEach((item, position) => { if (matched.has(item)) last = position; });
@@ -1276,11 +1361,15 @@ window.TetherTerminalIme?.attachTerminalIme(modelFrame);
 let modelSession = null, modelThread = null, modelAgent = null, modelEpoch;
 const modelKeys = document.querySelector('#model-keys');
 const sendingModelKeys = new Set();
-// Cancel on a Codex /model card names the card (its menu_verified revision); the server refuses it when the screen moved.
-function codexCardBinding(attention, key) {
+// A key from a Codex card names the screen behind it; the server refuses it when the screen moved. Cancel on a /model
+// card also names the card (its menu_verified revision).
+function codexModelCard(attention) {
   const question = attention?.reason === 'menu' ? attention.question || '' : '';
-  const card = question === 'Select Model and Effort' || question === 'Advanced Reasoning' || question.startsWith('Select Reasoning Level for ');
-  return key === 'Escape' && card && attention.menu_verified ? {revision: attention.menu_verified} : {};
+  return question === 'Select Model and Effort' || question === 'Advanced Reasoning' || question.startsWith('Select Reasoning Level for ');
+}
+function codexCardBinding(attention, key) {
+  return {...(attention?.screenPrompt ? {screenPrompt: attention.screenPrompt} : {}),
+    ...(key === 'Escape' && codexModelCard(attention) && attention.menu_verified ? {revision: attention.menu_verified} : {})};
 }
 function modelKeyBinding(key) {
   if (!modelSession || modelKeys.hidden) return null;
@@ -1288,7 +1377,7 @@ function modelKeyBinding(key) {
   // (B1415 r2 #3).
   if (modelAgent === 'antigravity' && modelSession === selected && modelThread === thread && noScreenKeys(pendingApproval)) return null;
   if (modelAgent === 'codex' && key !== 'C-c' && modelSession === selected && modelThread === thread)
-    return codexCardBinding(pendingAttention, key);
+    return codexCardBinding(pendingAttention || pendingApproval, key);
   if (modelAgent !== 'claude' || key === 'C-c') return {};
   if (modelSession !== selected || modelThread !== thread) return null;
   return screenKeyBinding(pendingApproval ?? pendingAttention, key);
@@ -1366,7 +1455,7 @@ async function openModelSheet() {
   try {
     const data = await modelRequest('/mobile/api/model-options', {session, thread: conversation, holdEpoch: epoch});
     if (!modelSheet.open) return;
-    const current = data.models.find(model => model.current) || data.models[0];
+    const current = data.models.find(model => model.current);
     // Row ids are list positions. The label lets the server refuse when the row now holds another model.
     modelBase = {session, thread: conversation, holdEpoch: epoch, model: current?.id, effort: data.current_effort || null,
       labels: new Map(data.models.map(model => [model.id, model.label]))};
@@ -1412,10 +1501,7 @@ modelSheet.addEventListener('click', event => {  // a tap on the dimmed area clo
 modelSheet.addEventListener('close', () => { if (!input.disabled) input.focus({preventScroll: true}); });
 document.querySelector('#compose').addEventListener('submit', async event => {
   event.preventDefault();
-  const typed = input.value.trim();
-  const alias = savedShortcuts.find(item => item.name.toLowerCase() === typed.toLowerCase());  // a lone shortcut name sends its full text
-  const files = agent === 'shell' ? [] : attachments.get(attachmentKey()) || [];
-  const message = [...files.map(file => file.path), alias ? alias.text : typed].filter(Boolean).join(' ');   // attached files go first, as plain paths
+  const {files, message} = composed();
   if (!message || sending) return;
   if (!files.length && agent !== 'shell' && message.startsWith('!')) { runShell(message.slice(1).trim()); return; }  // run here, in the tab's folder, for every agent
   if (!writable || pendingApproval) return;
@@ -1423,24 +1509,32 @@ document.querySelector('#compose').addEventListener('submit', async event => {
   if (!files.length && agent !== 'shell' && message === '/model') {  // pick from a list instead of typing into the agent's own picker
     input.value = ''; saveDraft(); resizeInput(); openModelSheet(); return;
   }
+  const key = session + ':' + conversation;
+  if (unsureSends.get(key)?.text === message) { showNotice('Checking delivery…'); return; }
+  const seen = (pendingMessages.get(key) || []).filter(item => sameText(item.text, message)).length + queuedNow.filter(entry => sameText(entry.text, message)).length;
   sending = true; send.disabled = true; input.disabled = true;
   for (const tab of tabs.querySelectorAll('button')) tab.disabled = true;
   showNotice('Sending…');
   try {
     const response = await fetch('/mobile/api/message', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({message, session, thread: conversation, mode: agent === 'shell' ? 'shell' : 'chat'})});
+      body: JSON.stringify({message, session, thread: conversation, mode: agent === 'shell' ? 'shell' : 'chat'})}).catch(error => { error.unsure = true; throw error; });
+    if (response.status === 502 || response.status === 504) { const failure = new Error('Tether did not answer.'); failure.unsure = true; throw failure; }
     if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('Sign in again before sending. Your draft is saved.');
     const data = await response.json();
-    if (!response.ok) { const failure = new Error(data.error || 'Message was not accepted.'); failure.draft = !!data.draft; throw failure; }
-    const key = session + ':' + conversation;
+    if (!response.ok) { const failure = new Error(data.error || 'Message was not accepted.'); failure.draft = !!data.draft; failure.unsure = data.code === 'delivery-unconfirmed'; throw failure; }
+    unsureSends.delete(key);
     const pending = pendingMessages.get(key) || [];
     if (agent !== 'shell') pending.push({text: message, time: Date.now(), after, delivery: ['claude', 'antigravity'].includes(agent) ? data.delivery : 'submitted'});
     pendingMessages.set(key, pending);
     input.value = ''; saveDraft(); resizeInput();
-    attachments.delete(session + ':' + conversation); renderAttachments();
+    attachments.delete(key); renderAttachments();
     showNotice(['claude', 'antigravity'].includes(agent) && data.delivery === 'queued' ? 'Queued in ' + (agentNames[agent] || agent) + '; delivered when its current work allows' : 'Submitted to terminal; waiting for agent history', true);
     await refresh(); bottom();
-  } catch (error) { showNotice(error.message); clearDraftButton.hidden = !error.draft; }
+  } catch (error) {
+    // The message may have arrived: a prompt hook can hold it, or only the answer was lost. The chat reads decide.
+    if (error.unsure && agent !== 'shell') { unsureSends.set(key, {text: message, time: Date.now(), after, seen}); showNotice('Checking delivery…'); }
+    else { showNotice(error.message); clearDraftButton.hidden = !error.draft; }
+  }
   finally {
     sending = false; send.disabled = !writable || !!pendingApproval; input.disabled = !writable || !!pendingApproval;
     if (!input.disabled && !modelDialog.open) input.focus({preventScroll: true});

@@ -1,5 +1,6 @@
 """Exercise the timing header on real handler responses with all terminal writes mocked."""
 import unittest_isolated  # noqa: F401
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 from email import message_from_bytes
@@ -56,6 +57,7 @@ class HeaderTests(MessageHandler, unittest.TestCase):
         self.enterContext(patch.object(time, 'perf_counter', self.clock))
         self.entry = {'id': '%12', 'agent': 'claude', 'thread': 'test-thread', 'writable': True}
         self.enterContext(patch.object(server.auth, 'signed_in', return_value=True))
+        self.enterContext(patch.object(server, 'SESSIONS_LATEST', [0, []]))  # no list: the send takes choose()
         self.choose = self.enterContext(patch.object(server, 'choose', side_effect=lambda *a, **k:
                                                      self.clock.advance(0.125, self.entry)))
         self.enterContext(patch.object(server, 'forget_sessions'))
@@ -87,6 +89,141 @@ class HeaderTests(MessageHandler, unittest.TestCase):
         self.assertEqual(headers['Server-Timing'],
                          'choose;dur=125.000, status;dur=250.000, lock;dur=375.000, submit;dur=500.000, '
                          'other;dur=125.000, total;dur=1375.000')
+
+    def test_only_a_send_after_enter_says_delivery_unconfirmed(self):
+        """B1619: the chat checks its transcript for this code. A refusal before Enter must keep its Retry."""
+        for error, code in ((terminal_input.DeliveryUncertain(), 'delivery-unconfirmed'),
+                            (terminal_input.DeliveryUncertain(terminal_input.DeliveryUncertain.HANDOFF_MESSAGE), 'delivery-unconfirmed'),
+                            (terminal_input.DraftUnverified(), 'draft-unverified'),
+                            (terminal_input.DraftUnverified(unchecked='0.181.0'), 'draft-unverified'),
+                            # B1181: refused before the paste, so there is no draft to review in the terminal.
+                            (terminal_input.DraftUnverified(unchecked='0.181.0', pasted=False), None),
+                            (terminal_input.DraftError('There is an unsent draft.'), None), (RuntimeError('No pane.'), None)):
+            with self.subTest(error=error), patch.object(server, 'send_text', side_effect=error), redirect_stderr(io.StringIO()):
+                status, _, body = self.post('message', message='test')
+                self.assertEqual((status, body.get('code'), body['error']), (503, code, str(error)))
+
+    def test_a_replay_after_enter_answers_the_same_and_does_not_send_again(self):
+        """B1658: only a send refused before Enter releases its op_id for a real retry."""
+        server.write_auth.reset_state()
+        self.addCleanup(server.write_auth.reset_state)
+        uncertain = terminal_input.DeliveryUncertain
+        for index, (error, sends) in enumerate((
+                (uncertain(), 1), (uncertain(uncertain.HANDOFF_MESSAGE), 1),
+                (terminal_input.DraftUnverified(), 2), (terminal_input.DraftError('There is an unsent draft.'), 2),
+                (RuntimeError('No pane.'), 2))):
+            with self.subTest(error=error), redirect_stderr(io.StringIO()), \
+                    patch.object(server, 'send_text', side_effect=error) as send:
+                first = self.post('message', message='test', op_id=f'op-b1658-{index:04}')
+                again = self.post('message', message='test', op_id=f'op-b1658-{index:04}')
+                self.assertEqual(send.call_count, sends)
+                self.assertEqual((first[0], again[0]), (503, 503))
+                self.assertEqual(again[2], {**first[2], **({'replayed': True} if sends == 1 else {})})
+
+    def test_a_failure_after_the_delivery_does_not_release_the_op(self):
+        server.write_auth.reset_state()
+        self.addCleanup(server.write_auth.reset_state)
+        with redirect_stderr(io.StringIO()), patch.object(server, 'send_text', return_value='submitted') as send, \
+                patch.object(server.attention.STORE, 'clear', side_effect=RuntimeError('state')):
+            self.post('message', message='test', op_id='op-b1658-clear')
+            status, _, body = self.post('message', message='test', op_id='op-b1658-clear')
+        send.assert_called_once()
+        self.assertEqual((status, body['accepted'], body['replayed']), (200, True, True))
+
+    def test_a_message_is_an_open_send_until_it_ends_and_settles(self):
+        """B1625: a page that lost the reply must not say "Not sent" while the send waits for the lock."""
+        now = Clock()
+        seen = []
+        with patch.object(send_timing, '_open_sends', {}), patch.object(send_timing.time, 'monotonic', now), \
+                patch.object(server, 'send_text', side_effect=lambda *a, **k: seen.append(self.chat_sending())):
+            self.assertFalse(self.chat_sending())
+            self.choose.side_effect = lambda *a, **k: seen.append(self.sending()) or self.entry
+            self.post('message', message='test')
+            self.assertTrue(all(seen))
+            self.assertGreaterEqual(len(seen), 2)  # while the pane is found, and while the message is typed
+            self.assertFalse(send_timing.sending('%13'))
+            now.advance(send_timing.SEND_SETTLE - .1)
+            self.assertTrue(self.chat_sending())
+            now.advance(.2)
+            self.assertFalse(self.chat_sending())
+            self.choose.side_effect = RuntimeError('refused')
+            self.post('message', message='test')
+            self.assertTrue(self.chat_sending(refused=True))
+            now.advance(send_timing.SEND_SETTLE + .1)
+            self.assertFalse(self.chat_sending(refused=True))
+            self.post('key', key='Enter')
+            self.assertFalse(self.sending())
+
+    def test_one_send_id_types_once(self):
+        """B1743: the page sends again with the same id; a late first request must not type the message twice."""
+        statuses = []
+        with patch.object(send_timing, '_open_sends', {}), patch.object(send_timing, '_entered', deque()), \
+                patch.object(send_timing, '_open_ids', set()), patch.object(server, 'send_text') as send:
+            send.side_effect = lambda *a, **k: (statuses.append(self.post('message', message='test', send='a')[0])
+                                                if not statuses else None, send_timing.entered(), 'submitted')[-1]
+            self.assertEqual(self.post('message', message='test', send='a')[0], 200)
+            status, _, body = self.post('message', message='test', send='a')
+        self.assertEqual(statuses, [503])  # while the first is open
+        self.assertEqual((status, body['code']), (503, 'delivery-unconfirmed'))  # after its Enter
+        send.assert_called_once()
+
+    def test_a_check_reads_which_sends_may_have_reached_the_agent(self):
+        """B1659: the page that lost the reply must not say "Not sent" after an Enter, also when no record follows."""
+        uncertain = terminal_input.DeliveryUncertain
+        with patch.object(send_timing, '_open_sends', {}), patch.object(send_timing, '_entered', deque()), \
+                patch.object(send_timing, '_entered_since', 5.0), patch.object(send_timing, 'ENTERED_MAX', 3), \
+                patch.object(server, 'live_status', return_value={'state': 'Idle'}), \
+                patch.object(server.continuations, 'prepare', side_effect=lambda _, text: (text, None)), \
+                patch.object(server.shell_log, 'folder_note', return_value=''), \
+                patch.object(server, 'task_user_delivery') as after, redirect_stderr(io.StringIO()), \
+                patch.object(server, 'terminal_submit') as terminal:
+            def send(send_id, result):
+                terminal.side_effect = [result]
+                self.post('message', message='test', send=send_id)
+                return send_timing.report('%12')['entered']
+
+            self.assertEqual(send('accepted', 'submitted'), ['accepted'])
+            self.assertEqual(send('uncertain', uncertain()), ['accepted', 'uncertain'])
+            for refusal in (terminal_input.DraftUnverified(), terminal_input.DraftError('A draft.'), RuntimeError('No pane.')):
+                self.assertEqual(send('refused', refusal), ['accepted', 'uncertain'])
+            for bad in (None, '', 7, ['a'], 'x' * 65):
+                self.assertEqual(send(bad, 'submitted'), ['accepted', 'uncertain'])
+            self.assertEqual(self.chat_report()['entered'], ['accepted', 'uncertain'])
+            self.assertEqual(self.chat_report()['enteredSince'], 5000)
+            self.assertEqual(send_timing.report('%13')['entered'], [])
+            # A step after the Enter fails: the agent has the message all the same.
+            after.side_effect = RuntimeError('tmux')
+            self.assertEqual(send('later', 'submitted'), ['accepted', 'uncertain', 'later'])
+            after.side_effect = None
+            # The oldest entry leaves, and the list then says that it is complete only for later sends.
+            first = send_timing._entered[0][2]
+            self.assertEqual(send('newest', 'submitted'), ['uncertain', 'later', 'newest'])
+            self.assertEqual(send_timing.report('%12')['enteredSince'], int(first * 1000))
+
+    def sending(self):
+        return send_timing.sending(self.entry['id'])
+
+    def chat_sending(self, refused=False):
+        return self.chat_report().get('sending', False)
+
+    def chat_report(self):
+        """What GET /chat says. Without sends=1 the answer never carries the report, so stream and poll versions agree."""
+        found = []
+        with patch.object(server, 'choose', side_effect=lambda *a, **k: self.entry), \
+                patch.object(server, 'chat_payload', side_effect=lambda *a, **k: {'messages': []}):
+            for query in ('&sends=1', ''):
+                handler = object.__new__(server.Handler)
+                handler.path = '/mobile/api/chat?session=%2512' + query
+                handler.command = 'GET'
+                handler.request_version = 'HTTP/1.1'
+                handler.log_request = lambda *args: None
+                handler.client_address = ('127.0.0.1', 1)
+                handler.headers = {'Host': 'phone.test'}
+                handler.rfile, handler.wfile = io.BytesIO(), io.BytesIO()
+                handler.do_GET()
+                found.append(json.loads(handler.wfile.getvalue().partition(b'\r\n\r\n')[2]))
+        self.assertFalse({'sending', 'entered', 'enteredSince'} & found[1].keys())
+        return found[0]
 
     def test_start_and_key_report_only_the_phases_they_use(self):
         self.run.side_effect = lambda *a, **k: self.clock.advance(0.500)
@@ -199,6 +336,9 @@ class CachedMessageTests(MessageHandler, unittest.TestCase):
                       'owner_pid': 42, 'process_start': '123', 'registry': str(self.registry)}
         self.registry.write_text(json.dumps({'sessionId': self.entry['thread'], 'pid': 42}))
         self.enterContext(patch.object(server, 'SESSIONS_CACHE', [99.5, [self.entry]]))
+        self.enterContext(patch.object(server, 'SESSIONS_LATEST', [0, []]))
+        self.enterContext(patch.object(server, 'SESSIONS_SCANS', [0]))
+        self.enterContext(patch.object(server, 'discover', return_value=[]))  # no one-pane read of the host's tmux
         self.enterContext(patch.object(server, 'SESSIONS_GENERATION', [0]))
         self.enterContext(patch.object(server, 'SESSIONS_REFRESHING', False))
         self.enterContext(patch.object(server, 'SESSIONS_LOCK', threading.Condition()))

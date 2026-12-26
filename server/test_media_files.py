@@ -57,6 +57,13 @@ class MediaFileTests(unittest.TestCase):
                     self.open(name)
             self.assertEqual(self.open('notes.txt')[1], media.TEXT)
 
+    def test_kept_thumbs_refused(self):
+        folder = self.home / '.cache/tether/file-thumbs'
+        folder.mkdir(parents=True)
+        (folder / ('a' * 40)).write_bytes(b'RIFF')
+        with mock.patch.object(media.paths, 'FILE_THUMBS', folder), self.assertRaises(ValueError):
+            self.open(str(folder / ('a' * 40)))
+
     def test_other_types_download(self):
         for name in ('Asset-Inventory-v0.2.xlsx', 'brief.docx', 'logs.zip', 'tool.bin'):
             (self.home / 'proj' / name).write_bytes(b'PK')

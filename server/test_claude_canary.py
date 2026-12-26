@@ -833,7 +833,7 @@ class CanaryTest(unittest.TestCase):
         result, _ = self.run_canary(only='model', model_failure='wrong current')
         row = result['model']['model-120']
         self.assertEqual((result['result'], row['status']), ('refused', 'refused'))
-        self.assertEqual(row['reason'], 'Model picker reports Haiku as current after switching to Sonnet')
+        self.assertEqual(row['reason'], 'Tether reports Haiku as current after switching to Sonnet')
 
     def test_only_model_cli_primes_once_and_leaves_observer_state_alone(self):
         state = dict(running=None, checked={NEXT_VERSION: {'alert': {'versions': [NEXT_VERSION]}}},
@@ -1315,6 +1315,30 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual((directory / 'changelog.txt').read_text().splitlines(), flags)
         self.assertIn('3 changelog lines flagged', (canary._store() / 'log.txt').read_text())
         self.assertEqual(self.items, [])
+
+    def test_connection_retries_a_failed_caller_check_and_never_reports_it_as_a_refusal(self):  # B1744
+        token = self.root / 'test-token'
+        token.write_text('fake test credential\n')
+        route = canary.API + 'key'
+
+        def unknown():
+            body = json.dumps({'error': canary.caller_pane.UNKNOWN_MESSAGE}).encode()
+            return HTTPError('http://127.0.0.1:5544' + route, 503, 'Unavailable', {}, io.BytesIO(body))
+
+        opener, wait = Mock(), Mock()
+        with patch.object(canary.auth, 'TOKEN_FILE', token), patch.object(canary, 'build_opener', return_value=opener), \
+                patch.dict(os.environ, {'MOBILE_TMUX_PORT': '5544'}):  # a machine without an install has no port
+            request = canary._connection(wait=wait)
+        opener.open.side_effect = [unknown(), io.BytesIO(b'{"accepted": true}')]
+        self.assertTrue(request(route, {'session': PANE})['accepted'])
+        self.assertEqual((opener.open.call_count, wait.call_count), (2, 1))
+        opener.open.reset_mock()
+        opener.open.side_effect = [unknown() for _ in range(canary.CALLER_TRIES)]
+        with self.assertRaises(canary.CanaryError) as caught:
+            request(route, {'session': PANE})
+        # The screen checks record a refusal only for an ApiError.
+        self.assertNotIsInstance(caught.exception, canary.ApiError)
+        self.assertEqual(opener.open.call_count, canary.CALLER_TRIES)
 
     def test_connection_uses_local_cookie_origin_and_no_proxy(self):
         token = self.root / 'test-token'

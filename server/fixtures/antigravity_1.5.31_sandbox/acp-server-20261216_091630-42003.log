@@ -1,0 +1,6 @@
+I1216 09:16:30.351289       1 serve.go:30] Starting ACP server (pid 42003, worker=false, isJetski=false)
+I1216 09:16:30.351481       1 server.go:214] Running ACP RPC loop...
+I1216 09:16:30.353393      99 server.go:3475] Starting language server process with pid 42003
+I1216 09:16:30.355739      99 server.go:3551] Language server version: 1.5.31
+I1216 09:16:33.112000     211 experiment_manager.go:77] Experiments refreshed after login
+W1216 09:16:33.112400     211 store.go:34] Terminal sandbox unavailable: user namespaces disabled

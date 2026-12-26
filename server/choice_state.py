@@ -9,6 +9,7 @@ from types import MappingProxyType
 import unicodedata
 
 import codex_efforts
+import detection_rules
 
 
 SGR = re.compile(r'\x1b\[([0-9;:]*)m')
@@ -27,6 +28,10 @@ CHAT = re.compile(r'^\s*(?:[●⏺✻✶✳✢✽]\s|⎿|[>❯›]\s*$)')
 # 2.1.341 and later write the key names in lower case ("enter to confirm · esc to cancel", B1319). Only that case
 # may differ: the rest of the row must match exactly.
 CLAUDE_CONFIRM_FOOTER = '  Enter to confirm · Esc to cancel'
+# Claude 2.1.357 draws this dialog under a thin ─ rule, not the ▔ rule of its other confirm dialogs (B1613). The folder
+# trust screen has a ─ rule too and is an approval, so a ─ rule counts only above a title listed here.
+CLAUDE_THIN_RULE_TITLES = ('  Session paused', '  Teach auto mode about your environment?', '  Switch model?')  # 2.1.358
+CLAUDE_NAMED_RULE = detection_rules.pattern('claude', 'INPUT_NAMED_RULE')  # the input box's top rule with a session name
 CLAUDE_CONFIRM_ROW = re.compile(r'(  ❯ |    )([1-9][0-9]*)\. (\S.*)')
 
 
@@ -430,20 +435,62 @@ def _preview_ask_options(rows, item_row):
     return options
 
 
+def _claude_composer_start(rows):
+    """(index of the top rule, closing rule) of Claude's input box when only that box and its indented status rows
+    follow the index, else None. In fullscreen mode Claude keeps the box below a dialog that has the focus (B1407)."""
+    marker = next((i for i in reversed(range(1, len(rows))) if rows[i].startswith('❯')), None)
+    if marker is None or not (re.fullmatch('─{3,}', rows[marker - 1]) or CLAUDE_NAMED_RULE.match(rows[marker - 1])):
+        return None
+    below = rows[marker + 1:]
+    closing = [i for i, row in enumerate(below) if re.fullmatch('─{3,}', row)]
+    if len(closing) != 1 or any(row and not row.startswith('  ') for i, row in enumerate(below) if i != closing[0]):
+        return None
+    if terminal_columns(rows[marker - 1]) != terminal_columns(below[closing[0]]):
+        return None
+    return marker - 1, below[closing[0]]
+
+
+def claude_question_open(frame):
+    """A numbered Claude dialog next to the input box may have the focus, whether or not Tether can read it. The box
+    then looks empty, but Claude drops a paste and Enter answers the dialog (B1407). Use this only to refuse."""
+    rows = [row.rstrip() for row in SGR.sub('', OSC.sub('', frame)).splitlines()]
+    # Check every cursor row: a draft in the box can quote one below the live dialog.
+    for cursor in (i for i, row in enumerate(rows) if re.match(r'  ❯ [1-9][0-9]*\. ', row)):
+        # The dialog is a column-0 rule and indented rows only, so chat text that quotes a dialog does not count.
+        top = next((i for i in reversed(range(cursor)) if rows[i] and not rows[i].startswith('  ')), None)
+        if top is None or not re.fullmatch('[─▔]{3,}', rows[top]):
+            continue
+        end = next((i for i in range(cursor + 1, len(rows)) if rows[i] and not rows[i].startswith('  ')), None)
+        if end is None or ((re.fullmatch('─{3,}', rows[end]) or CLAUDE_NAMED_RULE.match(rows[end]))
+                           and any(row.startswith(('❯', '!')) for row in rows[end + 1:end + 2])):
+            return True
+    return False
+
+
 def claude_confirm_menu(frame):
-    """Claude's numbered confirm dialog, bounded by its top rule and exact footer."""
+    """Claude's numbered confirm dialog, bounded by its top rule and exact footer. Only the input box may follow it."""
     if CLAUDE_CONFIRM_FOOTER.casefold() not in SGR.sub('', frame).casefold():
         return None
     styled = _rows(frame)
     rows = [text for text, _ in styled]
     while rows and not rows[-1]:
         rows.pop()
+    composer = None
+    if rows and rows[-1].casefold() != CLAUDE_CONFIRM_FOOTER.casefold():
+        composer = _claude_composer_start(rows)
+        if composer is None:
+            return None
+        rows = rows[:composer[0]]
     if not rows or rows.pop().casefold() != CLAUDE_CONFIRM_FOOTER.casefold():
         return None
-    top = next((i for i in reversed(range(len(rows))) if re.fullmatch(r'▔{3,}', rows[i])), None)
+    top = next((i for i in reversed(range(len(rows))) if re.fullmatch(r'▔{3,}|─{3,}', rows[i])), None)
     if top is None:
         return None
     block = [row for row in rows[top + 1:] if row]
+    if composer and rows[top] != composer[1]:  # above the box, only a ─ rule as wide as the box's own
+        return None
+    if rows[top][0] == '─' and (not block or block[0] not in CLAUDE_THIN_RULE_TITLES):
+        return None
     # Text colour of each block row: Claude draws the title, the subtitle and the body in their own colours, and a
     # row that wraps keeps its paragraph's colour. The card keeps those paragraphs apart.
     colours = [styles[2].get('fg') if len(styles) > 2 else None for text, styles in styled[top + 1:len(rows)] if text]
@@ -473,11 +520,50 @@ def claude_confirm_menu(frame):
             'options': options, 'menu_identity': ['claude confirm']}
 
 
+def review_menu(review, questions, identity):
+    """The review screen as a numbered menu. The answers are part of the question, so a revision names them."""
+    answers = '\n\n'.join(f'{question}\n→ {answer}' for question, (_, answer) in zip(questions, review['blocks']))
+    options = [{'id': number, 'text': text, 'detail': '', 'selected': (number == 1) == review['selected'],
+                'kind': 'option'} for number, text in enumerate(('Submit answers', 'Cancel'), 1)]
+    return {'question': 'Submit these answers?\n\n' + answers, 'options': options, 'multi': False,
+            'menu_identity': identity}
+
+
+CODEX_PANEL_HINTS = (('enter select', 'esc back'), ('enter open', 'esc back'), ('tab / ↑ ↓ move', 'enter select', 'esc close'))
+
+
+def codex_panel(frame):
+    """A Codex menu read whole: its heading after a blank line, every row from 1, one cursor row and a footer on one
+    line. It takes keys (B1334). It is not enough to offer one-tap answers: codex_numbered_menu and numbered_prompt do
+    that. The model picker never passes: its keys need the verified card."""
+    found = _read(frame, 'codex')
+    if found is None or not found['numbered']:
+        return False
+    choice, rows = found['choice'], _rows(frame)
+    lines = [text for text, _ in rows]
+    if (choice['more_above'] or choice['more_below'] or tuple(choice['hints']) not in CODEX_PANEL_HINTS
+            or not any(item.get('selected') for item in choice['items'])
+            or next(text.strip() for text in reversed(lines) if text.strip()) != ' · '.join(choice['hints'])):
+        return False
+    header = found['header']
+    top = next((i for i in range(len(rows) - len(header), -1, -1) if rows[i:i + len(header)] == header), None)
+    while header and not header[0][0].strip():
+        header, top = header[1:], None if top is None else top + 1
+    if not header or top is None or not _heading(header[0]) or (top and not RULE.fullmatch(lines[top - 1])):
+        return False  # RULE matches a blank row too; anything else above means the heading is cut off
+    words = [text for text, _ in header if text.strip() and not RULE.fullmatch(text)]
+    title = ''.join(''.join(words).split())
+    return (all(re.match(r'^  \S', text) for text in words) and '…' not in title and '...' not in title
+            and not any(name in title for name in ('SelectModel', 'SelectReasoning', 'AdvancedReasoning')))
+
+
 def numbered_prompt(frame, agent):
     """Read complete prompt content for alerts, independently of the authority to answer."""
     if agent == 'claude':
         if menu := claude_confirm_menu(frame):
             return menu
+        if review := ask_review_346(frame):
+            return review_menu(review, [header for header, _ in review['blocks']], ['claude review'])
         current = ask_current(frame)
         if current is None or current['ellipsis']:
             return None
@@ -545,7 +631,7 @@ def _codex_rate_nudge(header, items):
 
 # Claude Code 2.1.346 question screen (fixtures/claude_2.1.346_asks, B1485): a rule, then "Ask · Size" for one
 # question or "Ask  Size ✔   Color   Submit" for several (the current tab is bold and reversed), the question, numbered
-# options with a last "Type something else" row, a "Submit" row under a multi-select list, and one row of key hints.
+# options with a last own-answer row ("Type something else" until someone types in it), a "Submit" row under a multi-select list, and one row of key hints.
 # There is no "Chat about this" row. A narrow pane drops "↑/↓ to navigate" from the hints.
 ASK_346_HINTS = {'↑/↓ to navigate', '←/→ to switch', 'Enter to select', 'Enter to submit', 'Enter to confirm',
                  'Space to toggle', 'ctrl+g to edit in Vim', 'Esc to cancel'}
@@ -616,8 +702,9 @@ def _ask_346(rows, include_hints):
             if match['box']:
                 option['checked'] = match['box'] == '[✔]'
             options.append(option)
-        elif match := re.fullmatch(r'  (❯ |  )   (Submit|Next)', text):
-            if control or not options or 'checked' not in options[-1]:
+        elif options and 'checked' in options[-1] and (match := re.fullmatch(r'  (❯ |  )   (Submit|Next)', text)):
+            # On a single-select question the same text is a wrapped own answer.
+            if control:
                 return None
             control = {'kind': match[2].lower(), 'selected': match[1] == '❯ '}
         elif options and not control and re.fullmatch(r' {7,}\S.*', text) and text.strip() == text[7 + 4 * ('checked' in options[-1]):].strip():
@@ -625,7 +712,12 @@ def _ask_346(rows, include_hints):
         else:
             return None
     multi = bool(options) and 'checked' in options[0]
-    if (len(options) < 2 or options[-1]['label'] != ASK_346_FREE or options[-1]['description']
+    if options:
+        # The last row is the own-answer row: the placeholder until someone types, then their text, which wraps.
+        last = options[-1]
+        last['label'] = last['text'] = ' '.join(filter(None, (last['label'], last['description'])))
+        last['description'] = ''
+    if (len(options) < 2 or options[-1]['label'] == 'Chat about this'
             or [o['id'] for o in options] != list(range(1, len(options) + 1))
             or any(('checked' in o) != multi for o in options)
             or multi != (control is not None)
@@ -634,12 +726,15 @@ def _ask_346(rows, include_hints):
     options[-1]['kind'] = 'free'
     # The hints name the one action for the cursor row; a missing or contradictory action is refused.
     cursor = next((o for o in options if o['selected']), None)
-    action = ('Enter to confirm' if cursor is None else 'Space to toggle' if multi
-              else 'Enter to submit' if cursor['kind'] == 'free' else 'Enter to select')
+    action = ('Enter to confirm' if cursor is None
+              else ('Enter to confirm' if multi else 'Enter to submit') if cursor['kind'] == 'free'
+              else 'Space to toggle' if multi else 'Enter to select')
     if [hint for hint in hints if hint in ASK_346_ACTIONS] != [action]:
         return None
     index = active[0]
-    if control and control['kind'] != ('next' if index + 1 < len(tabs) and len(tabs) > 1 else 'submit'):
+    # One question draws "Submit". Several draw "Next", and 2.1.358 draws it on the last one too: a review follows.
+    wanted = ('submit',) if len(tabs) == 1 else ('next',) if index + 1 < len(tabs) else ('next', 'submit')
+    if control and control['kind'] not in wanted:
         return None
     numbered = options[:-1]
     visible_text = [question, *(tab['label'] for tab in tabs), *(o[f] for o in numbered for f in ('label', 'description'))]
@@ -793,6 +888,62 @@ def _plain_ask_options(rows, item_row):
     return options, control, multi
 
 
+def ask_review_346(frame):
+    """Read Claude 2.1.346+'s review screen of a several-question ask: each tab's answer and the cursor on Submit
+    answers or Cancel. None on anything else, also when the pane is too short to show the whole screen."""
+    import claude_hints
+    rows = _rows(frame)
+    end = len(rows)
+    while end and not rows[end - 1][0].strip():
+        end -= 1
+    start = end
+    while start and rows[start - 1][0].strip():
+        start -= 1  # the key hints: the rows below the last blank row
+    if not 1 <= end - start <= 2 or any(not text.startswith('  ') for text, _ in rows[start:end]):
+        return None
+    hints = claude_hints.earlier_case(' '.join(text.strip() for text, _ in rows[start:end])).split(' · ')
+    if (hints[-1] != 'Esc to cancel' or 'Enter to select' not in hints
+            or not set(hints) <= {'↑/↓ to navigate', '←/→ to switch', 'Enter to select', 'Esc to cancel'}):
+        return None
+    rule = next((i for i in range(start - 1, -1, -1) if re.fullmatch(r'─{3,}', rows[i][0])), None)
+    if rule is None:
+        return None
+    body = [row for row in rows[rule + 1:start] if row[0].strip()]
+    if len(body) < 5:
+        return None
+    head, head_styles = body[0]
+    if not re.match(r'  Ask  \S', head):
+        return None
+    tabs = list(re.finditer(r'\S+(?: \S+)*', head[5:]))
+    if not 3 <= len(tabs) <= 5 or tabs[-1][0] != 'Submit':
+        return None
+    styles = [head_styles[5 + tab.start():5 + tab.end()] for tab in tabs]
+    if not all(style['reverse'] for style in styles[-1]) or any(map(_emphasis, styles[:-1])):
+        return None  # only the Submit tab is current on the review screen
+    headers = [tab[0].removesuffix(' ✔') for tab in tabs[:-1]]
+    buttons = tuple(text for text, _ in body[-2:])
+    selected = buttons == ('  ❯ 1. Submit answers', '    2. Cancel')
+    if not selected and buttons != ('    1. Submit answers', '  ❯ 2. Cancel'):
+        return None
+    # "Header:  value": all values start in one column, and a wrapped value continues in that column.
+    blocks, column = [], None
+    for text, styles in body[1:-2]:
+        match = re.fullmatch(r'  (?P<label>\S(?:.*?\S)?): +(?P<value>\S.*)', text)
+        if match and any(s['bold'] for s in styles[2:match.end('label')]):
+            at = terminal_columns(text[:match.start('value')])
+            if column not in (None, at):
+                return None
+            column = at
+            blocks.append((match['label'], [match['value']]))
+        elif blocks and text.startswith(' ' * column) and text.strip():
+            blocks[-1][1].append(text.strip())
+        else:
+            return None
+    if [label for label, _ in blocks] != headers:
+        return None
+    return {'selected': selected, 'blocks': [(label, ' '.join(value)) for label, value in blocks]}
+
+
 def ask_review(frame):
     """Read the native review screen and its ordered question/answer blocks."""
     rows = [(text, styles) for text, styles in _rows(frame) if text.strip()]
@@ -828,6 +979,50 @@ def ask_review(frame):
 
 
 CODEX_MAX_ROWS = 8  # MAX_POPUP_ROWS in codex-rs tui/src/bottom_pane/popup_consts.rs
+
+
+# Codex numbers rows 1 to 9. From row 10 it draws blanks in place of "10. ", so the name starts in column 6 (B1717).
+# A wrapped or disabled row looks the same, so such a line is a model row only when the catalog confirms it.
+CODEX_ROW_NUMBER = re.compile(r'[› ] (\d+)\. ')
+CODEX_UNNUMBERED = re.compile(r'([› ]) {5}(\S.*)')
+
+
+def codex_drawn_names(name):
+    """The names Codex may draw for a catalog display name: as it is, and as 0.180.0 formats a GPT name, for example
+    "GPT-6.1-Sol" as "GPT-6.1 Sol" (format_model_display_name in codex-rs tui/src/model_catalog.rs)."""
+    if name.lower() == 'gpt-reserve':
+        return {name, 'Luna Reserve'}
+    head, space, rest = name.partition(' ')
+    prefix, _, remainder = head.partition('-')
+    if prefix.lower() != 'gpt' or not remainder:
+        return {name}
+    first, *segments = remainder.split('-')
+    joiner = ' ' if first[:1].isdigit() else '-'
+    drawn = 'GPT-' + first + ''.join(
+        joiner + ('OAI' if part.lower() == 'oai' else part[:1].upper() + part[1:]) for part in segments)
+    return {name, drawn + space + rest}
+
+
+def codex_number_rows(lines, names):
+    """Write the numbers back into the model rows that Codex draws with blanks. names holds, for each model in Codex's
+    catalog order, the names Codex may draw for it. A row gets the number of the catalog position its name is at: the
+    one after the row above, or else its only position. Any other row stays as drawn, and then the list does not
+    verify. Numbering keeps each row's width."""
+    out, number = [], 0
+    for line in lines:
+        if match := CODEX_ROW_NUMBER.match(line):
+            number = int(match[1])
+        elif match := CODEX_UNNUMBERED.fullmatch(line.rstrip()):
+            name = re.split(r'\s{2,}', match[2])[0].removesuffix(' (current)')
+            found = [position for position, drawn in enumerate(names, 1) if name in drawn]
+            wanted = number + 1 if number else found[0] if len(found) == 1 else 0
+            number = wanted if wanted >= 10 and wanted in found else 0
+            if number:
+                line = f'{match[1]} {number}. {match[2]}'
+        elif line.strip() and not line.startswith('     '):
+            number = 0  # not a row or its wrapped description: another list starts
+        out.append(line)
+    return out
 
 
 def codex_window_ok(ids, selected, current, marks, *, scrolls):
@@ -902,6 +1097,8 @@ def codex_numbered_menu(frame):
     wrapped = False
     detail_column = None
     for text in body:
+        if CODEX_UNNUMBERED.fullmatch(text.rstrip()):
+            return None  # a model row from 10 on, or a row Tether does not know: never a detail of the row above
         if match := re.fullmatch(r'\s*(› )?(\d+)\.\s+(\S.*)', text):
             label, detail = (re.split(r' {2,}', match[3], maxsplit=1) + [''])[:2]
             if re.match(r'^(?:\[[xX× ✔✓]\]|[☒☑☐])(?:\s|$)', label):

@@ -114,12 +114,13 @@ function taskSetup(env) {
   const { NewTask, defaultSessionName } = load('NewTask.tsx', {
     react: s.h.hooks, './api': { errorText: error => error.message },
     './hooks': { useModal: () => ({}), usePopover: () => ({}) }, './Composer': { uploadFile() { throw new Error('Unexpected upload') } },
+    './AttachMenu': { useAttachMenu: () => ({ open: false, button: null, inputs: null }) }, './Suggest': { Suggestions: () => null }, './Sheets': { Tools: () => null },
     './ChatPicker': { ChatPicker: () => null }, './Sidebar': { AgentIcon: () => null, agentNames: { claude: 'Claude', codex: 'Codex' } },
     './Worktree': { WorktreeField: () => null }, './Skeleton': { Spinner: () => null },
     './keys': { keyLabel: () => 'Alt+V' }, './useDictation': { useDictation: s.useDictation }, './NewTask.css': {},
     './CodexTrust': { CodexTrustCard: () => null }, './codexTrustState': { useCodexTrust: () => ({ status: null, busy: false, error: '', trust() {}, justTrusted: false }) },
     './CreateFields': { FolderField: () => null, NameField: () => null }, './groups': { groupNameError: () => '' }, './zone': zone,
-    './backlogSend': load('backlogSend.ts', {}),
+    './backlogSend': load('backlogSend.ts', { './delivery': {} }),
   }, env.globals)
   const props = {
     api: async (path, body) => {

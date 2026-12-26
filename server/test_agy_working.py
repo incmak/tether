@@ -1,11 +1,13 @@
 import unittest_isolated  # noqa: F401
 import json
 import subprocess
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from agy_test_screens import with_draft
 from own_time import own_time
 import terminal_input as terminal
 from prompt_actions import plain
@@ -17,6 +19,9 @@ TASK_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_tasks')
 TASK_1529_FIXTURES = FIXTURES.with_name('antigravity_1.5.29_tasks')
 QUEUE_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_queue')
 VERTEX_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_vertex')
+ONE_SPACE_FIXTURES = FIXTURES.with_name('antigravity_1.6.2_working')
+BANNER_FIXTURES = FIXTURES.with_name('antigravity_1.6.3_working')
+LATEST_FIXTURES = FIXTURES.with_name('antigravity_1.6.4_working')
 
 
 def capture(name, folder=FIXTURES):
@@ -28,6 +33,53 @@ def fixture_rows(name):
 
 
 class AntigravityScreenWorkingTests(unittest.TestCase):
+    def test_one_space_after_the_spinner(self):
+        # agy 1.6.2 draws "⣯ Generating..." with one space, 1.6.1 drew two (B1591).
+        busy = {'generating', 'thought', 'tool', 'queue', 'task', 'steps', 'tip'}
+        for folder, idle in ((ONE_SPACE_FIXTURES, ('stopped', 'task_idle')),
+                             (LATEST_FIXTURES, ('stopped', 'task_idle')),
+                             (BANNER_FIXTURES, ('stopped', 'task_idle', 'banner'))):
+            names = [f'{state}_{width}' for state in (*busy, *idle) for width in (120, 50)]
+            self.assertCountEqual([path.stem for path in folder.glob('*.ansi')], names)
+            for name in names:
+                screen = plain(capture(name, folder))
+                working = name.rsplit('_', 1)[0] in busy
+                with self.subTest(folder=folder.name, frame=name):
+                    self.assertIs(terminal.antigravity_screen_working(screen), working)
+                    self.assertIs(terminal.antigravity_stop_state(screen), working)
+                    self.assertIs(terminal.antigravity_input_box(screen.splitlines()) is None, working)
+                    start, end = terminal.antigravity_input_box(screen.splitlines(), busy_ok=True)
+                    self.assertEqual((screen.splitlines()[start].rstrip(), end), ('>', start + 1))
+        # A reply that quotes the row is indented, and only the row on the composer counts.
+        rows = plain(capture('stopped_120', ONE_SPACE_FIXTURES)).splitlines()
+        above = next(i for i, row in enumerate(rows) if 'Interrupted' in row)
+        for at, quote in ((above, '  ⣯ Generating...'), (above - 1, '⣯ Generating...')):
+            with self.subTest(quote=quote, row=at):
+                self.assertIs(terminal.antigravity_screen_working('\n'.join(rows[:at] + [quote] + rows[at + 1:])), False)
+
+    def test_old_working_report_loses_to_an_idle_screen(self):
+        entry = {'id': '%42', 'agent': 'antigravity', 'thread': 't', 'owner_pid': 123, 'process_start': '42',
+                 'writable': True}
+        for name, age, state in (('stopped_120', 3600, 'Idle'), ('task_idle_50', 3600, 'Idle'),
+                                 ('stopped_120', 1, 'Working'), ('tool_120', 3600, 'Working')):
+            report = {'agent_state': 'working', 'reported_at': time.time() - age}
+            run = Mock(return_value=Mock(stdout=capture(name, LATEST_FIXTURES)))
+            with self.subTest(frame=name, age=age), patch.object(terminal, 'current_report', return_value=report):
+                self.assertEqual(terminal.live_status(entry, run, read_only=True)['state'], state)
+
+    def test_old_working_report_stays_on_a_footer_tether_does_not_know(self):
+        entry = {'id': '%42', 'agent': 'antigravity', 'thread': 't', 'owner_pid': 123, 'process_start': '42',
+                 'writable': True}
+        report = {'agent_state': 'working', 'reported_at': time.time() - 3600}
+        drafts = FIXTURES.with_name('antigravity_1.6.3_drafts')
+        unknown = capture('stopped_120', LATEST_FIXTURES).replace('? for shortcuts', '  a new busy hint')
+        for name, screen in (('queue2_32x40', capture('queue2_32x40', drafts)),
+                             ('queue3_32x40', capture('queue3_32x40', drafts)), ('unknown footer', unknown)):
+            with self.subTest(frame=name), patch.object(terminal, 'current_report', return_value=report):
+                self.assertIsNone(terminal.antigravity_stop_state(plain(screen)))
+                run = Mock(return_value=Mock(stdout=screen))
+                self.assertEqual(terminal.live_status(entry, run, read_only=True)['state'], 'Working')
+
     def test_vertex_screen_status_before_during_and_after_a_turn(self):
         entry = {'id': '%42', 'agent': 'antigravity', 'thread': 'vertex-thread', 'agy_credential': 'vertex',
                  'owner_pid': 123, 'process_start': '42', 'writable': True}
@@ -563,7 +615,7 @@ class AntigravityQueue1525Tests(unittest.TestCase):
                         change_history(history)
                     return Mock()
                 self.assertEqual(command[1], 'capture-pane')
-                return Mock(stdout=after if enters else plain(before))
+                return Mock(stdout=after if enters else with_draft(plain(before), message))
 
             with (patch.object(terminal, 'verify'),
                   patch.object(terminal.time, 'sleep'),
@@ -719,7 +771,8 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
                 self.assertEqual(status['state'], state)
                 if state == 'Approval':
                     self.assertTrue(status['approval']['actionable'])
-                    self.assertEqual(status['approval']['answers'], {'approve': 1, 'reject': 4})
+                    # No transcript confirms the command here, so only No is offered (B1382).
+                    self.assertEqual(status['approval']['answers'], {'approve': None, 'reject': 4})
                 elif attention_reason is None:
                     self.assertIsNone(status.get('attention'))
                     self.assertIsNone(status.get('approval'))
@@ -758,9 +811,9 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
             status = terminal._live_status(self.entry, self.run, screen)
         self.assertEqual(status, {'state': 'Working', 'approval': None})
 
-        # Uncaptured 1-space spinner or column-0 "└" checklist layout must be refused.
+        # Uncaptured 3-space spinner or column-0 "└" checklist layout must be refused.
         for label, bad_screen in (
-            ('one-space spinner', screen.replace('⣿  1/5', '⣿ 1/5', 1)),
+            ('three-space spinner', screen.replace('⣿  1/5', '⣿   1/5', 1)),
             ('col-0 box drawing header', screen.replace('  ⎿  ✓', '└ ✓', 1).replace('\n     ', '\n  ')),
         ):
             with self.subTest(case=label):
@@ -828,8 +881,8 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
         import model_picker
         import paths as server_paths
 
-        self.assertEqual(terminal.AGY_CHECKED_VERSION, '1.5.29')
-        self.assertIn('Antigravity CLI 1.5.29', terminal.AGY_SCREEN_CHANGED)
+        self.assertEqual(terminal.AGY_CHECKED_VERSION, '1.6.4')
+        self.assertIn('Antigravity CLI 1.6.4', terminal.AGY_SCREEN_CHANGED)
         self.assertEqual(terminal.agy_screen_changed({'agent': 'antigravity'}), terminal.AGY_SCREEN_CHANGED)
 
         with TemporaryDirectory() as folder:
@@ -837,11 +890,11 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
             with (patch.object(server_paths, 'CACHE', root),
                   patch.object(antigravity, 'CACHE', root / 'antigravity'),
                   patch.object(antigravity.procinfo, 'start_ms', return_value=0)):
-                antigravity_status.capture({'conversation_id': self.entry['thread'], 'version': '1.5.29',
+                antigravity_status.capture({'conversation_id': self.entry['thread'], 'version': '1.6.4',
                                             'agent_state': 'idle'})
-                self.assertEqual(terminal._agent_version(self.entry), '1.5.29')
+                self.assertEqual(terminal._agent_version(self.entry), '1.6.4')
                 same_detail = terminal.agy_screen_changed(self.entry)
-                self.assertEqual(same_detail, ' Tether does not recognize this Antigravity CLI 1.5.29 screen.')
+                self.assertEqual(same_detail, ' Tether does not recognize this Antigravity CLI 1.6.4 screen.')
                 self.assertTrue(terminal.agy_unverified_box(self.entry).endswith(same_detail))
 
                 antigravity_status.capture({'conversation_id': self.entry['thread'], 'version': '1.5.30',
@@ -850,7 +903,7 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
                 detail = terminal.agy_screen_changed(self.entry)
                 self.assertEqual(
                     detail,
-                    ' Antigravity CLI 1.5.30 may have changed the screen. Tether recognizes Antigravity CLI 1.5.29.',
+                    ' Antigravity CLI 1.5.30 may have changed the screen. Tether recognizes Antigravity CLI 1.6.4.',
                 )
                 self.assertTrue(terminal.agy_unverified_box(self.entry).endswith(detail))
                 self.assertTrue(str(terminal.AntigravityStopRefused(None, self.entry)).endswith(detail))

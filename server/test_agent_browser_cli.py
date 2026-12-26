@@ -33,6 +33,10 @@ class NoteTests(unittest.TestCase):
                       '"reused":true: same tab and end time; --url and --minutes do not apply, '
                       'so navigate the tab yourself.', text)
         self.assertIn('Before a risky or destructive step, stop and ask Mak in chat, then wait for a yes', text)
+        self.assertIn("For a site that needs Mak's login, run", text)
+        self.assertIn('then use the browser tools as normal', text)
+        self.assertIn('acts in the granted signed-in tab while the grant is live and returns to the Test browser when it ends.', text)
+        self.assertIn('any process in this tab using `PLAYWRIGHT_MCP_CDP_ENDPOINT` reaches that granted tab', text)
 
     def test_note_contains_absolute_ask_command(self):
         text = agent_browser_cli.note()
@@ -50,6 +54,16 @@ class NoteTests(unittest.TestCase):
             command = agent_browser_cli.note().rsplit('`', 2)[1]
         self.assertEqual(shlex.split(command), [executable, str(script), 'ask', '<what you need>'])
         self.assertEqual(len(command.splitlines()), 1)
+
+    def test_agy_note_asks_to_run_only_this_command_outside_the_sandbox(self):
+        text = agent_browser_cli.agy_note()
+        cli = shlex.join([sys.executable, str(Path(agent_browser_cli.__file__).resolve())])
+        self.assertTrue(text.startswith(agent_browser_cli.note()))
+        added = text[len(agent_browser_cli.note()):]
+        self.assertIn(f'`{cli} ...`', added)
+        self.assertIn('`BypassSandbox` set to true on the first try', added)
+        self.assertIn('Keep every other command in the sandbox', added)
+        self.assertNotIn('BypassSandbox', agent_browser_cli.note())  # Claude and Codex have no such argument
 
 
 class CliTests(unittest.TestCase):
@@ -382,6 +396,19 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(run.returncode, 1)
                 self.assertIn('did not prove that it is Tether', run.stdout + run.stderr)
                 self.assertNotIn('test-token', run.stdout + run.stderr)
+        self.assertEqual(self.requests, [])
+
+    def test_untrusted_error_names_the_agy_sandbox_only_for_agy(self):
+        self.prove = False
+        for args in (('status',), ('ask', 'help'), ('url',), ('ask-signed', 'read mail')):
+            for agent in ('1', ''):
+                with self.subTest(args=args, agent=agent):
+                    run = self.run_cli(*args, ANTIGRAVITY_AGENT=agent)
+                    self.assertEqual(run.returncode, 1)
+                    output = run.stdout + run.stderr
+                    self.assertIn('so the token was not sent', output)
+                    self.assertIn('Tether may be restarting', output)
+                    (self.assertIn if agent else self.assertNotIn)('BypassSandbox', output)
         self.assertEqual(self.requests, [])
 
     def test_stale_url_is_kept_when_the_config_port_answers_as_another_program(self):

@@ -20,6 +20,7 @@ _LEGACY_GENERIC = {b'/' + b'home/', rb'ts\.net', rb'@gmail\.com'}
 _EMAIL_KEY = 'tether.pushEmail'
 _PATTERN_KEY = 'tether.leakPattern'
 _OBJECT_ID = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')
+_PLAIN_DIFF = ('--no-color', '--no-textconv')
 _HOOK_START = b'# >>> Tether leak check >>>'
 _HOOK_END = b'# <<< Tether leak check <<<'
 _REVIEW_GATE_END = b'# <<< Tether review gate <<<'
@@ -73,6 +74,18 @@ def matches_private_text(line, private_patterns=()):
     return any(pattern.search(line) for pattern in (*GENERIC_PATTERNS, *private_patterns))
 
 
+def _added_lines(patch):
+    """Yield the lines a patch adds. For a merge, only the lines that none of its parents has."""
+    width = 0  # One marker column per parent; 0 outside a hunk.
+    for line in patch.split(b'\n'):
+        if line.startswith(b'diff '):
+            width = 0
+        elif line.startswith(b'@@'):
+            width = len(line) - len(line.lstrip(b'@')) - 1
+        elif width and line.startswith(b'+' * width):
+            yield '+' + line[width:].decode(errors='replace')
+
+
 def _scan_ref(repo, revisions, email, patterns, gitleaks):
     identities = _git(repo, 'log', '--format=%ae%n%ce', *revisions).stdout.splitlines()
     bad = sorted(set(identities) - {email})
@@ -80,17 +93,24 @@ def _scan_ref(repo, revisions, email, patterns, gitleaks):
         print('pre-push: commits use a non-noreply identity: ' + b'\n'.join(bad).decode(errors='replace'),
               file=sys.stderr)
 
+    # gitleaks reads merges through git's remerge diff, and git has none for three or more parents.
+    octopus = _git(repo, 'rev-list', '--min-parents=3', *revisions).stdout.split()
+    if octopus:
+        print('pre-push: the secret scan cannot read a merge of three or more commits. Merge one at a time: '
+              + b' '.join(octopus).decode(), file=sys.stderr)
+
     messages = _git(repo, 'log', '--format=%B', *revisions).stdout
-    patch = _git(repo, 'log', '-p', '--format=', *revisions).stdout
+    # --cc also shows what a merge resolution adds itself.
+    patch = _git(repo, 'log', '-p', '--cc', *_PLAIN_DIFF, '--format=', *revisions).stdout
     lines = messages.decode(errors='replace').split('\n')[:-1]
-    lines.extend(line.decode(errors='replace') for line in patch.split(b'\n')
-                 if line.startswith(b'+') and not line.startswith(b'+++'))
+    lines.extend(_added_lines(patch))
     hits = [f'{number}:{line}' for number, line in enumerate(lines, 1) if matches_private_text(line, patterns)]
     if hits:
         print('pre-push: private-looking text:', *hits, sep='\n', file=sys.stderr)
 
     try:
-        result = subprocess.run([gitleaks, 'detect', f"--log-opts={' '.join(revisions)}", '--no-banner', '--redact'],
+        log_opts = ' '.join(('--diff-merges=remerge', *_PLAIN_DIFF, *revisions))
+        result = subprocess.run([gitleaks, 'detect', f'--log-opts={log_opts}', '--no-banner', '--redact'],
                                 cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     except FileNotFoundError:
         print('pre-push: gitleaks is not installed, so the secret scan did not run.', file=sys.stderr)
@@ -101,7 +121,7 @@ def _scan_ref(repo, revisions, email, patterns, gitleaks):
     sys.stderr.write(result.stdout.decode(errors='replace'))
     if result.returncode:
         print('pre-push: gitleaks found a secret', file=sys.stderr)
-    return not (bad or hits or result.returncode)
+    return not (bad or octopus or hits or result.returncode)
 
 
 def _push_refs(repo, stdin, gitleaks):

@@ -315,7 +315,7 @@ def _send_state(target, status):
 
 
 def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, last_reply, timeline,
-        send_lock=None, watching=None, web_draft=None, screen_write=None, user_prompt_at=None, last_turn=None):
+        send_lock=None, watching=None, web_draft=None, screen_write=None, user_prompt_at=None, last_turn=None, reply_cut=None):
     """One coordinator command from the tab `caller`. Returns (HTTP status, reply)."""
     action = body.get('action')
     if action in ('close', 'dismiss'):
@@ -356,7 +356,8 @@ def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, 
         target = _target(body, caller, entries)
         reply = last_reply(target)
         return 200, {'pane': target['id'], 'name': name_of(target), 'state': status(target).get('state'),
-                     'reply': reply[:MAX_REPLY], 'truncated': len(reply) > MAX_REPLY}
+                     'reply': reply[:MAX_REPLY],
+                     'truncated': len(reply) > MAX_REPLY or bool(reply_cut and reply_cut(target, reply))}
     if action == 'send':
         target = _target(body, caller, entries)
         message = body.get('message')
@@ -390,7 +391,7 @@ def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, 
 
 
 def serve(handler, body, *, sessions, fresh, lock, run, status, fresh_status, send, last_reply, timeline,
-          send_lock=None, watching=None, web_draft=None, screen_write=None, user_prompt_at=None, last_turn=None):
+          send_lock=None, watching=None, web_draft=None, screen_write=None, user_prompt_at=None, last_turn=None, reply_cut=None):
     credential = handler.headers.get('X-Tether-Hook', '')
     if (not auth.is_loopback(handler.client_address[0]) or not credential
             or not hmac.compare_digest(credential.encode(), auth.session_value().encode())):
@@ -408,7 +409,7 @@ def serve(handler, body, *, sessions, fresh, lock, run, status, fresh_status, se
         handler.respond(*act(body, caller, entries, fresh=fresh, lock=lock, run=run, status=status,
                              fresh_status=fresh_status, send=send, last_reply=last_reply, timeline=timeline,
                              send_lock=send_lock, watching=watching, web_draft=web_draft, screen_write=screen_write,
-                             user_prompt_at=user_prompt_at, last_turn=last_turn))
+                             user_prompt_at=user_prompt_at, last_turn=last_turn, reply_cut=reply_cut))
 
 
 def message(events, mode):

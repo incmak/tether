@@ -1,0 +1,9 @@
+I1216 09:16:25.100045      45 server.go:3502] Starting language server process with pid 42002
+I1216 09:16:25.101968      45 server.go:3578] Language server version: 1.5.31
+I1216 09:16:25.182916      45 server.go:5335] initialized server successfully in 80.12ms
+I1216 09:16:25.190588       1 common.go:172] CLI app data directory: /srv/user/.gemini/antigravity-cli
+I1216 09:16:25.210745       1 overrides.go:64] --dangerously-skip-permissions: auto-approving all tool permissions
+I1216 09:16:25.210764       1 overrides.go:70] --sandbox: enabling terminal sandbox for this session
+I1216 09:16:28.027287     207 experiment_manager.go:77] Experiments refreshed after login
+W1216 09:16:28.027589     225 store.go:34] Terminal sandbox unavailable: AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns = 1; fix: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 or add an AppArmor profile granting userns)
+I1216 09:16:28.027919     487 manager.go:1831] Reloading system slash commands

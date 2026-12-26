@@ -5,9 +5,11 @@ import { AppWindow, Bot, ChevronRight, CircleAlert, Code2, ExternalLink, Eye, Gl
 import { errorText } from './api'
 import type { Api, ToolSummary, ToolDetail } from './api'
 import { ImageViewer } from './ImageViewer'
+import type { Media } from './ImageViewer'
+import { ChatPicture, shotMedia } from './ChatPicture'
 import { PreviewOpener } from './preview'
 import { Elapsed, formatElapsed } from './Notices'
-import { groupSeconds, liveTail, slowestStep, toolHeadline, toolKind, toolSeconds } from './toolSummary'
+import { groupSeconds, liveTail, slowestStep, toolHeadline, toolKind, toolLabel, toolSeconds } from './toolSummary'
 
 // Tool icons and the live-edge detail scroller follow T3 Code's TimelineToolActivityIcon and WorkLogDetails
 // (github.com/pingdotgg/t3code, MIT License, Copyright (c) 2026 T3 Tools Inc.).
@@ -35,7 +37,7 @@ function LiveDetail({ children, label }: { children: React.ReactNode; label: str
 }
 
 // `path` reads the detail from another endpoint (a subagent's transcript); the default is the pane's own transcript.
-const FILE_TOOLS = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
+const FILE_TOOLS = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'read_file', 'edit_file', 'write_file', 'view_file'])
 
 // `compact` is the agent map's one-line row: the tool name, then what it did (a file tool shows the file name).
 export function ToolRow({ tool, api, session, live, onOpen, path, compact = false }: { tool: ToolSummary; api: Api; session: string; live: boolean; onOpen: () => void; path?: string; compact?: boolean }) {
@@ -59,9 +61,9 @@ export function ToolRow({ tool, api, session, live, onOpen, path, compact = fals
   return <li className="tool-item">
     <button type="button" className="tool-toggle" aria-expanded={open} aria-controls={id} onClick={() => { setOpen(!open); onOpen() }}>
       {compact
-        ? <span className="tool-inline"><strong>{tool.name}</strong>{FILE_TOOLS.has(tool.name) && tool.title ? <code title={tool.title}>{tool.title.split('/').pop()}</code> : <span>{tool.description || tool.title}</span>}</span>
-        : <><ToolIcon name={tool.name} failed={!!(tool.is_error || detail?.is_error)} running={live && tool.status === 'pending'} /><span className="tool-text"><strong>{tool.description || tool.name}</strong>{tool.title && tool.title !== tool.description && <span className="tool-title">{tool.title}</span>}</span></>}
-      {!compact && <StepTime tool={tool} live={live} />}{(tool.is_error || detail?.is_error) && <span className="tool-error">Error</span>}<ChevronRight className="chevron" size={15} aria-hidden="true" />
+        ? <span className="tool-inline"><strong>{toolLabel(tool.name)}</strong>{FILE_TOOLS.has(tool.name) && tool.title ? <code title={tool.title}>{tool.title.split('/').pop()}</code> : <span>{tool.description || tool.title}</span>}</span>
+        : <><ToolIcon name={tool.name} failed={!!(tool.is_error || detail?.is_error)} running={live && tool.status === 'pending'} /><span className="tool-text"><strong>{tool.description || toolLabel(tool.name)}</strong>{tool.title && tool.title !== tool.description && <span className="tool-title">{tool.title}</span>}</span></>}
+      {!compact && <StepTime tool={tool} live={live} />}{!compact && !tool.is_error && tool.note && <small className="tool-time">{tool.note}</small>}{(tool.is_error || detail?.is_error) && <span className="tool-error">{(tool.is_error && tool.note) || 'Error'}</span>}<ChevronRight className="chevron" size={15} aria-hidden="true" />
     </button>
     {open && <div id={id}>
       {error ? <p role="alert">{error} <RetryButton label="Retry" className="" busy={busy} onRetry={() => { setBusy(true); setAttempt(attempt + 1) }} /></p> : !detail ? <Loading label="Loading tool detail…" /> : <>
@@ -75,15 +77,13 @@ export function ToolRow({ tool, api, session, live, onOpen, path, compact = fals
 
 // Images the agent looked at stay visible under the folded tool group. They come from the transcript, not from a file path.
 function ToolImages({ tools, session }: { tools: ToolSummary[]; session: string }) {
-  const [viewing, setViewing] = useState<{ name: string; url: string } | null>(null)
+  const [viewing, setViewing] = useState<Media | null>(null)
   const shots = tools.flatMap(tool => Array.from({ length: tool.images ?? 0 }, (_, n) => ({
     name: tool.title.split('/').pop() || 'Image', url: `/mobile/api/tool-image?session=${encodeURIComponent(session)}&id=${encodeURIComponent(tool.id)}&n=${n}` })))
   if (!shots.length) return null
   return <>
-    <ul className="tool-images" aria-label="Images">{shots.map(shot => <li key={shot.url}>
-      <button type="button" aria-label={`View ${shot.name}`} onClick={() => setViewing(shot)}><img src={shot.url} alt="" loading="lazy" /><span>{shot.name}</span></button>
-    </li>)}</ul>
-    <ImageViewer image={viewing} close={() => setViewing(null)} items={shots} onSelect={setViewing} />
+    <ul className="tool-images" aria-label="Images">{shots.map(shot => <ChatPicture key={shot.url} shot={shot} open={() => setViewing(shotMedia(shot))} />)}</ul>
+    <ImageViewer image={viewing} close={() => setViewing(null)} items={shots.map(shotMedia)} onSelect={setViewing} />
   </>
 }
 

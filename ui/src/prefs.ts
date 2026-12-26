@@ -92,7 +92,8 @@ export interface Prefs {
   hideHelpers: boolean
   // Helper tabs you chose to always show: pane id -> thread and dir, bound like archivedTabs.
   shownHelpers: Record<string, ArchivedTab>
-  // Desktop workspace layout, shared by every desktop. The phone always shows one pane and ignores it.
+  // Desktop workspace layout. Each window keeps its own (WINDOW_KEYS); a new window starts from the last one saved.
+  // The phone always shows one pane and ignores it.
   // desktop: the sidebar and inbox switches, shared by all sessions (and, before per-session layouts, the one layout).
   // desks: each tmux session's own layout, by session id. active: the session whose layout shows.
   /** The host menu's other Tether servers (synced). url: the server's origin, for example https://mac.example.com. */
@@ -110,9 +111,9 @@ export interface Host { name: string; url: string }
 export interface DesktopLayout { count: 1 | 2 | 3 | 4; panes: string[]; focus: number; cols: Record<string, number[]>; row: number; inbox: boolean; sidebar: boolean; /** With 2 slots: one above the other. */ stack?: boolean; /** Panes of other sessions that the user placed in this layout. */ guests?: string[]
   /** The right-hand panel column. Absent in older prefs: no panels open. */ panels?: PanelLayout }
 /** Panels in the workspace's right-hand column (panels.ts). terminal: a separate shell; chat: a side chat; tasks and plan follow the focused pane. */
-export type PanelKind = 'terminal' | 'changes' | 'browser' | 'files' | 'chat' | 'tasks' | 'plan'
+export type PanelKind = 'terminal' | 'changes' | 'browser' | 'files' | 'explorer' | 'chat' | 'tasks' | 'plan'
 /** One open panel. pane: the shell (terminal) or the chat (chat) it shows. fresh: a + asked for another shell, not the folder's usual one.
- * folder: a terminal opened with the Files screen's "Terminal here" (~/...), instead of the focused pane's folder. */
+ * folder: the folder the File manager panel (explorer) shows, or a terminal opened with the Files screen's "Terminal here" (~/...), instead of the focused pane's folder. */
 export interface PanelItem { id: string; kind: PanelKind; pane?: string; fresh?: boolean; folder?: string }
 /** One or two columns of panels, each a vertical stack. rows: the boundaries (0..1) between its panels. width: the column's share of the workspace. split: the boundary between two columns. */
 export interface PanelLayout { cols: { items: PanelItem[]; rows?: number[] }[]; width?: number; split?: number }
@@ -164,6 +165,14 @@ type SharedKey = typeof SYNCED[number]
 type Shared = Partial<Pick<Prefs, SharedKey>>
 // User text and arrangements stay local after rejection; all other synced keys are settings.
 const USER_CONTENT = new Set<SharedKey>(['pinned', 'sidePins', 'order', 'paneOrder', 'groups', 'groupOf', 'drafts', 'hosts', 'layout'])
+// What a window shows is its own: other windows and devices never change it while it is open, and sessionStorage keeps it
+// through a reload. Edits still go to the shared copy, which is only the starting point for a new window.
+const WINDOW_KEYS = ['selected', 'layout', 'panelSizes', 'panelsClosed'] as const
+type WindowPrefs = Partial<Pick<Prefs, typeof WINDOW_KEYS[number]>>
+const WINDOW_KEY = 'tmux-chat.prefs.window'
+// Layouts that sync brought to this window, not the person: they are no step in its history (B1216).
+const syncedLayouts = new WeakSet<object>()
+export const layoutFromSync = (layout: Prefs['layout']) => syncedLayouts.has(layout)
 const PENDING_KEY = 'tmux-chat.prefs.pending'
 const REJECTED_KEY = 'tmux-chat.prefs.rejected'
 
@@ -541,6 +550,19 @@ function migrate(): Snapshot {
 }
 
 const db = createPrefsStore(migrate)
+
+function readWindow(): WindowPrefs {
+  try {
+    const stored = parseObject(sessionStorage.getItem(WINDOW_KEY) ?? '{}')
+    return Object.fromEntries(WINDOW_KEYS.filter(key => key === 'selected' ? typeof stored[key] === 'string'
+      : stored[key] && typeof stored[key] === 'object' && !Array.isArray(stored[key])).map(key => [key, stored[key]]))
+  } catch { return {} }
+}
+
+function writeWindow(own: WindowPrefs) {
+  try { sessionStorage.setItem(WINDOW_KEY, JSON.stringify(own)) } catch { /* Private mode: kept until a reload. */ }
+}
+
 function initialPrefs() {
   const records = readRecords()
   const values = overlay(readCache(), records)
@@ -731,7 +753,7 @@ function applyServer(snapshot: Snapshot, stored: Stored, fresh: () => Stamp, cle
 }
 
 function createPrefsSync(
-  initial: ReturnType<typeof initialPrefs>,
+  initial: ReturnType<typeof initialPrefs> & { own: WindowPrefs },
   publish: (prefs: Prefs) => void,
   rememberZone: (stored: Stored) => void,
   setZoneRejection: (zone: string | undefined) => void,
@@ -739,10 +761,10 @@ function createPrefsSync(
   let tab = tabId()
   let recordKey = QUEUE_PREFIX + tab
   let latest = initial.prefs
+  let own = initial.own
   let seenAt = 0
   let entries: Entries = {}
   let durable: Entries = {}
-  let selected: Prefs['selected'] | undefined
   let active = false
   let sealed = false
   let busy = false
@@ -776,13 +798,34 @@ function createPrefsSync(
     Object.assign(prefs, entryValues(entries))
     prefs.drafts = keptDrafts(mergeDrafts(drafts, prefs.drafts))
     prefs.seen = mergeSeen(seen, prefs.seen)
-    if (selected !== undefined) prefs.selected = selected
-    if (changedKeys(latest, prefs).length) {
+    Object.assign(prefs, own)
+    const changed = changedKeys(latest, prefs)
+    if (changed.length) {
+      // Each snapshot is a fresh copy. An unchanged layout keeps its object, and so its mark.
+      if (changed.includes('layout')) syncedLayouts.add(prefs.layout)
+      else prefs.layout = latest.layout
       latest = prefs
       publish(prefs)
     }
     if (snapshot.meta.rejected?.zone && rejectionNote === undefined && !entries.timeZone && !snapshot.pending.timeZone) rejectionNote = snapshot.meta.rejected.zone
     setZoneRejection(rejectionNote)
+  }
+
+  /** Make these values this window's own. Without `replace`, a value it already owns stays. */
+  function keepOwn(keys: readonly (typeof WINDOW_KEYS[number])[], replace = false) {
+    const added = keys.filter(key => replace || !(key in own))
+    if (!added.length) return
+    own = { ...own, ...Object.fromEntries(added.map(key => [key, latest[key]])) }
+    writeWindow(own)
+  }
+
+  /** After the first request, also a failed or outdated one: keep what this browser has. A browser that never synced waits for the server. */
+  async function lockWindow() {
+    if (WINDOW_KEYS.every(key => key in own)) return
+    const snapshot = await read()
+    if (!active) return
+    display(snapshot)
+    if (snapshot.meta.synced) keepOwn(WINDOW_KEYS)
   }
 
   function writeOwn(next = entries) {
@@ -1077,6 +1120,7 @@ function createPrefsSync(
       if (active && result.applied && stored) { lastServer = stored; rememberZone(stored) }
       if (result.refusedZone !== undefined) rejectionNote = result.refusedZone
       writeSnapshot(result.snapshot)
+      if (active && result.applied) keepOwn(WINDOW_KEYS)
     }
     const result = await db.run('readwrite', rows => edit(rows as Snapshot), committed)
     if (result) return result
@@ -1127,6 +1171,7 @@ function createPrefsSync(
           } catch { /* the next pull restores the reflected settings */ }
         }
       }
+      await lockWindow()
       return true
     } finally {
       busy = false
@@ -1158,6 +1203,7 @@ function createPrefsSync(
       lastServer = stored
       rememberZone(stored)
       writeSnapshot(result.snapshot)
+      keepOwn(WINDOW_KEYS)  // A new window starts from the shared copy, then keeps what it shows.
     }
     const result = await db.run('readwrite', rows => edit(rows as Snapshot), committed)
     if (result) return result
@@ -1179,7 +1225,7 @@ function createPrefsSync(
       const snapshot = await read()
       if (active) {
         display(snapshot)
-        if (selected === undefined) selected = latest.selected
+        keepOwn(['selected', 'panelSizes', 'panelsClosed'])  // The server never holds these.
       }
       send = SYNCED.some(key => {
         const pending = snapshot.pending[key]
@@ -1198,9 +1244,11 @@ function createPrefsSync(
       const stored = await requestStored()
       if (!active || sealed) return
       const result = await receive(stored, version)
+      await lockWindow()
       if (result.firstSync) await flush()
       else pendingTimer(result.snapshot, 400)
     } catch {
+      await lockWindow()
       if (previous) pendingTimer(previous, 400)
     }
   }
@@ -1258,8 +1306,8 @@ function createPrefsSync(
     const keys = changedKeys(latest, next)
     if (!keys.length) return
     stage(next, keys)
-    if (keys.includes('selected')) selected = next.selected
     latest = next
+    keepOwn(WINDOW_KEYS.filter(key => keys.includes(key)), true)
     publish(next)
     if (keys.includes('timeZone') && sameStamp(durable.timeZone, entries.timeZone!)) {
       rejectionNote = undefined
@@ -1275,7 +1323,10 @@ function createPrefsSync(
 }
 
 export function usePrefs() {
-  const [initial] = useState(initialPrefs)
+  const [initial] = useState(() => {
+    const initial = initialPrefs(), own = readWindow()
+    return { ...initial, own, prefs: { ...initial.prefs, ...own } }
+  })
   const [prefs, setPrefs] = useState(initial.prefs)
   const [rejectedZone, setZoneRejection] = useState<string>()
   const [serverZone, setServerZone] = useState<{ name?: string; preference?: string }>()

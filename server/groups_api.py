@@ -131,7 +131,12 @@ def _close(session_id, group_id, body, fresh, run, status):
         row = status(entry)
         return dict(row, state='Shell') if entry.get('agent') == 'shell' else row
 
-    if any(helper_close.close_bucket(close_status(live[pane])) != buckets[pane] for pane in planned):
+    statuses = {pane: close_status(live[pane]) for pane in planned}
+    for pane in planned:
+        if reason := helper_close.background_work_reason(statuses[pane], live[pane],
+                                                         name=helper_tabs.visible_name(live[pane]) or pane):
+            raise groups.GroupError(409, reason)
+    if any(helper_close.close_bucket(statuses[pane], live[pane]) != buckets[pane] for pane in planned):
         raise groups.GroupError(409, helper_close.CLOSE_CHANGED)
     identities = {pane: helper_close.close_identity(live[pane]) for pane in planned}
 

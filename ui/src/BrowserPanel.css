@@ -1,18 +1,27 @@
 /* Test / Signed in switch at the start of the browser tab row. */
 .browser-switch { display: inline-flex; flex: none; align-items: center; gap: 5px; height: 32px; margin-right: 4px; padding: 0 8px 0 9px; border: 1px solid var(--line); border-radius: var(--radius); font-size: 13px; font-weight: 600; color: var(--text); }
-.browser-switch:hover { background: var(--hover, #0000000a); }
+@media (hover: hover) { .browser-switch:hover { background: var(--hover, #0000000a); } }
 .browser-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .browser-switch > svg:last-child { color: var(--muted); }
 .browser-menu button:is(:disabled, [aria-disabled="true"]) { opacity: .55; cursor: not-allowed; }
-.browser-signed .browser-saved { flex-wrap: wrap; }
-.browser-signed .browser-saved > svg { flex: none; }
-.browser-signed .browser-saved > span { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
+.browser-signed .browser-saved { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 2px 6px; line-height: 1.4; }
+.browser-signed .browser-saved > svg { grid-row: 1; margin-top: 2px; }
+.browser-signed .browser-saved > span { grid-column: 2; min-width: 0; overflow-wrap: anywhere; }
+.browser-signed .browser-saved > .browser-window-link { grid-column: 2; justify-self: start; }
 .browser-window-link { min-height: 24px !important; padding: 2px 0; color: var(--accent-ink); text-align: left; text-decoration: underline; text-underline-offset: 2px; }
 .browser-popup-status { flex: none; }
+.browser-agent-other { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 2px 6px; margin: 2px 10px 6px; font-size: 12px; line-height: 1.4; color: var(--attention-ink); }
+.browser-agent-other > svg { grid-row: 1; margin-top: 2px; color: var(--attention); }
+.browser-agent-other-body { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 8px; min-width: 0; }
+.browser-agent-other-body > span { min-width: 0; overflow-wrap: anywhere; }
+.browser-panel .browser-agent-other .browser-text-button { flex: none; min-height: 24px; padding: 2px 0; font-size: 12px; text-align: left; }
+@media (pointer: coarse) {
+  .browser-panel .browser-agent-other .browser-text-button { min-height: var(--control); }
+}
 .browser-popup-note > svg { flex: none; }
 .browser-popup-note > span { display: flex; flex: 1; flex-wrap: wrap; align-items: center; column-gap: 8px; min-width: 0; overflow-wrap: anywhere; }
 .browser-panel .browser-popup-dismiss { display: grid; flex: none; place-items: center; width: 24px; height: 24px; border-radius: var(--radius); }
-.browser-popup-dismiss:hover { background: var(--hover); }
+@media (hover: hover) { .browser-popup-dismiss:hover { background: var(--hover); } }
 @container (max-width: 420px) {
   /* Keep every toolbar control reachable at 320px, including the touch keyboard. */
   .browser-signed .browser-bar { flex-wrap: wrap; }
@@ -20,7 +29,7 @@
 }
 
 /* Mac Chrome with no tab: pairing and paired Macs (MacPairing.tsx). */
-.mac-pairing { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 28px 16px; text-align: center; }
+.mac-pairing { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 28px 16px; text-align: center; }
 .mac-pairing > * { max-width: 420px; width: 100%; }
 .mac-pairing-icon { color: var(--muted); width: auto; }
 .mac-pairing h3 { margin: 0; font-size: 16px; font-weight: 650; }
@@ -44,7 +53,7 @@
 .mac-pairing-steps li + li { margin-top: 4px; }
 /* The download is a real link (it works without script), drawn as a secondary button inside step 1. */
 .mac-pairing-download { display: flex; width: fit-content; align-items: center; gap: 6px; min-height: 40px; margin: 6px 0 2px; padding: 0 14px; border: 1px solid var(--line); border-radius: var(--radius); color: var(--text); font-size: 13px; font-weight: 600; text-decoration: none; }
-.mac-pairing-download:hover { background: var(--hover, #0000000a); }
+@media (hover: hover) { .mac-pairing-download:hover { background: var(--hover, #0000000a); } }
 .mac-pairing-download:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .mac-pairing-download[aria-busy] { cursor: progress; opacity: .7; }
 .mac-pairing-download > svg { flex: none; }
@@ -60,8 +69,8 @@
 
 /* Tab titles scroll inside their own strip. A menu must not expose the tabs that the strip clips. */
 .browser-panel .browser-tabs { overflow: visible; position: relative; flex: none; }
-.browser-tab-strip { display: flex; flex: 1; min-width: 0; align-items: center; gap: 2px; overflow-x: auto; scrollbar-width: none; }
-.browser-panel .browser-menu { min-width: min(220px, calc(100cqw - 12px)); width: max-content; max-height: min(360px, calc(100dvh - 180px)); overflow: auto; }
+.browser-tab-strip { display: flex; flex: 1; min-width: 0; align-items: center; gap: 2px; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
+.browser-panel .browser-menu { min-width: min(220px, calc(100cqw - 12px)); width: max-content; max-height: min(360px, calc(100dvh - 180px)); overflow: auto; overscroll-behavior: contain; }
 .browser-menu button > span { min-width: 0; overflow-wrap: anywhere; }
 .browser-menu button > svg { flex: none; }
 .browser-menu-separator { margin: 4px; border: 0; border-top: 1px solid var(--line); }
@@ -108,5 +117,5 @@
 .browser-panel .mac-pairing > button { min-height: 40px; }
 
 .browser-live.browser-live-preset { inset: 50% auto auto 50%; }
-.browser-empty.browser-live-error { max-width: 100%; max-height: 100%; overflow: auto; color: var(--text); }
+.browser-empty.browser-live-error { max-width: 100%; max-height: 100%; overflow: auto; overscroll-behavior: contain; color: var(--text); }
 .browser-live-error p { margin: 0; }

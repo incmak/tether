@@ -29,6 +29,7 @@
   gap: 2px;
   padding: 0 8px;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   scrollbar-width: none;
 }
 .recent-tabs::-webkit-scrollbar { display: none; }
@@ -49,7 +50,8 @@
   border-radius: var(--radius-sm);
   color: var(--muted);
 }
-.recent-chip:hover, .recent-chip[data-on] { color: var(--text); background: var(--hover); }
+.recent-chip[data-on] { color: var(--text); background: var(--hover); }
+@media (hover: hover) { .recent-chip:hover { color: var(--text); background: var(--hover); } }
 .recent-open {
   display: flex;
   align-items: center;
@@ -74,8 +76,11 @@
   border-radius: var(--radius-sm);
   opacity: 0;
 }
-.recent-chip:is(:hover, :focus-within, [data-on]) .recent-remove { opacity: 1; }
-.recent-remove:not(:disabled):hover { background: color-mix(in srgb, var(--text) 12%, transparent); }
+.recent-chip:is(:focus-within, [data-on]) .recent-remove { opacity: 1; }
+@media (hover: hover) {
+  .recent-chip:hover .recent-remove { opacity: 1; }
+  .recent-remove:not(:disabled):hover { background: color-mix(in srgb, var(--text) 12%, transparent); }
+}
 .recent-tabs button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .recent-empty { flex: none; margin: 0; color: var(--muted); font-size: 13px; white-space: nowrap; }
 @media (hover: none) { .recent-remove { opacity: 1; } }
@@ -100,7 +105,8 @@
   color: var(--text);
   cursor: default;
 }
-.recent-tabs-row:has(.recent-tabs[data-tab-fit]) > .recent-picker-toggle:is(:hover, [aria-expanded="true"]) { background: var(--hover); }
+.recent-tabs-row:has(.recent-tabs[data-tab-fit]) > .recent-picker-toggle[aria-expanded="true"] { background: var(--hover); }
+@media (hover: hover) { .recent-tabs-row:has(.recent-tabs[data-tab-fit]) > .recent-picker-toggle:hover { background: var(--hover); } }
 .recent-tabs-row:has(.recent-tabs[data-tab-fit]) > .recent-picker-toggle:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .recent-tabs-row:has(.recent-tabs[data-tab-fit]) > .tab-add {
   display: grid;
@@ -112,7 +118,7 @@
   color: var(--muted);
   cursor: default;
 }
-.recent-tabs-row:has(.recent-tabs[data-tab-fit]) > .tab-add:hover { background: var(--hover); color: var(--text); }
+@media (hover: hover) { .recent-tabs-row:has(.recent-tabs[data-tab-fit]) > .tab-add:hover { background: var(--hover); color: var(--text); } }
 .recent-tabs-row:has(.recent-tabs[data-tab-fit]) > .tab-add:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .recent-tabs-row:has(.recent-tabs[data-tab-fit]) > .layout-switch {
   margin-inline-start: auto;
@@ -151,6 +157,7 @@
 .recent-tabs[data-tab-fit] .workspace-tab-cell {
   position: relative;
   flex: 0 0 160px;
+  max-width: 100%; /* A strip narrower than one tab still shows the whole tab. */
   height: 30px;
   border-radius: 8px 8px 0 0;
   border: 1px solid transparent;
@@ -168,9 +175,15 @@
   pointer-events: none;
   transition: opacity 120ms ease-out;
 }
-.recent-tabs[data-tab-fit] .workspace-tab-cell:is([data-current], :hover, [data-dragging]) + .workspace-tab-cell::before,
-.recent-tabs[data-tab-fit] .workspace-tab-cell + .workspace-tab-cell:is([data-current], :hover, [data-dragging])::before {
+.recent-tabs[data-tab-fit] .workspace-tab-cell:is([data-current], [data-dragging]) + .workspace-tab-cell::before,
+.recent-tabs[data-tab-fit] .workspace-tab-cell + .workspace-tab-cell:is([data-current], [data-dragging])::before {
   opacity: 0;
+}
+@media (hover: hover) {
+  .recent-tabs[data-tab-fit] .workspace-tab-cell:hover + .workspace-tab-cell::before,
+  .recent-tabs[data-tab-fit] .workspace-tab-cell + .workspace-tab-cell:hover::before {
+    opacity: 0;
+  }
 }
 .recent-tabs[data-tab-fit] .workspace-tab-cell[data-dragging] {
   z-index: 4;
@@ -189,7 +202,7 @@
   overflow: clip;
   cursor: default;
 }
-.recent-tabs[data-tab-fit] .workspace-tab-cell:not([data-current]):hover { background: var(--hover); }
+@media (hover: hover) { .recent-tabs[data-tab-fit] .workspace-tab-cell:not([data-current]):hover { background: var(--hover); } }
 .recent-tabs[data-tab-fit] .workspace-tab-cell[data-current] {
   z-index: 1;
   background: var(--tab-tools-fill);
@@ -228,16 +241,22 @@
   pointer-events: none;
   transition: opacity 120ms ease-out, background-color 120ms ease-out;
 }
-.recent-tabs[data-tab-fit] .workspace-tab-cell:is(:hover, :focus-within, [data-current]) .recent-remove {
+.recent-tabs[data-tab-fit] .workspace-tab-cell:is(:focus-within, [data-current]) .recent-remove {
   opacity: 1;
   pointer-events: auto;
 }
-.recent-tab-label { display: grid; min-width: 0; line-height: 13px; text-align: start; }
+@media (hover: hover) {
+  .recent-tabs[data-tab-fit] .workspace-tab-cell:hover .recent-remove {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+.recent-tab-label { display: grid; min-width: 0; line-height: 1.2; text-align: start; }
 .recent-tab-label.single-line { display: flex; align-items: center; line-height: 1.25; }
 .recent-tab-label small {
   color: var(--muted);
-  font-size: 10.5px;
-  line-height: 13px;
+  font-size: 11px;
+  line-height: 1.2;
   font-weight: 400;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -269,7 +288,8 @@
   color: var(--text);
   cursor: default;
 }
-.workspace-tabs > .recent-picker-toggle:is(:hover, [aria-expanded="true"]) { background: var(--hover); }
+.workspace-tabs > .recent-picker-toggle[aria-expanded="true"] { background: var(--hover); }
+@media (hover: hover) { .workspace-tabs > .recent-picker-toggle:hover { background: var(--hover); } }
 .workspace-tabs > .recent-picker-toggle:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 
 .sheet.popover.recent-picker {
@@ -307,10 +327,12 @@
   margin: 0;
   padding: 0 2px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   max-height: min(362px, 60vh);
 }
 .recent-picker li { display: flex; align-items: center; min-width: 0; border-radius: 6px; }
-.recent-picker li:is(:hover, :focus-within) { background: var(--hover); }
+.recent-picker li:focus-within { background: var(--hover); }
+@media (hover: hover) { .recent-picker li:hover { background: var(--hover); } }
 .recent-pick {
   flex: 1;
   display: flex;
@@ -328,8 +350,9 @@
 .recent-pick > small { max-width: 40%; color: var(--muted); font-size: 12px; }
 .recent-pick[aria-current="true"] { font-weight: 600; }
 .recent-pick-remove.icon-button { flex: none; width: 24px; height: 24px; min-height: 0; opacity: 0; }
-.recent-picker li:is(:hover, :focus-within) .recent-pick-remove,
+.recent-picker li:focus-within .recent-pick-remove,
 .recent-pick-remove:focus-visible { opacity: 1; }
+@media (hover: hover) { .recent-picker li:hover .recent-pick-remove { opacity: 1; } }
 .recent-picker button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .recent-search-empty { margin: 4px 8px 8px; color: var(--muted); font-size: 13px; }
 
@@ -383,7 +406,8 @@
   background: var(--hover);
   pointer-events: none;
 }
-.recent-tabs[data-inline] .recent-chip:is(:hover, :focus-within) .recent-remove { opacity: 1; pointer-events: auto; }
+.recent-tabs[data-inline] .recent-chip:focus-within .recent-remove { opacity: 1; pointer-events: auto; }
+@media (hover: hover) { .recent-tabs[data-inline] .recent-chip:hover .recent-remove { opacity: 1; pointer-events: auto; } }
 /* Touch has no hover: the X always shows, at the 28 px of the tablet tab close button, with room kept for it. */
 @media (hover: none) {
   .recent-tabs[data-inline] .recent-open { padding-inline-end: 32px; }

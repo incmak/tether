@@ -38,7 +38,24 @@ MAX_MESSAGE = 32 * 1024 * 1024
 MAX_QUEUED_BYTES = 96 * 1024 * 1024
 MAX_CLIENTS = 8
 TAB_LIMIT = 3
+# Upper bound for any forwarded CDP command so a stalled renderer/pipe never hangs a client forever (B1530).
+COMMAND_TIMEOUT = 60
+# Longer bound for Runtime.evaluate / Runtime.callFunctionOn with awaitPromise=True (long user promises or
+# waitForFunction). Expiry still closes with 1011 because Playwright rewrites plain CDP errors on Runtime calls
+# into "Execution context was destroyed" and retries until the session closes.
+AWAIT_PROMISE_TIMEOUT = 300
+_AWAIT_PROMISE_METHODS = frozenset({'Runtime.evaluate', 'Runtime.callFunctionOn'})
+_DIALOG_UNBLOCK_METHOD = 'Page.handleJavaScriptDialog'
+# Chromium answers Page.navigate only when the page commits, so a server that never answers keeps it open after
+# Playwright's own navigation timeout. A plain CDP error ends it; a 1011 close would drop the agent's tabs (B1532).
+_PLAIN_TIMEOUT_METHODS = frozenset({'Page.navigate'})
 ENV_NAMES = ('PLAYWRIGHT_MCP_CDP_ENDPOINT', 'TETHER_CDP_URL')
+SESSION_OPTION = '@tether_session'
+# Legacy pane-level options recognized only during the one-time startup migration (never inherited).
+MIGRATE_PANE_OPTIONS = frozenset(('@project_rev', '@tether_role', '@tether_helper'))
+_SESSION_ID = re.compile(r'\$\d+')
+_PANE_ID = re.compile(r'%\d+')
+_TARGET_ID = re.compile(r'[\$%]\d+')
 TAB_ERROR = 'Tab limit (3) for this agent. Close a tab first.'
 CONFIG = paths.CONFIG / 'agent-browser.json'
 SERVICE = 'tether-agent-browser'
@@ -159,6 +176,16 @@ def save_config(path, config):
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+class GrantPaused(browser.BrowserError):
+    """The pane has a live signed-in grant, but Tether cannot confirm its chat now. Refuse: the Test browser would
+    run the agent's commands in the wrong browser."""
+
+    def __init__(self):
+        super().__init__('Signed-in browser access is paused: Tether cannot confirm that this tab still shows the chat '
+                         'that got the access. Nothing ran in another browser. Try again in 10 seconds. If the chat '
+                         'changed, the access ends and the browser tools return to the Test browser.')
 
 
 class WebSocketError(Exception):
@@ -327,8 +354,9 @@ SWALLOWED = {'Browser.close', 'Browser.crash', 'Browser.crashGpuProcess'}
 
 
 class AgentClient:
-    def __init__(self, proxy, transport, pane):
+    def __init__(self, proxy, transport, pane, *, via_mcp=False):
         self.proxy, self.transport, self.pane = proxy, transport, pane
+        self.via_mcp = via_mcp
         self.since = time.time()
         self.lock = threading.RLock()
         self.conn = None
@@ -336,11 +364,72 @@ class AgentClient:
         self.contexts = set()
         self.created_contexts = set()
         self.sessions = {}  # child session -> target id
+        self.session_parents = {}  # auto-attached child session -> the session it was attached from
         self.emulation = {}  # target -> successful viewport commands; guarded by Browser.lock
         self.targets = {}  # live owned targets
         self.known_targets = set()  # retain ids until disconnect to filter destruction events
         self.pending_pages = 0
         self.closed = False
+        self._aborted = False
+        self.disconnect_requested = False
+        self.command_timeout = COMMAND_TIMEOUT
+        self.await_promise_timeout = AWAIT_PROMISE_TIMEOUT
+        self._clock = time.monotonic
+        self._pending = {}  # pipe ident -> (deadline, timeout, session, method, on_timeout)
+        self._dialog_sessions = set()  # CDP session ids paused by an open JS dialog
+        self._pending_wake = threading.Condition(self.lock)
+        self._reaper = None
+        self._timed_out = False
+
+    def _timeout_for(self, method, params):
+        base = self.command_timeout
+        if not base or base <= 0:
+            return 0
+        if method in _AWAIT_PROMISE_METHODS and isinstance(params, dict) and params.get('awaitPromise') is True:
+            extra = self.await_promise_timeout
+            return max(base, extra) if extra and extra > 0 else base
+        return base
+
+    def _paused_locked(self, session, method):
+        """A dialog blocks the frame that opened it, but Chromium reports it only on the page's session. So an open
+        dialog pauses the page's session and every session below it: cross-site iframes and workers (B1532)."""
+        if method == _DIALOG_UNBLOCK_METHOD:
+            return False
+        seen = set()
+        while session is not None and session not in seen:
+            if session in self._dialog_sessions:
+                return True
+            seen.add(session)
+            session = self.session_parents.get(session)
+        return False
+
+    def _rearm_session_locked(self, session, *, gone=False):
+        """The session's dialog closed, or the session is gone: commands that it paused get their full time again."""
+        paused = [ident for ident, entry in self._pending.items() if self._paused_locked(entry[2], entry[3])]
+        self._dialog_sessions.discard(session)
+        if gone:
+            self.session_parents.pop(session, None)
+        now = self._clock()
+        rearmed = False
+        for ident in paused:
+            _deadline, timeout, entry_session, method, on_timeout = self._pending[ident]
+            if not self._paused_locked(entry_session, method):
+                self._pending[ident] = (now + timeout, timeout, entry_session, method, on_timeout)
+                rearmed = True
+        if rearmed:
+            self._pending_wake.notify()
+
+    def disconnect(self, code=1000, reason=''):
+        with self.lock:
+            self.disconnect_requested = True
+            transport = self.transport
+        if transport:
+            transport.close(code, reason)
+            abort = getattr(transport, 'abort', None)
+            if abort:
+                timer = threading.Timer(1, abort)
+                timer.daemon = True
+                timer.start()
 
     def open(self):
         self.proxy.browser.ensure()
@@ -441,23 +530,104 @@ class AgentClient:
             if slot:
                 return
         outgoing = dict(message, params=params, sessionId=session or self.root)
-        completed = threading.Event() if root and method == 'Target.createTarget' else None
+        is_create = root and method == 'Target.createTarget'
+        completed = threading.Event() if is_create else None
+        state = {'done': False, 'ident': None}
+
         def answered(reply):
+            with self.lock:
+                if state['done']:
+                    return
+                state['done'] = True
+                if state['ident'] is not None:
+                    self._pending.pop(state['ident'], None)
             try:
                 self.reply(message, params, root, reply)
             finally:
                 if completed:
                     completed.set()
+
+        def on_timeout(pipe_ident):
+            cancel = getattr(self.conn, 'cancel', None)
+            if callable(cancel) and not cancel(pipe_ident):
+                return
+            with self.lock:
+                if state['done'] or self.closed:
+                    return
+                state['done'] = True
+                transport = self.transport
+            if not transport:
+                return
+            if method in _PLAIN_TIMEOUT_METHODS:
+                self.error(message, f'Tether browser timed out waiting for Chromium ({method}). The page did not answer. '
+                                    'Retry or open another page.')
+                return
+            self.error(message, f'Tether browser timed out waiting for Chromium ({method}). Tether closes this connection '
+                                'and its tabs. Retry to open a new one.')
+            with self.lock:
+                first, self._timed_out = not self._timed_out, True
+            if first:  # several commands can expire together; one close frame is enough
+                transport.close(1011, f'Timed out waiting for Chromium ({method}).')
+
         try:
-            self.conn.forward(outgoing, answered)
+            ident = self.conn.forward(outgoing, answered)
+            timeout = self._timeout_for(method, params)
+            if not is_create and timeout and timeout > 0:
+                with self.lock:
+                    state['ident'] = ident
+                    if not state['done'] and not self.closed:
+                        if self._reaper is None:
+                            self._reaper = threading.Thread(target=self._reap_timeouts, daemon=True, name='agent-cdp-timeout')
+                            self._reaper.start()
+                        self._pending[ident] = (self._clock() + timeout, timeout, session, method, on_timeout)
+                        self._pending_wake.notify()
             # Serialize page creation per client so discovery events and pending commands cannot double-count a tab.
             if completed and not completed.wait(browser.CALL_TIMEOUT):
-                self.transport.close(1011)
-        except browser.BrowserError:
-            if root and method == 'Target.createTarget':
+                cancel = getattr(self.conn, 'cancel', None)
+                if callable(cancel):
+                    cancel(ident)
                 with self.lock:
-                    self.pending_pages -= 1
-            self.transport.close(1011)
+                    if not state['done']:
+                        state['done'] = True
+                        self.pending_pages -= 1
+                if self.transport:
+                    self.transport.close(1011, 'Timed out opening a browser tab.')
+        except browser.BrowserError:
+            with self.lock:
+                if not state['done']:
+                    state['done'] = True
+                    if is_create:
+                        self.pending_pages -= 1
+            if self.transport:
+                self.transport.close(1011, 'The browser stopped.')
+
+    def _reap_timeouts(self):
+        while True:
+            expired = []
+            with self.lock:
+                while not self.closed and not self._pending:
+                    self._pending_wake.wait()
+                if self.closed:
+                    self._pending.clear()
+                    return
+                now = self._clock()
+                next_deadline = None
+                for ident, entry in list(self._pending.items()):
+                    deadline, _timeout, entry_session, entry_method, _on_timeout = entry
+                    if self._paused_locked(entry_session, entry_method):
+                        continue
+                    if deadline <= now:
+                        expired.append((ident, self._pending.pop(ident)))
+                    elif next_deadline is None or deadline < next_deadline:
+                        next_deadline = deadline
+                if not expired:
+                    if next_deadline is None:
+                        self._pending_wake.wait()
+                    else:
+                        self._pending_wake.wait(max(0.001, next_deadline - now))
+                    continue
+            for ident, (_, _, _, _, on_timeout) in expired:
+                on_timeout(ident)
 
     def reply(self, original, params, root, reply):
         method = original['method']
@@ -551,6 +721,7 @@ class AgentClient:
                     return
                 self.remember(info)
                 self.sessions[child] = info['targetId']
+                self.session_parents[child] = parent
                 self.conn.register_sink(child, self.event)
             elif method in ('Target.targetCreated', 'Target.targetInfoChanged'):
                 info = params.get('targetInfo') or {}
@@ -560,13 +731,22 @@ class AgentClient:
             elif method == 'Target.targetDestroyed':
                 if params.get('targetId') not in self.known_targets:
                     return
-                self.targets.pop(params['targetId'], None)
+                destroyed_target = params.get('targetId')
+                self.targets.pop(destroyed_target, None)
+                for sid, tid in list(self.sessions.items()):
+                    if tid == destroyed_target:
+                        self._rearm_session_locked(sid)
             elif method == 'Target.detachedFromTarget':
                 child = params.get('sessionId')
                 if child not in self.sessions:
                     return
                 self.sessions.pop(child)
+                self._rearm_session_locked(child, gone=True)
                 self.conn.unregister_sink(child)
+            elif method == 'Page.javascriptDialogOpening' and parent:
+                self._dialog_sessions.add(parent)
+            elif method == 'Page.javascriptDialogClosed' and parent:
+                self._rearm_session_locked(parent)
             outgoing = dict(message)
             if parent == self.root:
                 outgoing.pop('sessionId', None)
@@ -577,9 +757,17 @@ class AgentClient:
             if self.closed:
                 return
             self.closed = True
+            pending_idents = list(self._pending)
+            self._pending.clear()
+            self._dialog_sessions.clear()
+            self._pending_wake.notify_all()
             contexts = list(self.contexts)
             sessions = [self.root, *self.sessions]
         if self.conn:
+            cancel = getattr(self.conn, 'cancel', None)
+            if callable(cancel):
+                for ident in pending_idents:
+                    cancel(ident)
             for session in sessions:
                 self.conn.unregister_sink(session)
             for context in contexts:
@@ -599,14 +787,14 @@ class AgentClient:
 class Proxy:
     def __init__(self, the_browser=None, config_path=CONFIG, notifier=lambda *args, **kwargs: None,
                  env_runner=subprocess.run, pane_finder=peer_pane, caller_check=caller_pane.verify,
-                 clock=time.monotonic, sleep=time.sleep):
+                 pane_locator=caller_pane.locate, clock=time.monotonic, sleep=time.sleep):
         self.browser = the_browser or browser.BROWSER
         if self.browser.signed:
             raise ValueError('Agents cannot access the signed-in browser.')
         self.config_path = Path(config_path)
         self.config = load_config(self.config_path, write=False)  # start() loads it again under the owner lock
         self.notifier, self.env_runner, self.pane_finder = notifier, env_runner, pane_finder
-        self.caller_check = caller_check
+        self.caller_check, self.pane_locator = caller_check, pane_locator
         self.clock, self.sleep = clock, sleep
         self.port_wait = PORT_WAIT
         # config['port'] is the home port that every start binds first; self.port is where this run listens.
@@ -620,6 +808,7 @@ class Proxy:
         self.major = None
         self.httpd = self.thread = None
         self.stopped = False
+        self._migrated = False
         self.signed_access = None
         self.browser.agent_proxy = self
         if self.browser.product:
@@ -654,6 +843,130 @@ class Proxy:
         if publish:
             self.sync_env()
 
+    def _all_session_ids(self, run=None):
+        """Return ordered unique valid tmux $N session ids on the server."""
+        runner = self.env_runner if run is None else run
+        try:
+            result = runner(
+                [paths.TMUX, 'list-sessions', '-F', '#{session_id}'],
+                check=False, capture_output=True, text=True, timeout=2,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if getattr(result, 'returncode', 1) != 0 or not isinstance(getattr(result, 'stdout', None), str):
+            return []
+        sessions, seen = [], set()
+        for line in result.stdout.splitlines():
+            sid = line.strip()
+            if _SESSION_ID.fullmatch(sid) and sid not in seen:
+                seen.add(sid)
+                sessions.append(sid)
+        return sessions
+
+    def _session_option(self, sid, option, run=None):
+        """Read one session-scoped option without inheritance (show-options -t $N -v, never formats or -A)."""
+        runner = self.env_runner if run is None else run
+        try:
+            result = runner(
+                [paths.TMUX, 'show-options', '-t', sid, '-v', option],
+                check=False, capture_output=True, text=True, timeout=2,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if getattr(result, 'returncode', 1) != 0 or not isinstance(getattr(result, 'stdout', None), str):
+            return None
+        return result.stdout.strip()
+
+    def _pane_has_tether_option(self, pane_id, run=None):
+        """True when pane_id carries a pane-level (non-inherited) legacy Tether option."""
+        runner = self.env_runner if run is None else run
+        try:
+            result = runner(
+                [paths.TMUX, 'show-options', '-p', '-t', pane_id],
+                check=False, capture_output=True, text=True, timeout=2,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if getattr(result, 'returncode', 1) != 0 or not isinstance(getattr(result, 'stdout', None), str):
+            return False
+        for line in result.stdout.splitlines():
+            name, sep, value = line.partition(' ')
+            if name in MIGRATE_PANE_OPTIONS and sep and value.strip().strip('"\''):
+                return True
+        return False
+
+    def migrate_sessions(self, run=None):
+        """One-time startup migration: mark existing Tether sessions with session-scoped @tether_session 1.
+
+        Reads only non-inherited session-level @project and pane-level @project_rev/@tether_role/@tether_helper
+        so global -g/-gw options can never mark an unrelated session (B1447 r1 A1).
+        """
+        with self.env_lock:
+            if self._migrated or self.owner is False or self.stopped:
+                return
+            self._migrated = True
+            all_sessions = self._all_session_ids(run=run)
+            if not all_sessions:
+                return
+            unmarked = [sid for sid in all_sessions if self._session_option(sid, SESSION_OPTION, run=run) != '1']
+            if not unmarked:
+                return
+            to_mark = []
+            need_pane_check = set()
+            for sid in unmarked:
+                if self._session_option(sid, '@project', run=run):
+                    to_mark.append(sid)
+                else:
+                    need_pane_check.add(sid)
+            if need_pane_check:
+                runner = self.env_runner if run is None else run
+                try:
+                    panes = runner(
+                        [paths.TMUX, 'list-panes', '-a', '-F', '#{session_id}\t#{pane_id}'],
+                        check=False, capture_output=True, text=True, timeout=2,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    panes = None
+                if (panes is not None and getattr(panes, 'returncode', 1) == 0
+                        and isinstance(getattr(panes, 'stdout', None), str)):
+                    for line in panes.stdout.splitlines():
+                        parts = line.split('\t')
+                        if len(parts) != 2:
+                            continue
+                        sid, pane_id = parts
+                        if sid not in need_pane_check or not _PANE_ID.fullmatch(pane_id):
+                            continue
+                        if self._pane_has_tether_option(pane_id, run=run):
+                            to_mark.append(sid)
+                            need_pane_check.discard(sid)
+            if to_mark:
+                lines = [f'set-option -t {sid} {SESSION_OPTION} 1' for sid in to_mark]
+                runner = self.env_runner if run is None else run
+                try:
+                    runner(
+                        [paths.TMUX, 'source-file', '-'],
+                        input='\n'.join(lines) + '\n',
+                        text=True, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    LOG.warning('Could not migrate existing Tether tmux sessions')
+
+    def _list_sessions(self, run=None):
+        """Return (tether_sessions, all_sessions), classifying ONLY by non-inherited session @tether_session."""
+        all_sessions = self._all_session_ids(run=run)
+        tether = [sid for sid in all_sessions if self._session_option(sid, SESSION_OPTION, run=run) == '1']
+        return tether, all_sessions
+
+    def live_env(self):
+        """Current browser env mapping when this proxy owns the config and is available, else {}."""
+        with self.env_lock:
+            if self.owner is False or self.stopped or not self.availability()[0]:
+                return {}
+            return {
+                'PLAYWRIGHT_MCP_CDP_ENDPOINT': self.cdp_endpoint,
+                'TETHER_CDP_URL': self.url,
+            }
+
     def sync_env(self, clear=False):
         with self.env_lock:
             # Another Tether server publishes this config's endpoint; never set or clear it from here. After stop()
@@ -661,17 +974,63 @@ class Proxy:
             if self.owner is False or (self.stopped and not clear):
                 return
             available = not clear and self.availability()[0]
-            values = {
-                'PLAYWRIGHT_MCP_CDP_ENDPOINT': self.cdp_endpoint,
-                'TETHER_CDP_URL': self.url,
-            }
-            for name in ENV_NAMES:
-                command = ([paths.TMUX, 'set-environment', '-g', name, values[name]]
-                           if available else [paths.TMUX, 'set-environment', '-gu', name])
-                try:
-                    self.env_runner(command, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
-                except (OSError, subprocess.SubprocessError):
-                    LOG.warning('Could not update tmux environment for %s', name)
+            tether_sessions, all_sessions = self._list_sessions()
+            # Always clear any legacy global tmux entries so unrelated tmux sessions never inherit the token,
+            # and pass all set-environment values via stdin (source-file -) so no token ever appears on argv (B1447).
+            lines = [f'set-environment -gu {name}' for name in ENV_NAMES]
+            if available:
+                values = {
+                    'PLAYWRIGHT_MCP_CDP_ENDPOINT': self.cdp_endpoint,
+                    'TETHER_CDP_URL': self.url,
+                }
+                for sid in tether_sessions:
+                    for name in ENV_NAMES:
+                        lines.append(f'set-environment -t {sid} {name} {_tmux_quote(values[name])}')
+            else:
+                for sid in all_sessions:
+                    for name in ENV_NAMES:
+                        lines.append(f'set-environment -t {sid} -u {name}')
+            try:
+                self.env_runner(
+                    [paths.TMUX, 'source-file', '-'],
+                    input='\n'.join(lines) + '\n',
+                    text=True, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+                )
+            except (OSError, subprocess.SubprocessError):
+                LOG.warning('Could not update tmux environment for agent browser')
+
+    def sync_session(self, target, run=None, mark=True):
+        """Mark one Tether session ($N or %N) and sync its browser env via stdin (never argv or global env)."""
+        if not isinstance(target, str) or not _TARGET_ID.fullmatch(target):
+            return
+        with self.env_lock:
+            if self.owner is False or self.stopped:
+                return
+            available = self.availability()[0]
+            lines = []
+            if mark:
+                lines.append(f'set-option -t {target} {SESSION_OPTION} 1')
+            if available:
+                values = {
+                    'PLAYWRIGHT_MCP_CDP_ENDPOINT': self.cdp_endpoint,
+                    'TETHER_CDP_URL': self.url,
+                }
+                for name in ENV_NAMES:
+                    lines.append(f'set-environment -t {target} {name} {_tmux_quote(values[name])}')
+            else:
+                for name in ENV_NAMES:
+                    lines.append(f'set-environment -t {target} -u {name}')
+            if not lines:
+                return
+            runner = self.env_runner if run is None else run
+            try:
+                runner(
+                    [paths.TMUX, 'source-file', '-'],
+                    input='\n'.join(lines) + '\n',
+                    text=True, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+                )
+            except (OSError, subprocess.SubprocessError):
+                LOG.warning('Could not update tmux session environment for %s', target)
 
     def save(self):
         # Until stop() revokes ownership, this server still holds the lock: a setting saved during stop() stands.
@@ -736,6 +1095,7 @@ class Proxy:
         LOG.info('Agent CDP proxy on 127.0.0.1:%d', self.port)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True, name='agent-cdp-http')
         self.thread.start()
+        self.migrate_sessions()
         self.sync_env()
         if shutdown_hooks:
             atexit.register(self.stop)
@@ -779,12 +1139,53 @@ class Proxy:
     def owns_target(self, target_id):
         return False  # Test browser agent pages are identified by context.
 
+    def signed_grant_for_pane(self, pane):
+        access = self.signed_access
+        if access is None:
+            return None, None
+        grant_for_pane = getattr(access, 'grant_for_pane', None)
+        if not callable(grant_for_pane):
+            return None, None
+        match = grant_for_pane(pane)
+        if match is None:
+            return None, None
+        if isinstance(match, tuple) and len(match) == 2:
+            return match[0], match[1]
+        return access, match
+
+    def signed_route(self, handler):
+        """Prove the caller pane via caller_pane.locate and resolve its live signed grant, if any.
+        Fails closed: returns (None, None, proven_pane_or_None) when the pane is unproven or has no routable grant,
+        and raises GrantPaused when its live grant cannot be confirmed now."""
+        try:
+            found = self.pane_locator(handler)
+        except (caller_pane.Mismatch, caller_pane.Unknown):
+            return None, None, None
+        if (not isinstance(found, tuple) or len(found) != 2
+                or not isinstance(found[1], str) or not _PANE_ID.fullmatch(found[1])):
+            return None, None, None
+        pane = found[1]
+        signed_host, grant = self.signed_grant_for_pane(pane)
+        return signed_host, grant, pane
+
+    def disconnect_mcp_pane(self, pane):
+        """Close open Test-browser MCP sockets for pane so Playwright MCP reconnects to its signed grant."""
+        if not isinstance(pane, str) or not _PANE_ID.fullmatch(pane):
+            return
+        with self.lock:
+            clients = [client for client in self.clients if client.via_mcp and client.pane == pane and not client.closed]
+        for client in clients:
+            client.disconnect(1000, 'Switching to signed-in browser.')
+
     def browser_stopped(self):
         with self.lock:
             clients = list(self.clients)
         for client in clients:
-            if client.transport:
-                client.transport.close(1011)
+            with client.lock:
+                client._aborted = True
+                transport = client.transport
+            if transport:
+                transport.close(1011, 'The browser stopped.')
 
     def target_event(self, method, params):
         if method not in ('Target.targetCreated', 'Target.targetInfoChanged', 'Target.targetDestroyed'):
@@ -989,6 +1390,16 @@ class Handler(BaseHTTPRequestHandler):
     def client_pane(self, proxy):
         return proxy.pane_finder(self.client_address[1], proxy.live_port)
 
+    def _attach_signed_client(self, signed_host, grant):
+        with signed_host.lock:
+            if signed_host.grants.get(grant.row['id']) is grant and signed_host.valid(grant):
+                if len(signed_host.clients) >= MAX_CLIENTS:
+                    return 'full'
+                client = signed_host.create_client(grant, routed=True)
+                signed_host.clients.add(client)
+                return client
+        return None
+
     def upgrade(self, proxy):
         key = self.headers.get('Sec-WebSocket-Key', '')
         try:
@@ -1000,12 +1411,50 @@ class Handler(BaseHTTPRequestHandler):
                 or self.headers.get('Sec-WebSocket-Version') != '13' or not valid_key):
             self.respond(400, {})
             return
-        with proxy.lock:
-            if len(proxy.clients) >= MAX_CLIENTS:
-                self.respond(503, {})
+        via_mcp = self.serves_proof and bool(getattr(self, '_query_auth', False))
+        client = None
+        proven_pane = None
+        if via_mcp and getattr(proxy, 'signed_access', None) is not None:
+            try:
+                signed_host, grant, proven_pane = proxy.signed_route(self)
+            except GrantPaused as exc:
+                self.respond(503, {'ok': False, 'reason': str(exc)})
                 return
-            client = self.create_client(proxy)
-            proxy.clients.add(client)  # reserve a slot before Chromium starts
+            if signed_host is not None and grant is not None:
+                attached = self._attach_signed_client(signed_host, grant)
+                if attached == 'full':
+                    self.respond(503, {})
+                    return
+                client = attached
+        if client is None:
+            with proxy.lock:
+                if len(proxy.clients) >= MAX_CLIENTS:
+                    self.respond(503, {})
+                    return
+                client = self.create_client(proxy)
+                if via_mcp:
+                    client.via_mcp = True
+                if proven_pane is not None and client.pane is None:
+                    client.pane = proven_pane
+                proxy.clients.add(client)  # reserve a slot before Chromium starts
+            if via_mcp and proven_pane is not None and getattr(proxy, 'signed_access', None) is not None:
+                # Close the in-flight race: a grant may have started between signed_route() and clients.add().
+                try:
+                    signed_host, grant = proxy.signed_grant_for_pane(proven_pane)
+                except GrantPaused as exc:
+                    with proxy.lock:
+                        proxy.clients.discard(client)
+                    self.respond(503, {'ok': False, 'reason': str(exc)})
+                    return
+                if signed_host is not None and grant is not None:
+                    attached = self._attach_signed_client(signed_host, grant)
+                    if attached is not None:
+                        with proxy.lock:
+                            proxy.clients.discard(client)
+                        if attached == 'full':
+                            self.respond(503, {})
+                            return
+                        client = attached
         transport = None
         try:
             if client.pane is None:
@@ -1020,8 +1469,13 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             self.close_connection = True
             self.connection.settimeout(None)
-            transport = client.transport = Transport(self.connection)
-            if client.closed:
+            transport = Transport(self.connection)
+            with client.lock:
+                client.transport = transport
+                dead = (client.closed or getattr(client, '_aborted', False)
+                        or getattr(client, 'disconnect_requested', False)
+                        or (client.conn is not None and getattr(client.conn, 'closed', False)))
+            if dead:
                 raise browser.BrowserError('That connection has ended.')
             for raw in websocket_messages(self.rfile, transport.send):
                 try:
@@ -1072,9 +1526,12 @@ class Handler(BaseHTTPRequestHandler):
                 access = proxy.signed_access
                 if access is None:
                     raise ValueError('Signed browser access is unavailable.')
-                self.respond(200, access.ask(body.get('text'), pane, body.get('minutes', 15), body.get('url'),
-                                            verified=True,
-                                            **({'browser': body['browser']} if 'browser' in body else {})))
+                result = access.ask(body.get('text'), pane, body.get('minutes', 15), body.get('url'),
+                                    verified=True,
+                                    **({'browser': body['browser']} if 'browser' in body else {}))
+                if isinstance(result, dict) and result.get('ok') and result.get('mcp', True) is not False:
+                    proxy.disconnect_mcp_pane(pane)
+                self.respond(200, result)
             else:
                 self.respond(200, proxy.ask(body.get('text'), pane))
         except (ValueError, UnicodeError) as exc:
@@ -1084,13 +1541,52 @@ class Handler(BaseHTTPRequestHandler):
 PROXY = None
 
 
-def start(notifier, agent_finder=lambda pane: 'agent', identity_finder=lambda pane: None):
+def _tmux_quote(arg):
+    """Quote one argument for tmux's config parser (source-file -), preserving literal characters."""
+    if arg == ';':
+        return arg
+    return "'" + arg.replace("'", "'\\''").replace('\n', "'\\n'") + "'"
+
+
+def new_session_script(name, cwd, fmt, *, env_values, command=()):
+    """Build a tmux new-session line for `source-file -` so -e token values stay off argv."""
+    parts = ['new-session', '-d', '-s', name, '-c', os.fspath(cwd)]
+    for key, value in env_values.items():
+        parts.extend(['-e', f'{key}={value}'])
+    parts.extend(['-P', '-F', fmt, *(os.fspath(part) for part in command)])
+    return ' '.join(_tmux_quote(part) for part in parts) + '\n'
+
+
+def active_proxy():
+    """Return the active owning Proxy, or None when no proxy is running."""
+    proxy = PROXY
+    if proxy is None or proxy.owner is False or proxy.stopped:
+        return None
+    return proxy
+
+
+def live_env():
+    """Return {PLAYWRIGHT_MCP_CDP_ENDPOINT, TETHER_CDP_URL} for the active proxy, or {}."""
+    proxy = active_proxy()
+    return proxy.live_env() if proxy is not None else {}
+
+
+def sync_session(target, run=None, mark=True):
+    """Mark and sync one Tether tmux session ($N or %N) when a browser proxy is active."""
+    proxy = active_proxy()
+    if proxy is not None:
+        proxy.sync_session(target, run=run, mark=mark)
+
+
+def start(notifier, agent_finder=lambda pane: 'agent', identity_finder=lambda pane: None,
+          chat_finder=lambda identity: None):
     global PROXY
     import signed_access
     import mac_browser
     PROXY = Proxy(notifier=notifier).start(shutdown_hooks=True)
     options = dict(notifier=notifier, agent_finder=agent_finder, identity_finder=identity_finder,
-                   auto=signed_access.agents_allowed)
+                   chat_finder=chat_finder, auto=signed_access.agents_allowed)
     PROXY.signed_access = mac_browser.RoutedAccess(
         signed_access.Access(**options), mac_browser.MacAccess(mac_browser.BROKER, **options))
+    PROXY.signed_access.set_on_grant_started(PROXY.disconnect_mcp_pane)
     return PROXY

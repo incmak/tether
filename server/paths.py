@@ -46,6 +46,8 @@ def _find_tmux():
 HOME = Path(os.environ.get('MOBILE_TMUX_HOME') or Path.home())
 CACHE = Path(os.environ.get('MOBILE_TMUX_CACHE') or HOME / '.cache/mobile-tmux')
 SUBAGENTS_INDEX = Path(os.environ.get('TETHER_SUBAGENTS_INDEX') or CACHE / 'subagents-index.sqlite3')
+# Small copies of pictures (file_thumbs.py). Files never opens this folder, so it has no override: one could close a shared folder.
+FILE_THUMBS = CACHE / 'file-thumbs'
 PARSERS = Path(os.environ.get('TETHER_PARSERS') or CACHE / 'parsers')
 TETHER = Path(os.environ.get('TETHER_HOME') or HOME / '.tether')  # session projects (projects.py)
 SHARE = Path(os.environ.get('TETHER_SHARE') or TETHER / 'share')
@@ -54,6 +56,7 @@ CONFIG = Path(os.environ.get('MOBILE_TMUX_CONFIG') or HOME / '.config/mobile-tmu
 CALLS_CONFIG = CONFIG / 'calls' / 'briskbot.json'
 ATTENTION = Path(os.environ.get('TETHER_ATTENTION') or CACHE / 'attention.json')  # Attention mode asks (attention.py)
 ASK_RESERVATIONS = Path(os.environ.get('TETHER_ASK_RESERVATIONS') or CONFIG / 'ask-reservations.json')
+ENTERED_SENDS = Path(os.environ.get('TETHER_ENTERED_SENDS') or CONFIG / 'entered-sends.json')
 URGENT_CALLS = Path(os.environ.get('TETHER_URGENT_CALLS') or CACHE / 'urgent-calls.json')  # urgent call planner (urgent_call.py)
 URGENT_CALL_SETTINGS = Path(os.environ.get('TETHER_URGENT_CALL_SETTINGS') or CACHE / 'urgent-call-settings.json')
 CALL_PIN = Path(os.environ.get('TETHER_CALL_PIN') or CACHE / 'call-pin.json')

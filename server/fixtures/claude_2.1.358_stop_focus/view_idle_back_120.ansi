@@ -1,0 +1,40 @@
+ [38;5;174m▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code [0m[38;5;248mv2.1.358[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀  [38;5;248mHaiku 5.5 with medium effort · Claude Ultra[39m
+ [38;5;174m▝▝   ▝▝   [38;5;248m/workspace/probe-repo[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mUse the Agent tool once, subagent_type general-purpose, run_in_background true, description "Probe agent", prompt: [39m
+  [38;5;231mUse Bash once in the foreground with the command python3 -c "import time; time.sleep(150)" and then reply done.   [39m
+  [38;5;231mThen reply with the word started and end your turn.[39m
+
+[38;5;114m[49m● [1m[39mAgent[0m(Probe agent)
+  [38;5;248m⎿  [39mBackgrounded agent [38;5;248m(↓ to manage · ctrl+o to expand)[39m
+
+[38;5;231m● [39mstarted
+
+  Waiting on: the probe agent (background, sleeps 150s then replies done). I'll report when it completes.
+
+[38;5;248m✻ Waiting for [1m1 [0m[38;5;248mbackground agent to finish[39m
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ [2mcheck on the probe agent[0m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [38;5;248mHaiku 5.5 | ctx 9% (34k/1000k) | 7d 44% | empty | main[39m
+  [38;5;248m↑/↓ to select[39m
+
+[38;5;153m❯ [1m● main[0m
+  [38;5;248m◯ general-purpose  Probe agent[39m                                                                  [38;5;248m12s · ↓ 21.7k tokens[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+

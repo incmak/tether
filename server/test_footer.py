@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import choice_state
 import footer
 import terminal_input
 import server
@@ -564,6 +565,29 @@ class ModeTests(unittest.TestCase):
                         self.assertTrue(result['mode_row'].startswith(result['mode']))
                         self.assertNotIn('mode_problem', result)
 
+    def test_claude_353_mode_screens_and_cycle(self):
+        # B1556: "? for shortcuts", "/plan to plan first" and a part cut to a bare "…" refused every mode switch.
+        fixtures = Path(__file__).parent / 'fixtures'
+        for version, width in ((v, w) for v in ('2.1.353', '2.1.354', '2.1.355', '2.1.356', '2.1.357', '2.1.358') for w in (120, 47)):
+            cycle = [footer.mode_screen((fixtures / f'claude_{version}_modes/{mode}_{width}.ansi').read_text())
+                     for mode in ('default', 'accept', 'plan', 'auto')]
+            for start, target, presses in ((0, 'auto', 3), (1, 'default', 3), (3, 'default', 1)):
+                with self.subTest(version=version, width=width, start=start, target=target):
+                    self.assertEqual(self.run_cycle(cycle, start, target), ({'mode': target}, presses))
+        hint = footer.mode_screen((fixtures / 'claude_2.1.353_modes/auto_plan_hint_120.ansi').read_text())
+        self.assertIn('/plan to plan first', hint['mode_row'])
+        press = Mock()
+        self.assertEqual(footer.set_mode(lambda: hint, press, 'auto'), {'mode': 'auto'})
+        press.assert_not_called()
+        # 2.1.357 cuts the hint 3 columns before the pane edge, which refused every mode switch at 49 to 70 columns.
+        for width, cut in ((60, '/plan to plan f…'), (70, '/plan to p…')):
+            with self.subTest(width=width):
+                hint = footer.mode_screen((fixtures / f'claude_2.1.358_modes/auto_plan_hint_{width}.ansi').read_text())
+                self.assertTrue(hint.get('mode_row', '').endswith(cut), hint.get('mode_problem'))
+        # An effort change shows "◐ medium · /effort" at the right end of the row for some seconds.
+        noticed = footer.mode_screen((fixtures / 'claude_2.1.358_modes/auto_effort_notice_120.ansi').read_text())
+        self.assertEqual((noticed['mode'], noticed.get('mode_problem')), ('⏵⏵ auto mode on', None))
+
     def test_manual_mode_label_is_exact_after_parsing(self):
         for suffix in (' · esc to interrupt', ' · ← for agents'):
             with self.subTest(suffix=suffix):
@@ -585,17 +609,17 @@ class ModeTests(unittest.TestCase):
         cases = (
             (screen('❯', below='  ⏸ foo mode on'), None,
              "Unknown permission mode '⏸ foo mode on'. A newer Claude Code version may have changed it; "
-             'Tether checked the modes on 2.1.337. Use the terminal view.'),
+             'Tether checked the modes on 2.1.358. Use the terminal view.'),
             (screen('❯', below='  ⏸ foo mode on'), '2.1.340',
              "Unknown permission mode '⏸ foo mode on'. Claude Code 2.1.340 may have changed it; "
-             'Tether checked the modes on 2.1.337. Use the terminal view.'),
-            (screen('❯', below='  ⏸ foo mode on'), '2.1.337',
-             "Unknown permission mode '⏸ foo mode on'. Tether does not know this label on Claude Code 2.1.337. "
+             'Tether checked the modes on 2.1.358. Use the terminal view.'),
+            (screen('❯', below='  ⏸ foo mode on'), '2.1.358',
+             "Unknown permission mode '⏸ foo mode on'. Tether does not know this label on Claude Code 2.1.358. "
              'Use the terminal view.'),
             ('No input box', '2.1.340', 'Cannot read the permission mode. Claude Code 2.1.340 may have changed it; '
-             'Tether checked the modes on 2.1.337. Widen the pane or use the terminal view.'),
+             'Tether checked the modes on 2.1.358. Widen the pane or use the terminal view.'),
             ('No input box', None, 'Cannot read the permission mode. A newer Claude Code version may have changed it; '
-             'Tether checked the modes on 2.1.337. Widen the pane or use the terminal view.'),
+             'Tether checked the modes on 2.1.358. Widen the pane or use the terminal view.'),
         )
         for frame, version, message in cases:
             with self.subTest(frame=frame, version=version):
@@ -659,8 +683,8 @@ class ModeTests(unittest.TestCase):
             footer.set_mode(lambda: footer.mode_screen(frame), Mock(), 'auto', version='2.1.337')
 
     def test_set_mode_checks_the_mode_row_as_shown(self):
-        # Review of f7537359: a hint inside a later part, a cut part away from the pane edge, the bypass label
-        # (no screen capture), and a draft that quotes mode rows.
+        # Review of f7537359: a hint inside a later part, a cut part away from the pane edge, the bypass label,
+        # and a draft that quotes mode rows.
         manual = (MODE_SCREENS / 'idle_manual_120col.txt').read_text()
         refused = (
             (manual.replace('⏸ manual mode on', '⏸ manual mode on · esc (shift+tab to cycle) to interrupt'),
@@ -721,7 +745,7 @@ class ModeTests(unittest.TestCase):
              '^Tether cannot verify the Claude input box.'),
             (manual.replace('⏸ manual mode on', 'Manual permissions active'),
              '^Cannot read the permission mode. Claude Code 2.1.340 may have changed it; Tether checked the modes on '
-             '2.1.337.'),
+             '2.1.358.'),
         )
         for frame, message in refused:
             self.assertNotEqual(frame, manual)
@@ -750,6 +774,20 @@ class ModeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '^Unknown mode.'):
                     footer.set_mode(lambda: footer.mode_screen(manual), press, target)
                 press.assert_not_called()
+
+    def test_mode_switch_refuses_the_modes_only_stop_reads(self):
+        # B1698: Stop needs the verified row in bypass permissions and don't ask mode. The switch still presses no key.
+        folder = MODE_SCREENS.with_name('claude_2.1.358_reply_text')
+        for name, label in (('bypass_text_120', '⏵⏵ bypass permissions on'), ('bypass_ended_60', '⏵⏵ bypass permissions on'),
+                            ('dontask_text_120', "⏵⏵ don't ask on"), ('dontask_quote_120', "⏵⏵ don't ask on")):
+            result = footer.mode_screen((folder / f'{name}.ansi').read_text())
+            self.assertTrue(result['mode_row'].startswith(label))
+            for target in ('default', 'accept', 'plan', 'auto'):
+                with self.subTest(name=name, target=target):
+                    press = Mock()
+                    with self.assertRaisesRegex(RuntimeError, f"^Unknown permission mode .{label}"):
+                        footer.set_mode(lambda: result, press, target, sleep=lambda _: None)
+                    press.assert_not_called()
 
     def test_unindented_row_in_the_box_never_presses(self):
         # Review of 3a4cf20d, at both captured widths: the box holds only draft rows (empty or indented two spaces).
@@ -781,10 +819,10 @@ class ModeTests(unittest.TestCase):
     def test_cut_last_part_only_at_the_pane_edge(self):
         manual = (MODE_SCREENS / 'idle_manual_60col.txt').read_text()
         for cut in ('← for …', '↓ to r…', 'enter to view tas…', 'esc to interrupt …', '1 shell, 1 mon…',
-                    'esc to interrupt · ← for …'):
+                    'esc to interrupt · ← for …', '…', '? for shortcuts · …'):
             row = '  ⏸ manual mode on · ' + cut
             width = footer.terminal_columns(row)
-            for pane, accepted in ((width, True), (width + 1, True), (width + 2, True), (width + 3, False),
+            for pane, accepted in ((width, True), (width + 1, True), (width + 3, True), (width + 4, False),
                                    (width + 20, False)):
                 frame = manual.replace('  ⏸ manual mode on', row).replace('─' * 60, '─' * pane)
                 with self.subTest(cut=cut, pane=pane):
@@ -796,16 +834,164 @@ class ModeTests(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, '^Unknown text after the permission mode'):
                             footer.set_mode(lambda: footer.mode_screen(frame), press, 'default')
                     press.assert_not_called()
-        for part in ('…', '1 shell extra…', 'e x…', '⧉ 3 lines selected', 'esc to'):
+        for part in (' …', 'x…', '1 shell extra…', 'e x…', '⧉ 3 lines selected', 'esc to'):
             with self.subTest(part=part):
                 self.assertFalse(footer.known_mode_suffix(part, True))
-        self.assertFalse(footer.known_mode_suffix('← for …', False))
+        for part in ('← for …', '…'):
+            self.assertFalse(footer.known_mode_suffix(part, False))
+
+    def test_background_tasks_label_whole_and_cut(self):
+        folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.358_background_tasks'
+        captures = sorted(folder.glob('*.ansi'))
+        self.assertEqual(len(captures), 14)
+        for file in captures:
+            with self.subTest(capture=file.stem):
+                press = Mock()
+                self.assertEqual(footer.set_mode(lambda: footer.mode_screen(file.read_text()), press, 'default'),
+                                 {'mode': 'default'})
+                press.assert_not_called()
+        # Claude cuts the label with no "…" only when the whole label does not fit the pane.
+        manual = (MODE_SCREENS / 'idle_manual_60col.txt').read_text()
+        for part in ('2', '2 back', '2 background', '2 background task'):
+            row = '  ⏸ manual mode on · ' + part
+            full = footer.terminal_columns('  ⏸ manual mode on · 2 background tasks')
+            for pane, accepted in ((full + 1, True), (full + 2, False), (full + 20, False)):
+                frame = manual.replace('  ⏸ manual mode on', row).replace('─' * 60, '─' * pane)
+                with self.subTest(part=part, pane=pane):
+                    self.assertEqual('mode_row' in footer.mode_screen(frame), accepted)
+        for row, pane in (('  ⏸ manual mode on · 2 backgrounds', 44), ('  ⏸ manual mode on · 2 ·', 26),
+                          ('  ⏸ manual mode on · 1 shell ·', 60), ('  ⏸ manual mode on · 1 background task', 60),
+                          ('  ⏸ manual mode on · 1', 32), ('  ⏸ manual mode on · 0', 28),  # "1 monitor" fits 32 columns
+                          ('  ⏸ manual mode on · 2 background', 30)):  # wider than the pane
+            frame = manual.replace('  ⏸ manual mode on', row).replace('─' * 60, '─' * pane)
+            with self.subTest(row=row, pane=pane):
+                self.assertNotIn('mode_row', footer.mode_screen(frame))
+
+    def test_known_notices_do_not_block_the_mode_switch(self):
+        """B1701: real rows under the mode row that take no key, and counts that Claude cuts with no "…"."""
+        folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.358_mode_notices'
+        captures = sorted(folder.glob('*.ansi'))
+        self.assertEqual(len(captures), 10)
+        for file in captures:
+            text = file.read_text()
+            with self.subTest(capture=file.stem):
+                press = Mock()
+                if file.stem.startswith('shell_'):  # shell mode shows no permission mode
+                    with self.assertRaisesRegex(RuntimeError, '^Cannot read the permission mode'):
+                        footer.set_mode(lambda: footer.mode_screen(text), press, 'accept')
+                else:
+                    self.assertEqual(footer.set_mode(lambda: footer.mode_screen(text), press, 'default'),
+                                     {'mode': 'default'})
+                press.assert_not_called()
+        manual = (MODE_SCREENS / 'idle_manual_60col.txt').read_text().rstrip('\n')
+        for row in ('  tmux focus-events off ·…', "  You've used 82% of your weekly limit ·…", "  You've used 82% of your…"):
+            with self.subTest(row=row):
+                self.assertNotIn('mode_problem', footer.mode_screen(manual + '\n' + row))
+        for row in ("  You've used 82% of your files", "  You've used all of your weekly limit", '  tmux focus-events on',
+                    "  Tip: You've used 82% of your weekly limit", '  ◐ medium', '  ctrl+y to paste deleted text now'):
+            with self.subTest(row=row):
+                self.assertRegex(footer.mode_screen(manual + '\n' + row)['mode_problem'], '^Unknown row under')
+
+    def test_agent_count_row_does_not_block_the_mode_switch(self):
+        """B1727: with more than 5 agents, Claude counts the rest in a row under them."""
+        folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.358_more_agents'
+        for name, mode in (('idle_manual_120', 'default'), ('idle_accept_120', 'accept'), ('idle_plan_60', 'plan')):
+            text = (folder / f'{name}.ansi').read_text()
+            with self.subTest(capture=name):
+                press = Mock()
+                self.assertEqual(footer.set_mode(lambda: footer.mode_screen(text), press, mode), {'mode': mode})
+                press.assert_not_called()
+                parsed = footer.parse(text)
+                self.assertEqual(len(parsed['agents']), 6)
+                self.assertNotIn('↓ 2 more', [parsed['status'], *parsed['notices']])
+        for name in ('focus_main_120', 'focus_scrolled_120', 'focus_scrolled_60'):  # the agent list has the keys
+            text = (folder / f'{name}.ansi').read_text()
+            with self.subTest(capture=name):
+                press = Mock()
+                with self.assertRaisesRegex(RuntimeError, '^Cannot read the permission mode'):
+                    footer.set_mode(lambda: footer.mode_screen(text), press, 'accept')
+                press.assert_not_called()
+        manual = (MODE_SCREENS / 'idle_manual_60col.txt').read_text().rstrip('\n')
+        agents = '\n  ● main\n  ◯ general-purpose  Probe agent 1    15s · ↓ 30.8k tokens'
+        self.assertNotIn('mode_problem', footer.mode_screen(manual + agents + '\n  ↓ 2 more'))
+        for under in ('\n  ↓ 2 more', agents + '\n  ↓ 2 more\n  ↓ 2 more', '\n  ↓ 2 more' + agents,
+                      agents + '\n ↓ 2 more', agents + '\n  ↓ 0 more', agents + '\n  ↓ 2 more files'):
+            with self.subTest(under=under):
+                self.assertRegex(footer.mode_screen(manual + under)['mode_problem'], '^Unknown row under')
+
+    def test_counts_cut_without_ellipsis(self):
+        manual = (MODE_SCREENS / 'idle_manual_60col.txt').read_text()
+        for part, room, accepted in (
+                ('1 shell, 1 monito', 2, True), ('1 shell, 1', 6, True), ('1 shell,', 4, True), ('1', 5, True),
+                ('1 shell, 1 monito', 3, False), ('1 shell, 1', 20, False), ('1 shell,', 10, False),  # the rest fits
+                ('1 shell, 1 mango', 0, False), ('1 shel, 1', 2, False), (', 1', 2, False), ('1 shell, 0', 2, False),
+                ('1 shell, 1 background', 0, False), ('1 shell, 2', 11, False), ('1 shell, 2 back', 2, False), ('1 background task', 0, False), ('1,', 0, False)):
+            row = '  ⏸ manual mode on · ' + part
+            frame = manual.replace('  ⏸ manual mode on', row).replace('─' * 60, '─' * (footer.terminal_columns(row) + room))
+            with self.subTest(part=part, room=room):
+                self.assertEqual('mode_row' in footer.mode_screen(frame), accepted)
+
+    def test_mode_switch_refuses_in_an_agent_view(self):
+        """B1704, B1707: the label is known now, so only the view itself can refuse these."""
+        folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stop_focus'
+        for name in ('view_pill_120', 'view_pill_48', 'view_pill_box_120', 'view_pill_box_48', 'view_box_48'):
+            with self.subTest(name=name):
+                frame = (folder / (name + '.ansi')).read_text()
+                self.assertEqual(footer.mode_screen(frame)['mode_problem'], footer.AGENT_VIEW)
+                press = Mock()
+                with self.assertRaisesRegex(RuntimeError, '^' + re.escape(footer.AGENT_VIEW) + '$'):
+                    footer.set_mode(lambda: footer.mode_screen(frame), press, 'plan', version='2.1.358')
+                press.assert_not_called()
+
+    def test_mode_screen_reads_the_row_beside_a_stashed_draft(self):
+        """B1731: each shape of the "draft stashed" label."""
+        folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash'
+        files = sorted(folder.glob('*.ansi'))
+        self.assertGreaterEqual(len(files), 8)
+        for file in files:
+            with self.subTest(file=file.name):
+                result = footer.mode_screen(file.read_text())
+                self.assertNotIn('mode_problem', result)
+                self.assertIn(footer.mode_key(result['mode']), ('default', 'accept'))
+                self.assertFalse(any('draft ' in notice for notice in result['notices']))
+
+    def test_mode_screen_reads_a_cut_or_close_notice_before_the_draft_label(self):
+        """B1731 r1: rows that the reviewer read on Claude 2.1.358, put into a real capture of each width."""
+        folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash'
+        row = '  ⏸ manual mode on · ? for shortcuts · ← for agents'
+        wide = (folder / 'effort-row-120.ansi').read_text()
+        narrow = (folder / 'effort-own-row-50.ansi').read_text()
+        frames = []
+        for notice in ('◐ medium · /effort', '● high · /effort', '○ low · /effort'):
+            for gap in (' ', '  '):
+                lines = wide.rstrip('\n').split('\n')
+                shown = f'{row}{gap}{notice} · draft stashed'
+                lines[-1] = shown
+                frames.append((notice + gap + '|', '\n'.join(lines)))
+        for cut in ('◐ medium · /effo…', '◐ medium · /ef…', '◐ medium …', '◐ med…', '◐…', '○…', '● high · /effo…', 'tmu…',
+                    'ctrl+g to edit in Vi…', '…'):
+            lines = narrow.rstrip('\n').split('\n')
+            lines[-1] = f'    {cut} · draft stashed'
+            frames.append((cut, '\n'.join(lines)))
+        for name, frame in frames:
+            with self.subTest(name=name):
+                result = footer.mode_screen(frame)
+                self.assertNotIn('mode_problem', result)
+                self.assertEqual(footer.mode_key(result['mode']), 'default')
+                self.assertIn('mode_row', result)
+        for other in ('  tmux focus-events on… · draft stashed', '  tmux something else… · draft stashed',
+                      '  anything… · draft stashed', '  Esc… · draft stashed', '  ctrl+g_bad… · draft stashed',
+                      '  ⏸ manual mode on · unknown… · draft stashed'):
+            with self.subTest(other=other):  # only the label may go: the unknown text stays, and is refused
+                self.assertIn('…', terminal_input.CLAUDE_FOOTER_NOTICE.sub('', other))
 
     def test_mode_screen_accepts_every_captured_footer(self):
         fixtures = Path(__file__).parent / 'fixtures'
         checked = 0
         for file in sorted(fixtures.rglob('*')):
             if file.suffix not in ('.ansi', '.txt') or not file.parent.name.startswith('claude'):
+                continue
+            if file.parent.name == 'claude_2.1.358_stash_refused':  # B1771: under 20 columns the footer wraps
                 continue
             text = file.read_text(errors='replace')
             result = footer.mode_screen(text)
@@ -816,7 +1002,12 @@ class ModeTests(unittest.TestCase):
                 # The mode switch trusts the shared input box check: a box it refuses (such as 2.1.325's usage limit
                 # countdown with 'Esc to cancel' under the box) is refused here too.
                 with self.subTest(file=file.relative_to(fixtures)):
-                    self.assertEqual('mode_problem' in result, not box)
+                    if choice_state.claude_question_open(text):  # the box shows, but the dialog has the keys (B1407)
+                        self.assertEqual(result.get('mode_problem'), footer.QUESTION_OPEN)
+                    elif terminal_input.claude_footer_focus(text) == 'agent view':
+                        self.assertIn('mode_problem', result)  # the keys go to a background agent's own chat (B1704)
+                    else:
+                        self.assertEqual('mode_problem' in result, not box)
         self.assertGreaterEqual(checked, 60)
 
     def test_mode_screen_rows_around_the_mode_row(self):

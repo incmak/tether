@@ -122,7 +122,7 @@ export function AntigravityProviderSwitch({ api, refresh = 0 }: { api: Api; refr
           : 'New Antigravity tabs use your Google sign-in. Running tabs keep their credential.'}</p>
         {data.launch_mode && <p className="hint agy-launch-mode">{data.launch_mode === 'auto'
           ? 'New Antigravity tabs start in Auto mode.'
-          : 'New Antigravity tabs start in Default mode (terminal sandbox unavailable).'}</p>}
+          : `New Antigravity tabs start in Default mode (${data.sandbox_reason || 'terminal sandbox unavailable'}).`}</p>}
       </fieldset>
       {data.key_set && <div className="agy-key-saved">
         <p className="hint" role="status">A key is saved on this server.</p>

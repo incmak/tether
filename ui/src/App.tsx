@@ -8,6 +8,8 @@ import { ApiError, canFork, errorText, normalizeSessionBridges, request, request
 import { takeBootSessions } from './boot'
 import type { Api, Pane, PastChat, SessionsData } from './api'
 import { AutoResumeNotice } from './AutoResumeNotice'
+import { ReleaseNotesDialog, UpdateReadyBanner } from './ReleaseNotes'
+import { bareVersion, displayVersion, fetchReleaseNotes, findRelease, parseReleaseMarkdown, type ReleaseEntry } from './releaseNotes'
 import { anchorOf, useModal, usePolling } from './hooks'
 import { startTrial } from './lookTrial'
 import { TrialBar } from './TrialBar'
@@ -16,7 +18,7 @@ import type { PaneSource } from './slotDrop'
 import { goBack, goForward, reloadPage, setLocalNav, setPlace, setPlaceHandler, setSearchOpener, setViewOpener, useBackStep, useNavAvailability, type Place as NavPlace } from './backNav'
 import { createWorkspaceHistory, fitSnap, type Snap } from './paneHistory'
 import { BACK_KEY, FORWARD_KEY, isNavKey } from './navKeys'
-import { RECENT_MODES, recentModeChoice, usePrefs } from './prefs'
+import { RECENT_MODES, layoutFromSync, recentModeChoice, usePrefs } from './prefs'
 import { chatCache } from './chatCache'
 import { chatDraftKey, editDraft, mergeDraftText, restoreDraft } from './chatDrafts'
 import type { DraftEdit } from './chatDrafts'
@@ -117,6 +119,7 @@ import { useActivityPing } from './activityPing'
 import { useUsageLog } from './uiUsage'
 import { useQuickCreate } from './QuickToast'
 import { waitingIndex } from './waitingOn'
+import { clearFactoryHash, isFactoryHash, onFactoryHashChange } from './factoryUrl'
 
 const TABLET_WIDTH = '(min-width: 1024px)'
 const TABLET_NARROW = '(min-width: 744px) and (min-height: 600px) and (pointer: coarse)'
@@ -300,7 +303,22 @@ function App() {
   // The Agents page (Active and Unread tabs). Tether's summary notification opens it with /chat/?go=agents.
   // 'message' opens it on the "Message sessions" box (sidebar button, command menu).
   const [agentsPage, setAgentsPage] = useState<false | 'list' | 'message'>(false)
-  const [factory, setFactory] = useState(false)
+  const [factory, setFactory] = useState(() => isFactoryHash(location.hash))
+  const closingFactory = useRef(false)
+  const closingFactoryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const closeFactory = useCallback(() => {
+    closingFactory.current = true
+    if (closingFactoryTimer.current) clearTimeout(closingFactoryTimer.current)
+    clearFactoryHash()
+    setFactory(false)
+    closingFactoryTimer.current = setTimeout(() => { closingFactory.current = false }, 250)
+  }, [])
+  useEffect(() => () => { if (closingFactoryTimer.current) clearTimeout(closingFactoryTimer.current) }, [])
+  useEffect(() => onFactoryHashChange(() => {
+    if (closingFactory.current) { clearFactoryHash(); return }
+    setDrawer(false)
+    setFactory(true)
+  }), [])
   const [cleanup, setCleanup] = useState(false)  // the clean-up sheet, from its weekly notification (/chat/?go=cleanup)
   // The work page (WorkBoard.tsx): the sidebar, the command menu and /chat/?go=board open it.
   const [workSheet, setWorkSheet] = useState<false | WorkView>(false)
@@ -342,6 +360,40 @@ function App() {
   const recoverDraft = useCallback((key: string, previous: string) => update(current => ({ drafts: restoreDraft(current.drafts, key, previous) })), [update])
   // An installed app on Android resumes instead of reloading. When it comes back to the front, check for a newer build.
   const [updated, setUpdated] = useState(false)
+  const [updateDismissed, setUpdateDismissed] = useState(false)
+  const [updateVersion, setUpdateVersion] = useState('')
+  const [updateRelease, setUpdateRelease] = useState<ReleaseEntry | null>(null)
+  const [updateReleaseLoading, setUpdateReleaseLoading] = useState(false)
+  const [releaseNotesOpen, setReleaseNotesOpen] = useState(false)
+  const latestAssetRef = useRef<string | null>(null)
+  const bootVersionRef = useRef<string | null>(null)
+  useEffect(() => {
+    void request<{ current?: string }>('update').then(info => {
+      if (info?.current && !bootVersionRef.current) bootVersionRef.current = bareVersion(info.current)
+    }, () => {})
+  }, [])
+  const loadUpdateRelease = useCallback(() => {
+    setUpdateReleaseLoading(true)
+    void Promise.all([
+      request<{ current?: string; latest?: string | null; url?: string; notes?: string }>('update').catch(() => null),
+      fetchReleaseNotes(),
+    ]).then(([info, manifest]) => {
+      const serverVersion = bareVersion(info?.current)
+      const changedVersion = Boolean(serverVersion && bootVersionRef.current && serverVersion !== bootVersionRef.current)
+      const matched = serverVersion ? findRelease(manifest, serverVersion) : null
+      setUpdateVersion(changedVersion ? displayVersion(serverVersion) : '')
+      if (matched) {
+        setUpdateRelease(matched)
+      } else if (serverVersion) {
+        const fallbackUrl = info?.latest && bareVersion(info.latest) === serverVersion ? info.url : `https://github.com/incmak/tether/releases/tag/v${serverVersion}`
+        const fallbackNotes = info?.latest && bareVersion(info.latest) === serverVersion ? (info.notes ?? '') : ''
+        setUpdateRelease(parseReleaseMarkdown(serverVersion, fallbackNotes, fallbackUrl))
+      } else {
+        setUpdateRelease(null)
+      }
+      setUpdateReleaseLoading(false)
+    })
+  }, [])
   useEffect(() => {
     const current = document.querySelector<HTMLScriptElement>('script[type="module"][src*="/assets/"]')?.getAttribute('src')
     if (!current) return
@@ -349,13 +401,20 @@ function App() {
       if (document.visibilityState !== 'visible') return
       fetch('/chat/', { cache: 'no-store' }).then(response => response.text()).then(html => {
         const latest = /src="([^"]*\/assets\/index-[^"]+\.js)"/.exec(html)?.[1]
-        if (latest && latest !== current) setUpdated(true)
+        if (latest && latest !== current) {
+          if (latestAssetRef.current !== latest) {
+            latestAssetRef.current = latest
+            setUpdateDismissed(false)
+            loadUpdateRelease()
+          }
+          setUpdated(true)
+        }
       }, () => {})
     }
     document.addEventListener('visibilitychange', check)
     const timer = setInterval(check, 300000)
     return () => { document.removeEventListener('visibilitychange', check); clearInterval(timer) }
-  }, [])
+  }, [loadUpdateRelease])
   // A sleeping tab shows as its agent, asleep (sleep.ts).
   const panes = useMemo(() => (data?.sessions ?? []).map(asShown), [data])
   const paneThreads = useMemo(() => new Map(panes.map(item => [item.id, item.thread ?? null])), [panes])
@@ -476,6 +535,8 @@ function App() {
   const readingId = documentVisible && openId && exposedIds.includes(openId) ? openId : undefined
   const revealWorkspace = useCallback(() => setScreen('chats'), [])
   const [filesTarget, setFilesTarget] = useState<FilesTarget | null>(null)
+  // The same for the File manager panel beside a chat.
+  const [panelTarget, setPanelTarget] = useState<FilesTarget | null>(null)
   const files = wide && screen === 'files'
   const phoneFiles = !wide && screen === 'files'
   const share = screen === 'share'
@@ -490,7 +551,10 @@ function App() {
   const prefetched = useRef(false)
   useEffect(() => { if (loaded && !prefetched.current) { prefetched.current = true; prefetchPanels(wide) } }, [loaded, wide])
   useEffect(() => {
-    const open = (event: Event) => { const { path, select } = (event as CustomEvent<Partial<FilesTarget>>).detail ?? {}; if (!path) return; setFilesTarget({ path, select }); setScreen('files') }
+    const open = (event: Event) => { const { path, select } = (event as CustomEvent<Partial<FilesTarget>>).detail ?? {}; if (!path) return
+      // An open File manager panel takes it, so the chat stays in view.
+      if (document.querySelector('.panel-column .explorer')?.getClientRects().length) { setPanelTarget({ path, select }); return }
+      setFilesTarget({ path, select }); setScreen('files') }
     window.addEventListener('tether:open-files', open)
     return () => window.removeEventListener('tether:open-files', open)
   }, [])
@@ -617,16 +681,19 @@ function App() {
     guests: desk.guests?.filter(id => view.slots.includes(id)), cols: desk.cols, row: desk.row, panels: desk.panels,
   } : null
   const shownKey = shownSnap ? JSON.stringify(shownSnap) : ''
+  const seenLayout = useRef(prefs.layout)
   useEffect(() => {
     // Only the focused pane's mode request can delay recording its history.
     if (!historyScreen || (requestMode && requestMode !== appliedMode.current && targetsPane(requestMode, pane?.id))) return
     const snap: Snap | null = shownKey ? JSON.parse(shownKey) : null
-    const write = workspaceHistory.observe(snap ? { desk: snap.desk, screen: historyScreen, snap } : null)
+    const synced = seenLayout.current !== prefs.layout && layoutFromSync(prefs.layout)
+    seenLayout.current = prefs.layout
+    const write = workspaceHistory.observe(snap ? { desk: snap.desk, screen: historyScreen, snap } : null, synced)
     const last = previousPlace.current
     // Off the desktop workspace: a focus move between two windows that show is not an entry.
     const focusOnly = last.screen === historyScreen && last.pane !== pane?.id && !!last.pane && !!pane?.id && last.slots.includes(last.pane) && last.slots.includes(pane.id)
     setPlace({ pane: pane?.id, screen: historyScreen, snap: snap ?? undefined }, write ?? { push: !focusOnly }, write?.at)
-  }, [pane, historyScreen, requestMode, shownKey])
+  }, [pane, historyScreen, requestMode, shownKey, prefs.layout])
   useEffect(() => { if (historyScreen) previousPlace.current = { pane: pane?.id, screen: historyScreen, slots: view?.slots ?? [] } })
   // Show a stored layout (Back or Forward, or a saved layout). Closed tabs drop out; with none open, nothing changes.
   const showSnap = useRef<((snap: Snap) => Snap | null) | null>(null)
@@ -1108,6 +1175,17 @@ function App() {
     setPanels(current => ({ cols: addPanel(panelCols(current), { id: newPanelId(), kind: 'terminal', folder, fresh: true }) }))
     chooseScreen('chats')
   }
+  // Files explorer → "Beside chat": the same folder in the File manager panel.
+  const filesBeside = (folder: string) => {
+    if (!view || !pane) return setNotice('Open a chat first. The file manager opens in the panel beside it.')
+    if (hasPanel(panelCols(desk), 'explorer')) setPanelTarget({ path: folder })
+    else {
+      const item = { id: newPanelId(), kind: 'explorer' as const, folder }
+      if (!hasPanel(addPanel(panelCols(desk), item), 'explorer')) return setNotice('The panels beside the chat are full. Close one first.')
+      setPanels(current => ({ cols: addPanel(panelCols(current), item) }))
+    }
+    chooseScreen('chats')
+  }
   // The sidebar Shells list: show a shell in a Terminal panel (once), and close the panels of shells that ended.
   const openShell = (shell: string) => {
     setPanels(current => panelCols(current).some(col => col.items.some(item => item.kind === 'terminal' && item.pane === shell)) ? {}
@@ -1341,15 +1419,17 @@ function App() {
     onOpen: openPane, onRemove: askRemoveRecent, source: paneSource,
   } : null
   const removeFromRecent = (id: string) => {
-    const list = recentTabs?.panes ?? []
-    const idx = list.findIndex(item => item.id === id)
-    const nextId = idx >= 0 ? (list[idx + 1]?.id ?? list[idx - 1]?.id) : undefined
+    // Read the chips on screen: Tab row mode has its own group, which leaves out tabs the row already shows.
+    const recentStrip = () => document.querySelector<HTMLElement>('#recent-tabs, .recent-inline:not([data-cramped="true"]) > .recent-tabs')
+    const list = [...recentStrip()?.querySelectorAll<HTMLElement>('.recent-open') ?? []].map(chip => chip.dataset.recentPane)
+    const idx = list.indexOf(id)
+    const nextId = idx >= 0 ? (list[idx + 1] ?? list[idx - 1]) : undefined
     update(current => ({
       recentTabs: removeRecent(current.recentTabs, id),
       recentDismissed: dismissRecent(current.recentDismissed, id, paneThreads),
     }))
     requestAnimationFrame(() => {
-      const stripEl = document.getElementById('recent-tabs')
+      const stripEl = recentStrip()
       const recentToggle = document.querySelector<HTMLButtonElement>('.recent-picker-toggle')
       if (stripEl) {
         const nextBtn = nextId ? stripEl.querySelector<HTMLButtonElement>(`.recent-open[data-recent-pane="${CSS.escape(nextId)}"]`) : null
@@ -1408,7 +1488,8 @@ function App() {
   const showTabletChips = tablet && !!pane && !home && !phoneFiles && !share
   const showDesktopChips = !!view && desk.count === 1 && !zoomed && !home && !files && !share
   const showStatusChips = showTabletChips || showDesktopChips
-  const showAgentControl = !home && prefs.agentBubble && sessions.some(item => item.panes.some(p => p.agent !== 'shell'))
+  // The Files screens have controls down the whole right edge, where the bubble docks.
+  const showAgentControl = !home && !files && !phoneFiles && prefs.agentBubble && sessions.some(item => item.panes.some(p => p.agent !== 'shell'))
   const agentControl = (chip = false) => showAgentControl && <AgentBubble chip={chip} sessions={sessions} seen={prefs.seen} selected={readingId}
     onOpen={openPane} onMarkRead={markRead} onPage={() => setAgentsPage('list')} source={paneSource}
     onHide={() => { update(() => ({ agentBubble: false })); setNotice(`Agents ${chip ? 'chip' : 'bubble'} hidden. Turn it on in Settings › Appearance.`) }} />
@@ -1473,7 +1554,7 @@ function App() {
       slotPanels={wide && view && !sidePanel ? { desk, setPanels } : undefined}
       onBacklogAdd={(text, from) => setBacklogAdd({ text, pane: from })} headerExtra={wide ? undefined : <OldestButton compact sort={waitSort} onDeck={() => setDeck(true)} items={waiting} sessions={sessions} selected={openId} onOpen={openPane} />}
       drafts={prefs.drafts} editDraft={setDraft} recoverDraft={recoverDraft}
-      groupHooks={groupHooks} onDropGroup={onDropGroup} askBar={ask && target.writable ? <AskChips api={api} pane={target} ask={ask} onDone={setNotice} onUpdate={() => void refresh()} /> : undefined} allPanes={panes} sidePin={sidePin} liveReplyPreview={prefs.liveReplyPreview} headerSwipe={prefs.headerSwipe} key={target.id} pane={target} session={owner} api={api} onMenu={showSessions} onUpdate={refresh} onOpenPane={slot ? (next: Pane) => openInSlot(next, slot.index) : openPane} onSessionActions={at => { if (owner) { setMenuAt(view ? at : undefined); setActionsDelete(false); setActions(owner.id) } }} onPaneActions={showPaneActions} tabPick={tabPickControls} onSplit={direction => void split(direction, target)} onFork={() => void fork(target)} onContinued={id => void openNewPane(id).catch(error => setNotice(errorText(error)))} onReorder={ids => { if (owner) reorderTabs(owner, ids) }} micOk={!prefs.voiceOff} chime={prefs.voiceSound} readAloud={prefs.readAloud} handsFree={prefs.handsFree} slot={slot} running={running} />
+      groupHooks={groupHooks} onDropGroup={onDropGroup} askBar={ask && target.writable ? <AskChips api={api} pane={target} ask={ask} onDone={setNotice} onUpdate={() => void refresh()} /> : undefined} allPanes={panes} sidePin={sidePin} liveReplyPreview={prefs.liveReplyPreview} headerSwipe={prefs.headerSwipe} key={target.id} pane={target} session={owner} api={api} onMenu={showSessions} onUpdate={refresh} onOpenPane={slot ? (next: Pane) => openInSlot(next, slot.index) : openPane} onSessionActions={at => { if (owner) { setMenuAt(view ? at : undefined); setActionsDelete(false); setActions(owner.id) } }} onPaneActions={showPaneActions} tabPick={tabPickControls} onNewTab={wide ? undefined : (from, at) => setTabTask({ pane: from, at })} onSplit={direction => void split(direction, target)} onFork={() => void fork(target)} onContinued={id => void openNewPane(id).catch(error => setNotice(errorText(error)))} onReorder={ids => { if (owner) reorderTabs(owner, ids) }} micOk={!prefs.voiceOff} chime={prefs.voiceSound} readAloud={prefs.readAloud} handsFree={prefs.handsFree} slot={slot} running={running} />
   }
   // Panel sizes and closed panels (PanelHandles.tsx), per layout on this device. Only the wide workspace uses them.
   const panelsOn = wide && !!view && !home && !files && !share
@@ -1552,6 +1633,7 @@ function App() {
   const phoneNavigation: PhoneNavigationProps | null = wide ? null : {
     screen: home ? 'home' : screen, waiting: waitingCount, onScreen: chooseScreen, onLive: openLive,
     onFriday: () => setFridayPage(true),
+    onFactory: () => setFactory(true),
     browser: pane ? {
       // An open ask goes straight to the agent's page. Otherwise the browser opens on the last tab.
       onOpen: () => { const ask = asks.find(item => item.tab); if (ask?.tab && ask.pane) watchTab(ask.tab, ask.pane); else openBrowserSheet() },
@@ -1581,7 +1663,7 @@ function App() {
       event.preventDefault()
       setRecentMenuAt(anchorOf(event))
     }}
-    choices={view && <LayoutChoices desk={desk} zoomed={zoomed && multi} onCount={setCount} />}
+    choices={view && <LayoutChoices desk={desk} zoomed={zoomed && multi} onCount={setCount} onSaved={() => setSavedSheet('list')} />}
     strip={<RecentTabs {...recentTabs} fit={sharedTabs || view ? 'scroll' : undefined} hideLabel={hideUpperTabs}
       showSession={prefs.recentShowSession} colors={prefs.colors}
       onReorder={ids => update(current => ({ recentTabs: reorderRecent(current.recentTabs, ids) }))} />} /> : undefined
@@ -1602,11 +1684,11 @@ function App() {
       loading={loading} error={error} sessions={sessions} selected={openId} onOpenPane={openPane}
       onScreen={chooseScreen} onLive={openLive} layoutButton={layoutButton}
       onToggleInbox={() => setDesk({ inbox: !desk.inbox })}
-      onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks}
+      onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks} onFactory={() => setFactory(true)}
       usageOpen={planSheet} usageHidden={prefs.sidebarUsageHidden} onUsage={() => setPlanSheet(true)} onSettings={sidebarProps.onSettings} />}
     {tablet && phoneNavigation && <TabletRail api={api} navigation={phoneNavigation} panelOpen={tabletPanelShown} onTogglePanel={toggleTabletPanel}
       catchUp={waitCount(visiblePanes, now, prefs.attention)} sessions={sessions} selected={openId} onOpenPane={openPane}
-      onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks}
+      onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks} onFactory={() => setFactory(true)}
       usageOpen={planSheet} usageHidden={prefs.sidebarUsageHidden} onOpenUsage={() => setPlanSheet(true)} onCloseUsage={() => setPlanSheet(false)} onSettings={sidebarProps.onSettings} />}
     {tabletOverlayShown && <div className="tablet-panel-backdrop" aria-hidden="true" onClick={hideTabletOverlay} />}
     <aside className="sidebar" id={tablet ? 'tablet-sessions' : wide ? 'desktop-sessions' : undefined}>
@@ -1626,13 +1708,15 @@ function App() {
       } : undefined, showDesktopChips) : target => bareChats?.get(target.id)}
       onDropPane={dropPane} onDropSession={dropSession} onDropChat={dropChat} onSwap={swap}
       recent={tabsInTitlebar ? undefined : recentStrip}
-      panels={deskView ? hidden => <PanelColumn hidden={hidden} api={api} desk={desk} pane={pane} setPanels={setPanels} renderChat={(id, panel) => { const target = panes.find(item => item.id === id); return target ? chatFor(target, undefined, undefined, panel) : null }} /> : undefined} />}
+      panels={deskView ? hidden => <PanelColumn hidden={hidden} api={api} desk={desk} pane={pane} setPanels={setPanels} renderChat={(id, panel) => { const target = panes.find(item => item.id === id); return target ? chatFor(target, undefined, undefined, panel) : null }}
+        renderFiles={(item, onItem) => <Suspense fallback={<PanelLoading label="File manager" />}><Explorer api={api} panes={panes} pane={pane} target={panelTarget} onTarget={() => setPanelTarget(null)} onAddToMessage={addToMessage} onTerminalHere={terminalHere} onPin={pinTarget}
+          panel={{ saved: item.folder, start: pane.dir || null, onFolder: folder => onItem({ folder }), onFullScreen: folder => { setFilesTarget({ path: folder }); setScreen('files') } }} /></Suspense>} /> : undefined} />}
     {pane && view && wide && <BrowserFloat api={api} pane={pane} onDock={dockBrowser} onClose={() => { if (hasPanel(panelCols(desk), 'browser')) togglePanelKind(setPanels, 'browser') }} />}
     {showPanel('waiting') && <WaitingPanel api={api} cards={groups.needs} asks={(prefs.attention && (waiting.length || review)) || reminderEntry ? <WaitingBox items={waiting} sessions={sessions} selected={openId} limit={0} sort={waitSort} review={prefs.attention ? review : undefined} reminder={reminderEntry} onOpen={openPane} onDeck={() => setDeck(true)} /> : undefined} edge={lookShown.grid.columns.some(column => (column.top === 'waiting' || column.bottom === 'waiting') && (column.main !== 'sessions' || desk.sidebar))} onOpen={openPane} onUpdate={() => void refresh()} />}
     {showPanel('status') && <StatusColumn groups={groups} panes={panes} sessions={sessions} selected={openId} onOpen={openPane} />}
     {home && <Home api={api} waitsOn={waitsOn} inert={tabletOverlayShown || undefined} groups={groups} asks={waiting} later={later} reminders={reminderEntry} sessions={sessions} sort={waitSort} decisions={decisionsGroup()} decisionCount={decisionCount} hasAgents={hasAgents(panes)} loaded={!!data} loading={loading} error={error} onRetry={() => void refresh()} onOpen={openPane} onMarkRead={markRead} onUpdate={() => void refresh()} onNew={() => setNewSession({})} onMenu={showSessions} onBacklog={() => setBacklog({ mode: 'sheet' })} />}
     {noTerminal && <NoTerminal inert={tabletOverlayShown || undefined} loaded={!!data} loading={loading} error={error} onRetry={() => void refresh()} onMenu={showSessions} />}
-    {files && <Suspense fallback={<PanelLoading label="Files" />}><Explorer api={api} panes={panes} pane={pane} target={filesTarget} onTarget={() => setFilesTarget(null)} onAddToMessage={addToMessage} onTerminalHere={terminalHere} onPin={pinTarget} /></Suspense>}
+    {files && <Suspense fallback={<PanelLoading label="Files" />}><Explorer api={api} panes={panes} pane={pane} target={filesTarget} onTarget={() => setFilesTarget(null)} onAddToMessage={addToMessage} onTerminalHere={terminalHere} onPin={pinTarget} onSplit={filesBeside} /></Suspense>}
     {(share || shareOpened) && <Suspense fallback={share && <PanelLoading label="Share" cover={!wide} />}><Share active={share} inert={tabletOverlayShown || undefined} openShare={() => chooseScreen('share')} wide={wide} onAddToMessage={wide ? addToMessage : pane ? paths => {
       appendMentions(pane, paths)
       choosePhoneScreen('chats', setScreen)
@@ -1679,7 +1763,7 @@ function App() {
     {!settings && <TrialBar onRevert={revertLook} />}
     {tabTask && <NewTask api={api} pane={tabTask.pane} at={tabTask.at} micOk={!prefs.voiceOff} chime={prefs.voiceSound} mainModel={prefs.mainModel} onClose={() => setTabTask(null)}
       onEmpty={() => { const target = tabTask.pane; setTabTask(null); void split('right', target) }}
-      onCreated={(_id, made) => { setTabTask(null); void refresh(); if (made) setNotice(worktreeNotice(made)) }}
+      onCreated={(_id, made, warning) => { setTabTask(null); void refresh(); if (warning || made) setNotice([warning, made && worktreeNotice(made)].filter(Boolean).join(' ')) }}
       onOpen={item => { setTabTask(null); void refresh(); openPane(item) }} onMoved={item => { setTabTask(null); void refresh(); openPane(item) }} />}
     {newSession && <NewTask kind="session" api={api} at={newSession.at} micOk={!prefs.voiceOff} chime={prefs.voiceSound} mainModel={prefs.mainModel} taken={sessions.map(item => item.name)}
       onClose={() => setNewSession(false)} onCreated={() => setNewSession(false)} onOpen={item => { setNewSession(false); void refresh(); openPane(item) }}
@@ -1688,7 +1772,7 @@ function App() {
       const owner = sessions.find(item => item.id === newStack.pane.tmux_session)
       return owner && <NewTask kind="stack" api={api} pane={newStack.pane} session={owner} at={newStack.at} micOk={!prefs.voiceOff} chime={prefs.voiceSound} mainModel={prefs.mainModel}
         onClose={() => setNewStack(null)} onStack={() => { setNewStack(null); void refresh() }}
-        onCreated={(id, made) => { setNewStack(null); update(current => ({ selected: id, lastPane: { ...current.lastPane, [owner.id]: id } })); void refresh(); if (made) setNotice(worktreeNotice(made)) }}
+        onCreated={(id, made, warning) => { setNewStack(null); update(current => ({ selected: id, lastPane: { ...current.lastPane, [owner.id]: id } })); void refresh(); if (warning || made) setNotice([warning, made && worktreeNotice(made)].filter(Boolean).join(' ')) }}
         onOpen={item => { setNewStack(null); void refresh(); openPane(item) }} />
     })()}
     {actionSession && pane && <SessionActions mainModel={prefs.mainModel} key={`${actionSession.id}-${actionsDelete}`} tabCount={panes.filter(item => item.tmux_session === actionSession.id).length} startDelete={actionsDelete} at={actionsDelete ? undefined : menuAt} place={placeFor(actionSession.panes[0].id, actionSession)} api={api} session={actionSession} pane={actionSession.panes.find(item => item.id === pane.id)?.id ?? actionSession.panes[0].id} pinned={prefs.pinned.includes(actionSession.id)} archived={isArchived(actionSession, prefs.archived)} canMoveUp={ordered.indexOf(actionSession.id) > 0} canMoveDown={ordered.indexOf(actionSession.id) < ordered.length - 1} targets={moveTargets} marks={marks} onMarks={loadMarks}
@@ -1727,10 +1811,22 @@ function App() {
       onOpenPane={id => { const target = panes.find(item => item.id === id); if (target) openPane(target, 'chats'); else openById(id) }} />
     {workSheet && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening work board…" />}><WorkSheet api={api} board={work.data} error={work.error} panes={panes} answers={decisionAnswers} start={workSheet} find={workFind} onRefresh={work.refresh} onOpen={openPane} onClose={() => { setWorkSheet(false); setWorkFind(undefined) }}
       onBacklog={query => setBacklog({ mode: 'page', query })} /></Suspense>}
-    {factory && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening factory…" />}><Factory api={api} panes={data ? panes : undefined} groups={data?.groups} onOpen={openPane} onClose={() => setFactory(false)} /></Suspense>}
+    {factory && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening factory…" />}><Factory api={api} panes={data ? panes : undefined} panesLoaded={data !== undefined} sessions={sessions} groups={data?.groups} board={work.data} onOpen={openPane} onRefresh={() => { void refresh(); work.refresh() }} onOpenLive={openLive} onClose={closeFactory} /></Suspense>}
     {agentsPage && <AgentsPage api={api} sessions={sessions} seen={prefs.seen} selected={readingId} onOpen={openPane} onMarkRead={markRead} startMessaging={agentsPage === 'message'} onClose={() => setAgentsPage(false)} />}
-    {updated && <div className="update-banner" role="status"><span>A new version of Tether is ready.</span><button type="button" onClick={reload}>Reload</button></div>}
-    {!updated && !!data?.auto_resume?.failed && <AutoResumeNotice api={api} data={data.auto_resume} onChange={refresh} />}
+    {updated && !updateDismissed && <UpdateReadyBanner
+      release={updateVersion ? updateRelease : null}
+      versionLabel={updateVersion}
+      onDetails={() => { if (!updateRelease && !updateReleaseLoading) loadUpdateRelease(); setReleaseNotesOpen(true) }}
+      onReload={reload}
+      onDismiss={() => setUpdateDismissed(true)} />}
+    {releaseNotesOpen && <ReleaseNotesDialog
+      open={releaseNotesOpen}
+      release={updateRelease}
+      loading={updateReleaseLoading}
+      actionLabel="Reload now"
+      onAction={reload}
+      onClose={() => setReleaseNotesOpen(false)} />}
+    {(!updated || updateDismissed) && !!data?.auto_resume?.failed && <AutoResumeNotice api={api} data={data.auto_resume} onChange={refresh} />}
   </main></WordsContext.Provider>
 }
 export default App

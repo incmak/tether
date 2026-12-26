@@ -98,6 +98,8 @@ class PaneGuardTests(unittest.TestCase):
                 handle = self.register()
                 epoch = self.store.epoch(ENTRY['id'])
                 if reason == 'spinner':
+                    # B1678: a spinner closes a card only after its own dialog was on screen.
+                    self.store.attention(ENTRY, dialog=True, screen_at=self.now)
                     self.now += 2
                     self.assertIsNotNone(self.store.attention(ENTRY, spinner=True, screen_at=self.now))
                     self.now += 1
@@ -490,6 +492,7 @@ class PaneGuardTests(unittest.TestCase):
                         (server.undo, 'name_state', None), (server.undo, 'record_pane_name', None),
                         (server, 'name_in_tmux', None), (server.subprocess, 'run', Mock(returncode=0)),
                         (server.attention.STORE, 'clear', None),
+                        (server.model_picker, 'reads_terminal', True),  # only then does model-options touch the screen
                     ):
                         stack.enter_context(patch.object(obj, name, return_value=value))
                     result = 'draft' if target in ('rename_agent', 'unqueue') else {}

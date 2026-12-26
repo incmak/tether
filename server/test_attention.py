@@ -180,6 +180,23 @@ class AttentionTest(unittest.TestCase):
             self.assertIsNone(attention.urgent_text(text))
         self.assertEqual(attention.urgent_text('Urgent: ' + 'x' * 200), 'x' * (attention.LIMIT - 1) + '…')
 
+    def test_not_checked_text_reads_the_line_or_the_list_below_it(self):
+        for prefix in ('Not checked:', '**Not checked:**', '**Not checked**:', '- Not checked:', '> not checked:', '1. Not checked:'):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(attention.not_checked_text(f'Summary.\n{prefix} checked **5** of 70; `rules` 6-70\nNeeds you: no'),
+                                 'checked 5 of 70; rules 6-70')
+        for label in ('Not checked:\n- logs\n- `metrics`\n\nMore text.', 'Not checked:\n\n1. logs\n2. metrics'):
+            with self.subTest(label=label):
+                self.assertEqual(attention.not_checked_text(label), 'logs; metrics')
+        self.assertEqual(attention.not_checked_text('**Not checked:**\nthe Codex screens'), 'the Codex screens')
+        self.assertEqual(attention.not_checked_text('Not checked: first\nNot checked: second'), 'first')
+        for text in (None, '', 'All checked.', 'I have not checked: the logs', '"Not checked:" marks a gap',
+                     '`Not checked:` marks a gap', 'Not checked:', '```\nNot checked: inside a fence\n```',
+                     'Not checked thing: x'):
+            with self.subTest(text=text):
+                self.assertIsNone(attention.not_checked_text(text))
+        self.assertEqual(attention.not_checked_text('Not checked: ' + 'x' * 200), 'x' * (attention.LIMIT - 1) + '…')
+
     def test_call_text_requires_urgent_just_above_final_yes(self):
         for urgent, gap, status in (
             ('Urgent: Pick  one?', '\n', 'Needs you: yes'),
@@ -340,7 +357,7 @@ class AttentionTest(unittest.TestCase):
         self.world.observe(entry())
         self.assertEqual(locked, [False])
         ask = self.store.ask('%1', 't1')
-        self.assertEqual(observed, [(ask, ask, True)])
+        self.assertEqual(observed, [(ask, ask, False)])  # it counts as pinged only after the send
         self.assertNotIn('reply', observed[0][1])
         self.assertEqual(self.store.ask('%1', 't1')['next'], 'Choose?')
         self.assertTrue(json.loads(self.path.read_text())['asks']['%1']['urgent'])
@@ -2397,3 +2414,281 @@ class TetherZoneDayTest(unittest.TestCase):
                 self.assertEqual(log['today_start'], start.timestamp())
                 self.assertEqual(log['handled_today'], count)
                 zone_name.assert_called_once_with()
+
+
+class SandboxAlertInteractionTest(unittest.TestCase):
+    """B1523: Needs you replies and approval prompts are not lost under an open sandbox alert."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.clock = Clock()
+        self.store = attention.Attention(Path(self.dir.name) / 'attention.json', self.clock, on_urgent=mock.Mock())
+        self.world = World(self.store)
+
+    def _agy(self, pane='%1', thread='t1', pid=42002, start='9900'):
+        return entry(pane, thread, agent='antigravity', owner_pid=pid, process_start=start)
+
+    def test_needs_you_reply_not_lost_under_open_alert_and_raises_after_handled(self):
+        pane = self._agy()
+        alert = self.store.raise_alert('%1', 't1', 'Sandbox failed', process_key='42002:9900', urgent=True)
+        self.world.turn('%1', 'Next: Pick option A or B.\nNeeds you: yes', 10, turn_id='turn-1')
+        self.world.observe(pane)
+
+        # While the alert is active, it stays on top and the turn is NOT consumed in turns history.
+        self.assertEqual(self.store.ask('%1', 't1')['kind'], 'alert')
+        self.assertNotIn('t1', self.store.turns)
+        self.assertFalse(self.store.note_reply('%1', 't1', 'Next: Pick option A or B.\nNeeds you: yes', 'turn-1'))
+        self.assertNotIn('t1', self.store.turns)
+
+        # Marking the alert Handled lets the next observe() evaluate and raise the Needs you reply.
+        self.assertIsNotNone(self.store.act('%1', 't1', 'handled', ask_id=alert['id']))
+        self.assertIsNone(self.store.ask('%1', 't1'))
+        self.world.observe(pane)
+        raised = self.store.ask('%1', 't1')
+        self.assertIsNotNone(raised)
+        self.assertEqual(raised['kind'], 'reply')
+        self.assertEqual(raised['next'], 'Pick option A or B.')
+        self.assertIn('turn-1', self.store.turns['t1']['history'])
+
+    def test_needs_you_reply_without_turn_id_raises_after_alert_handled(self):
+        pane = self._agy()
+        self.world.turn('%1', 'Earlier turn.\nNeeds you: no', 10, turn_id=None)
+        self.world.observe(pane)
+        self.assertIsNone(self.store.ask('%1', 't1'))
+
+        alert = self.store.raise_alert('%1', 't1', 'Sandbox failed', process_key='42002:9900', urgent=True)
+        self.world.turn('%1', 'Next: Confirm deployment.\nNeeds you: yes', 20, turn_id=None)
+        self.world.observe(pane)
+        self.assertEqual(self.store.ask('%1', 't1')['kind'], 'alert')
+
+        self.store.act('%1', 't1', 'handled', ask_id=alert['id'])
+        self.world.observe(pane)
+        raised = self.store.ask('%1', 't1')
+        self.assertIsNotNone(raised)
+        self.assertEqual(raised['kind'], 'reply')
+        self.assertEqual(raised['next'], 'Confirm deployment.')
+
+    def test_approval_prompt_not_lost_under_open_alert_and_raises_after_handled(self):
+        pane = self._agy()
+        alert = self.store.raise_alert('%1', 't1', 'Sandbox failed', process_key='42002:9900', urgent=True)
+        self.world.status['%1'] = APPROVAL
+        self.world.observe(pane)
+        self.assertEqual(self.store.ask('%1', 't1')['kind'], 'alert')
+
+        self.store.act('%1', 't1', 'handled', ask_id=alert['id'])
+        self.world.observe(pane)
+        raised = self.store.ask('%1', 't1')
+        self.assertIsNotNone(raised)
+        self.assertEqual(raised['kind'], 'approval')
+        self.assertIn('Run the migration?', raised['next'])
+
+    def test_deferred_alert_allows_live_approval_and_new_reply_asks(self):
+        for action in ('later', 'snooze'):
+            with self.subTest(action=action, kind='approval'):
+                pane = self._agy(pane='%2', thread=f't2-{action}')
+                alert = self.store.raise_alert('%2', pane['thread'], 'Sandbox failed',
+                                               process_key='42002:9900', urgent=True)
+                self.store.act('%2', pane['thread'], action, ask_id=alert['id'])
+                self.world.status['%2'] = APPROVAL
+                self.world.observe(pane)
+                ask = self.store.ask('%2', pane['thread'])
+                self.assertEqual(ask['kind'], 'approval')
+                self.assertNotIn('process', self.store.asks['%2'])
+                self.assertIsNone(ask['snoozed_until'])
+                self.assertIsNone(ask['later'])
+
+                # Deferred alert survives a restart while the approval prompt is open.
+                reloaded = attention.Attention(self.store.path, self.clock, on_urgent=mock.Mock())
+                self.assertEqual(reloaded.deferred_alerts['%2']['id'], alert['id'])
+
+                # Handling the approval restores the deferred alert with its Later/Snooze state intact.
+                self.assertIsNotNone(reloaded.act('%2', pane['thread'], 'handled', ask_id=ask['id']))
+                reloaded_world = World(reloaded)
+                reloaded_world.status['%2'] = {'state': 'Idle'}
+                reloaded_world.observe(pane)
+                restored = reloaded.ask('%2', pane['thread'])
+                self.assertIsNotNone(restored)
+                self.assertEqual(restored['kind'], 'alert')
+                self.assertEqual(restored['id'], alert['id'])
+                if action == 'later':
+                    self.assertIsNotNone(restored['later'])
+                    self.assertIn(alert['id'], [item['id'] for item in reloaded.later_asks()])
+                else:
+                    self.assertGreater(restored['snoozed_until'], self.clock.now)
+                    self.assertNotIn(alert['id'], [item['id'] for item in reloaded.waiting()])
+                    self.clock.now += 25 * 3600
+                    reloaded_world.observe(pane)
+                    self.assertIn(alert['id'], [item['id'] for item in reloaded.waiting()])
+                # Clean up alert from self.store for next subTest.
+                self.store.asks.pop('%2', None)
+                self.store.deferred_alerts.pop('%2', None)
+                self.world.status['%2'] = {'state': 'Idle'}
+
+            with self.subTest(action=action, kind='reply'):
+                pane = self._agy(pane='%3', thread=f't3-{action}')
+                alert = self.store.raise_alert('%3', pane['thread'], 'Sandbox failed',
+                                               process_key='42002:9900', urgent=True)
+                self.store.act('%3', pane['thread'], action, ask_id=alert['id'])
+                # A "Needs you: no" reply leaves the deferred alert alone.
+                self.world.turn('%3', 'Done.\nNeeds you: no', 10, turn_id=f'no-{action}')
+                self.world.observe(pane)
+                self.assertEqual(self.store.ask('%3', pane['thread'])['kind'], 'alert')
+                # A "Needs you: yes" reply raises cleanly while holding the deferred alert.
+                self.world.turn('%3', 'Next: Review this.\nNeeds you: yes', 20, turn_id=f'yes-{action}')
+                self.world.observe(pane)
+                ask = self.store.ask('%3', pane['thread'])
+                self.assertEqual(ask['kind'], 'reply')
+                self.assertEqual(ask['next'], 'Review this.')
+                self.assertNotIn('process', self.store.asks['%3'])
+                self.assertIsNone(ask['snoozed_until'])
+                self.assertIsNone(ask['later'])
+
+                # Reload from disk to confirm the held alert persists across restarts.
+                reloaded = attention.Attention(self.store.path, self.clock, on_urgent=mock.Mock())
+                self.assertEqual(reloaded.deferred_alerts['%3']['id'], alert['id'])
+
+                # Handling the reply restores the deferred alert with its Later/Snooze state intact.
+                self.assertIsNotNone(reloaded.act('%3', pane['thread'], 'handled', ask_id=ask['id']))
+                reloaded_world = World(reloaded)
+                reloaded_world.turn('%3', 'Next: Review this.\nNeeds you: yes', 20, turn_id=f'yes-{action}')
+                reloaded_world.observe(pane)
+                restored = reloaded.ask('%3', pane['thread'])
+                self.assertIsNotNone(restored)
+                self.assertEqual(restored['kind'], 'alert')
+                self.assertEqual(restored['id'], alert['id'])
+                if action == 'later':
+                    self.assertIsNotNone(restored['later'])
+                    self.assertIn(alert['id'], [item['id'] for item in reloaded.later_asks()])
+                else:
+                    self.assertGreater(restored['snoozed_until'], self.clock.now)
+                    self.assertNotIn(alert['id'], [item['id'] for item in reloaded.waiting()])
+                    self.clock.now += 25 * 3600
+                    reloaded_world.observe(pane)
+                    self.assertIn(alert['id'], [item['id'] for item in reloaded.waiting()])
+                self.store.asks.pop('%3', None)
+                self.store.deferred_alerts.pop('%3', None)
+
+    def test_deferred_alert_survives_one_tick_flicker_and_drops_on_process_change(self):
+        orig = self._agy(pane='%4', thread='t4', pid=42002, start='9900')
+        flicker = self._agy(pane='%4', thread='t4', pid=43000, start='12000')
+        alert = self.store.raise_alert('%4', 't4', 'Sandbox failed', process_key='42002:9900', urgent=True)
+        self.store.act('%4', 't4', 'later', ask_id=alert['id'])
+        self.world.status['%4'] = APPROVAL
+        self.world.observe(orig)
+        self.assertEqual(self.store.ask('%4', 't4')['kind'], 'approval')
+        self.assertIn('%4', self.store.deferred_alerts)
+
+        # One-tick owner_pid flicker keeps the held alert; returning to orig resets the counter.
+        self.world.observe(flicker)
+        self.assertIn('%4', self.store.deferred_alerts)
+        self.world.observe(orig)
+        self.assertIn('%4', self.store.deferred_alerts)
+
+        # Two consecutive ticks with a new process drop the held alert.
+        self.world.observe(flicker)
+        self.assertIn('%4', self.store.deferred_alerts)
+        self.world.observe(flicker)
+        self.assertNotIn('%4', self.store.deferred_alerts)
+
+        # Once the prompt ends, no stale alert returns.
+        self.world.status['%4'] = {'state': 'Idle'}
+        self.world.observe(flicker)
+        self.assertIsNone(self.store.ask('%4', 't4'))
+
+    def test_held_snooze_alert_returns_at_snooze_end_over_open_approval(self):
+        pane = self._agy(pane='%5', thread='t5')
+        alert = self.store.raise_alert('%5', 't5', 'Sandbox failed', process_key='42002:9900', urgent=True)
+        self.store.act('%5', 't5', 'snooze', ask_id=alert['id'], seconds=3600)
+        self.world.status['%5'] = APPROVAL
+        self.world.observe(pane)
+        self.assertEqual(self.store.ask('%5', 't5')['kind'], 'approval')
+        self.assertIn('%5', self.store.deferred_alerts)
+
+        # Advance past the 1 h snooze while the approval prompt stays on screen: alert returns immediately.
+        self.clock.now += 3 * 3600
+        self.world.observe(pane)
+        waiting = self.store.waiting()
+        self.assertEqual([item['id'] for item in waiting], [alert['id']])
+        self.assertEqual(self.store.ask('%5', 't5')['kind'], 'alert')
+        self.assertNotIn('%5', self.store.deferred_alerts)
+        self.assertNotIn('dismissed', self.store.seen.get('%5', {}))
+
+        # After Handled on the alert, the approval prompt still on screen comes back.
+        self.assertIsNotNone(self.store.act('%5', 't5', 'handled', ask_id=alert['id']))
+        self.world.observe(pane)
+        restored_prompt = self.store.ask('%5', 't5')
+        self.assertIsNotNone(restored_prompt)
+        self.assertEqual(restored_prompt['kind'], 'approval')
+
+    def test_held_snooze_alert_returns_at_snooze_end_and_parks_open_reply(self):
+        pane = self._agy(pane='%6', thread='t6')
+        alert = self.store.raise_alert('%6', 't6', 'Sandbox failed', process_key='42002:9900', urgent=True)
+        self.store.act('%6', 't6', 'snooze', ask_id=alert['id'], seconds=3600)
+        self.world.turn('%6', 'Next: Confirm plan.\nNeeds you: yes', 10, turn_id='t6-turn-1')
+        self.world.observe(pane)
+        reply_ask = self.store.ask('%6', 't6')
+        self.assertEqual(reply_ask['kind'], 'reply')
+        self.assertIn('%6', self.store.deferred_alerts)
+
+        # Advance past the 1 h snooze while the reply ask is still open: alert returns to waiting(), reply is parked.
+        self.clock.now += 3 * 3600
+        self.world.observe(pane)
+        self.assertEqual([item['id'] for item in self.store.waiting()], [alert['id']])
+        self.assertEqual(self.store.ask('%6', 't6')['kind'], 'alert')
+        self.assertNotIn('%6', self.store.deferred_alerts)
+        self.assertIn('t6', self.store.parked)
+        self.assertEqual(self.store.parked['t6']['id'], reply_ask['id'])
+
+        # After Handled on the alert, the parked reply comes back once with the same id.
+        self.assertIsNotNone(self.store.act('%6', 't6', 'handled', ask_id=alert['id']))
+        self.world.observe(pane)
+        restored = self.store.ask('%6', 't6')
+        self.assertIsNotNone(restored)
+        self.assertEqual(restored['kind'], 'reply')
+        self.assertEqual(restored['id'], reply_ask['id'])
+        self.assertNotIn('t6', self.store.parked)
+        self.assertEqual([item['id'] for item in self.store.waiting()], [reply_ask['id']])
+
+        # A second observe() tick does not duplicate or alter the restored reply.
+        self.world.observe(pane)
+        self.assertEqual(self.store.ask('%6', 't6')['id'], reply_ask['id'])
+        self.assertEqual(len(self.store.waiting()), 1)
+
+    def test_raise_alert_parks_existing_reply_ask_and_restores_after_handled(self):
+        pane = self._agy()
+        self.world.turn('%1', 'Next: Answer earlier question.\nNeeds you: yes', 10, turn_id='t-prev')
+        self.world.observe(pane)
+        reply_ask = self.store.ask('%1', 't1')
+        self.assertEqual(reply_ask['kind'], 'reply')
+
+        alert = self.store.raise_alert('%1', 't1', 'Sandbox failed', process_key='42002:9900', urgent=True)
+        self.assertEqual(self.store.ask('%1', 't1')['kind'], 'alert')
+
+        self.store.act('%1', 't1', 'handled', ask_id=alert['id'])
+        self.world.observe(pane)
+        restored = self.store.ask('%1', 't1')
+        self.assertIsNotNone(restored)
+        self.assertEqual(restored['kind'], 'reply')
+        self.assertEqual(restored['id'], reply_ask['id'])
+        self.assertEqual(restored['next'], 'Answer earlier question.')
+
+    def test_alert_tolerates_one_tick_flicker_then_clears_on_two_mismatched_ticks(self):
+        orig = self._agy(pid=42002, start='9900')
+        flicker = self._agy(pid=42000, start='9890')
+        self.store.raise_alert('%1', 't1', 'Sandbox failed', process_key='42002:9900', urgent=True)
+
+        self.world.observe(flicker)
+        self.assertIsNotNone(self.store.ask('%1', 't1'))
+        self.assertTrue(self.store.was_alerted('%1', '42002:9900'))
+
+        self.world.observe(orig)
+        self.world.observe()  # missing for one tick
+        self.assertIsNotNone(self.store.ask('%1', 't1'))
+        self.assertTrue(self.store.was_alerted('%1', '42002:9900'))
+
+        self.world.observe(orig)
+        self.world.observe(flicker)
+        self.world.observe(flicker)
+        self.assertIsNone(self.store.ask('%1', 't1'))
+        self.assertFalse(self.store.was_alerted('%1', '42002:9900'))

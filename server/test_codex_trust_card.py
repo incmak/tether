@@ -333,7 +333,10 @@ class TrustInTerminalTests(unittest.TestCase):
         current = next(option for option in menu['options'] if option.get('selected'))
         sent = []
         keys = Keys(screen)  # an effort list is a Codex model card (B1337): its capture carries the pane width
-        with patch.object(terminal, 'capture', side_effect=keys.capture), patch.object(terminal, 'verify'):
+        def capture(*args, **kwargs):
+            return '› \n\n  ? for shortcuts\n' if sent else keys.capture(*args, **kwargs)
+
+        with patch.object(terminal, 'capture', side_effect=capture), patch.object(terminal, 'verify'):
             terminal.menu_choose(ENTRY, current['id'], label=current['text'], revision=terminal.menu_digest(menu),
                                  sleep=lambda _: None, run=lambda command, **kwargs: sent.append(command[-1]))
         self.assertEqual(sent, ['Enter'])
@@ -381,10 +384,12 @@ class TypedTextTests(unittest.TestCase):
 
     def test_typed_text_still_reaches_another_menu(self):
         sent = []
-        effort = (FIXTURES / 'codex_0.170.0_menus' / 'effort-120.ansi').read_text()
-        with patch.object(terminal, 'capture', return_value=effort), patch.object(terminal, 'verify'):
-            terminal.type_text(ENTRY, 'hi', enter=True, run=lambda command, **kwargs: sent.append(command[-1]))
-        self.assertEqual(sent, ['hi', 'Enter'])
+        screen = (FIXTURES / 'codex_0.177.3_approval' / 'approval-120.ansi').read_text()
+        bound = terminal.codex_screen_binding(ENTRY, terminal.prompt_actions.plain(screen))
+        with patch.object(terminal, 'capture', return_value=screen), patch.object(terminal, 'verify'):
+            terminal.type_text(ENTRY, 'hi', run=lambda command, **kwargs: sent.append(command[-1]),
+                               screen_prompt=bound)
+        self.assertEqual(sent, ['hi'])
 
     def test_the_list_picker_never_presses_a_key_on_the_card(self):
         # Third input of the same kind: read_picker sees the card as a plain numbered list, and /mobile/api/pick

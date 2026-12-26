@@ -57,7 +57,7 @@ class AntigravityStopTests(unittest.TestCase):
     STOP = FIXTURES / 'antigravity_1.5.25_stop'
     IDLE = 'Antigravity already finished this turn, so Tether did not send Escape.'
     UNKNOWN = ('Tether cannot verify that Antigravity is working, so it did not send Escape. Open the tab to check. '
-               'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.29.')
+               'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.6.4.')
 
     def setUp(self):
         self.tmux = Mock()
@@ -98,7 +98,8 @@ class AntigravityStopTests(unittest.TestCase):
                 self.refuses(self.ENTRY, self.IDLE)
 
     def test_stop_refuses_hidden_composer_with_version_hint(self):
-        # B1415 r1 #6: on a chooser the note names the version Tether checked agy's questions on, not 1.5.29.
+        # B1415 r1 #6: on a chooser the note names the version Tether checked agy's questions on, not
+        # AGY_CHECKED_VERSION.
         # B1415 r3 #4: a question refuses before the working check, with its own message.
         on_question = ('Antigravity shows a question, so Tether did not send Escape. Answer it in the terminal. '
                        'The Antigravity CLI version of this tab is unknown. Tether checked this question on '
@@ -175,7 +176,7 @@ class CodexImageSubmitTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch('uploads.ROOT', self.root))
         self.enterContext(patch.object(terminal, 'verify'))
-        self.enterContext(patch.object(terminal, 'empty_prompt'))
+        self.enterContext(patch.object(terminal, 'empty_prompt', return_value=[]))
         self.enterContext(patch.object(terminal, 'capture', return_value=''))
         clock = Clock()
         self.enterContext(own_time(terminal, sleep=clock.sleep, monotonic=clock.monotonic))
@@ -232,8 +233,8 @@ class CodexImageSubmitTests(unittest.TestCase):
 
         self.assertEqual([call.args[0][1] for call in run.call_args_list], ['load-buffer', 'delete-buffer'])
 
-    def test_hold_wraps_the_first_paste_and_the_final_read_with_enter(self):
-        self.visible = [' '.join([*self.images, 'What is the progress?'])]
+    def test_hold_wraps_the_paste_and_the_final_read_with_enter(self):
+        self.visible = ['What is the progress?']
         events = []
 
         @contextmanager
@@ -253,12 +254,12 @@ class CodexImageSubmitTests(unittest.TestCase):
             return self.visible
 
         with patch.object(terminal, 'prompt_draft', side_effect=read):
-            terminal.submit(self.entry, ' '.join([*self.images, 'What is the progress?']), run, hold=hold)
+            terminal.submit(self.entry, 'What is the progress?', run, hold=hold)
 
         # The check that nobody typed during the send runs inside the hold, after the last read, just before Enter.
         self.assertEqual(events[-7:], ['hold', 'read', 'show-options', 'list-clients', 'send-keys', 'release', 'read'])
         self.assertEqual(events[:4], ['load-buffer', 'hold', 'paste-buffer', 'release'])
-        self.assertEqual(events.count('paste-buffer'), 4)
+        self.assertEqual(events.count('paste-buffer'), 1)
 
     def test_numbered_image_placeholder_does_not_prove_the_attachment(self):
         for index, path in enumerate(self.images, 1):
@@ -396,7 +397,7 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
                         # Review 3: arbitrary text ending in an effort label, and a model agy 1.5.25 did not show.
                         screen.replace('esc to cancel', 'esc to cancel  Press Enter to confirm · high'),
                         screen.replace('esc to cancel', 'esc to cancel  Gemini 5 Hydrogen · high'),
-                        # A model the 1.5.28 model list names, but no footer capture shows: the list stays closed.
+                        # Orchestrator always names its planner's model before the effort (1.6.3): the list stays closed.
                         screen.replace('esc to cancel', 'esc to cancel  Orchestrator · medium'),
                         # An unknown mode prefix or effort must also refuse with the version hint.
                         screen.replace('esc to cancel', 'esc to cancel  yolo · Gemini 4 Neon · high'),
@@ -571,6 +572,28 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
                 self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter,
                                      call.sleep(.3), self.capture, call.sleep(.2), self.verify, self.capture)
 
+    def test_a_failure_after_enter_is_an_unconfirmed_delivery(self):
+        # B1658: the command may have run, so a replay of the same send must not press Enter again.
+        approval = FIXTURES / 'antigravity_1.5.22_working' / 'approval_command.ansi'
+        with self.assertRaises(terminal.DeliveryUncertain):
+            self.submit('/help', self.empty, self.help_draft, approval)
+        self.assertEqual(self.tmux.mock_calls.count(self.enter), 1)
+
+        def timed_out(args, **options):
+            if args[-1] == 'Enter':
+                raise subprocess.TimeoutExpired(args, 5)
+
+        with patch.object(self.tmux, 'run', side_effect=timed_out), self.assertRaises(terminal.DeliveryUncertain):
+            self.submit('/help', self.empty, self.help_draft)
+
+        def no_pane(args, **options):
+            if args[-1] == 'Enter':
+                raise subprocess.CalledProcessError(1, args, stderr=b"can't find pane: %45")
+
+        # tmux sent no key, so this stays a refusal and a replay may send.
+        with patch.object(self.tmux, 'run', side_effect=no_pane), self.assertRaises(subprocess.CalledProcessError):
+            self.submit('/help', self.empty, self.help_draft)
+
     slash126 = FIXTURES / 'antigravity_1.5.26_slash'
 
     def test_agy_1_5_26_commands_get_one_enter(self):
@@ -627,7 +650,8 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
         screen = terminal.ANSI_SGR.sub('', (self.slash / 'args_settled_w50.ansi').read_text())
         for status in ('accept-edits · Gemini 4 Hydrogen · high', 'Gemini 4 Hydrogen · high · 2 task(s) · /tasks',
                        'auto · Gemini 4 Neon · high', 'plan · Gemini 4 Neon · high',
-                       'auto · Gemini 4 Neon · high · 2 task(s) · /tasks'):
+                       'auto · Gemini 4 Neon · high · 2 task(s) · /tasks',
+                       'auto · Orchestrator · Gemini Neon · high', 'accept-edits · Orchestrator'):
             with self.subTest(status=status):
                 head, tail = screen.rsplit('Gemini 4 Hydrogen · high', 1)
                 self.submit('/rename b878 probe name', self.empty, head + status + tail, self.help_panel)
@@ -853,8 +877,9 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
                              call.sleep(.3), self.capture)
 
     def test_a_retry_reads_once_and_refuses_a_changed_draft(self):
-        with self.assertRaisesRegex(terminal.DraftError, 'The agent input changed during delivery'):
+        with self.assertRaises(terminal.DeliveryUncertain) as error:  # the first Enter may have run it (B1658)
             self.submit('/help', self.empty, self.help_draft, self.help_draft, self.partial)
+        self.assertIn('The agent input changed during delivery', str(error.exception.__cause__))
         self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter,
                              call.sleep(.3), self.capture, call.sleep(.2), self.verify, self.capture)
 
@@ -890,12 +915,14 @@ class SubmitTimingTests(unittest.TestCase):
         self.commands = []
         self.reads_before_enter = []
         self.pane_options = {}
+        self.stash_label = ''
 
     def input_screen(self, draft):
         if self.entry['agent'] == 'codex':
-            return f'› {draft or "Ask Codex to do anything"}\n\n  ? for shortcuts\n'
+            menu = f'\x1b[1;7m› {draft}  what it does\x1b[0m\n\n' if draft[:1] == '/' and len(draft.split()) == 1 else '\n\n'
+            return f'{menu}› {draft or "Ask Codex to do anything"}\n\n  ? for shortcuts\n'
         rule = '─' * 120
-        return f'{rule}\n❯ {draft}\n{rule}\n'
+        return f'{rule}\n❯ {draft}\n{rule}\n{self.stash_label}\n'
 
     def run_tmux(self, command, **options):
         operation = command[1]
@@ -1002,19 +1029,93 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertAlmostEqual(self.enters[0], .15)
         self.assertAlmostEqual(self.clock.now, .35)
 
+    def test_paste_drawn_late_after_a_restart_is_sent(self):
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.reset_pane(agent)
+                self.paste_delay = 1.4  # measured on Claude 2.1.357 just after /restart
+                terminal.submit(self.entry, self.message, self.run_tmux)
+                self.assertEqual(len(self.enters), 1)
+                self.assertAlmostEqual(self.enters[0], 1.4)
+
     def test_paste_slower_than_the_budget_refuses_enter(self):
-        self.paste_delay = .3
+        self.paste_delay = terminal.PASTE_BUDGET + .1
         with self.assertRaisesRegex(terminal.DraftUnverified, 'did not press Enter'):
             terminal.submit(self.entry, self.message, self.run_tmux)
         self.assertEqual(self.enters, [])
-        self.assertAlmostEqual(self.clock.now, .2)
+        self.assertAlmostEqual(self.clock.now, terminal.PASTE_BUDGET)
 
-    def test_paste_slower_than_the_budget_cannot_reach_the_enter_retry(self):
-        self.paste_delay, self.swallow = .3, 1
-        with self.assertRaises(terminal.DraftUnverified):
-            terminal.submit(self.entry, self.message, self.run_tmux)
-        self.assertEqual(self.enters, [])
-        self.assertAlmostEqual(self.clock.now, .2)
+    def submit_without_a_box_after_enter(self, message, record):
+        """Send to a Claude tab whose input box is gone after Enter, with `record` written to its transcript."""
+        self.message = message
+        with tempfile.TemporaryDirectory() as folder:
+            transcript = Path(folder) / 'chat.jsonl'
+            transcript.write_text('')
+            self.entry['transcript'] = str(transcript)
+
+            def run(command, **options):
+                if command[1] == 'capture-pane' and self.enters:
+                    return Mock(stdout='restarting')
+                result = self.run_tmux(command, **options)
+                if command[1] == 'send-keys' and record:
+                    stamp = datetime.now(timezone.utc).isoformat()
+                    transcript.write_text(json.dumps(
+                        {'timestamp': stamp, 'sessionId': 'claude-thread', **record}) + '\n')
+                return result
+
+            proof = {}
+            terminal.submit(self.entry, message, run, proof=proof)
+            return proof
+
+    @staticmethod
+    def command_record(name, args=''):
+        # Claude 2.1.357 writes this record for a command before it runs.
+        return {'type': 'system', 'subtype': 'local_command', 'isMeta': False, 'content':
+                f'<command-name>{name}</command-name>\n<command-message>{name[1:]}</command-message>\n'
+                f'<command-args>{args}</command-args>'}
+
+    def test_restart_that_hides_the_box_is_confirmed_from_the_transcript(self):
+        self.assertEqual(self.submit_without_a_box_after_enter('/restart', self.command_record('/restart')),
+                         {'delivered': True})
+        self.assertEqual(len(self.enters), 1)
+
+    def test_user_command_records_confirm_a_command(self):
+        # Claude 2.1.357 writes /compact, /model and skills as user records; a skill starts with <command-message>.
+        for message, content in (
+                ('/compact', '<command-name>/compact</command-name>\n            <command-message>compact'
+                             '</command-message>\n            <command-args></command-args>'),
+                ('/doctor prompt-audit', '<command-message>doctor</command-message>\n<command-name>/doctor'
+                                         '</command-name>\n<command-args>prompt-audit</command-args>')):
+            with self.subTest(message=message):
+                self.reset_pane('claude')
+                record = {'type': 'user', 'message': {'role': 'user', 'content': content}}
+                self.assertEqual(self.submit_without_a_box_after_enter(message, record), {'delivered': True})
+                for wrong in ({'type': 'user', 'message': {'role': 'assistant', 'content': content}},
+                              {'type': 'system', 'subtype': 'informational', 'content': content}):
+                    self.reset_pane('claude')
+                    with self.assertRaises(terminal.DeliveryUncertain):
+                        self.submit_without_a_box_after_enter(message, wrong)
+
+    def test_a_late_paste_with_no_record_answers_before_the_chat_times_out(self):
+        self.paste_delay = terminal.PASTE_BUDGET - .1
+        with self.assertRaises(terminal.DeliveryUncertain):
+            self.submit_without_a_box_after_enter('Where to watch', None)
+        self.assertEqual(len(self.enters), 1)
+        self.assertLessEqual(self.clock.now, terminal.SEND_BUDGET + .1)
+
+    def test_plain_message_with_the_box_gone_is_confirmed_from_the_transcript(self):
+        record = {'type': 'user', 'message': {'role': 'user', 'content': 'Where to watch'}}
+        self.assertEqual(self.submit_without_a_box_after_enter('Where to watch', record), {'delivered': True})
+
+    def test_box_gone_without_a_matching_record_stays_unconfirmed(self):
+        for message, record in (('/restart', None), ('/restart', self.command_record('/clear')),
+                                ('/model opus', self.command_record('/model', 'sonnet')),
+                                ('/restart', {**self.command_record('/restart'), 'isMeta': True})):
+            with self.subTest(message=message, record=record):
+                self.reset_pane('claude')
+                with self.assertRaises(terminal.DeliveryUncertain):
+                    self.submit_without_a_box_after_enter(message, record)
+                self.assertEqual(len(self.enters), 1)
 
     def test_missing_input_box_before_enter_waits_then_sends(self):
         def run(command, **kwargs):
@@ -1026,7 +1127,7 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertEqual(len(self.enters), 1)
         self.assertAlmostEqual(self.enters[0], .1)
 
-    def assert_refuses_unverified_input(self, screen, original_error):
+    def assert_refuses_unverified_input(self, screen, original_error, question=False, note=''):
         def run(command, **kwargs):
             if command[1] == 'capture-pane' and self.pasted != float('inf'):
                 return Mock(stdout=screen)
@@ -1037,19 +1138,21 @@ class SubmitTimingTests(unittest.TestCase):
 
         self.assertIn('paste-buffer', self.commands)
         self.assertFalse(self.enters)
-        self.assertEqual(str(caught.exception),
+        # With a picker open, Enter would choose its row: the text must not say to press Enter (B1407).
+        self.assertEqual(str(caught.exception), terminal.DraftUnverified.QUESTION if question else
                          'Tether pasted the message but could not verify the full draft, so it did not press Enter. '
-                         'Review it in the tab and press Enter to send.')
+                         'Review it in the tab and press Enter to send.' + note)
         self.assertNotIsInstance(caught.exception, terminal.DraftError)
-        self.assertIsInstance(caught.exception.__cause__, RuntimeError)
-        self.assertEqual(str(caught.exception.__cause__), original_error)
-        self.assertAlmostEqual(self.clock.now, .2)
+        cause = caught.exception.__cause__
+        self.assertIsInstance(cause, RuntimeError)
+        self.assertEqual(str(cause), original_error)
+        self.assertAlmostEqual(self.clock.now, terminal.PASTE_BUDGET)
 
     def test_claude_model_picker_after_paste_refuses_enter(self):
         picker = (FIXTURES / 'claude_2.1.332_model_picker' / 'tall_120x40.txt').read_text()
         with patch.object(self, 'message', '/model'):
             self.assert_refuses_unverified_input(
-                picker, 'Claude is asking you to pick an option. Answer it above, then send again.')
+                picker, 'Claude is asking you to pick an option. Answer it above, then send again.', question=True)
 
     def test_claude_skill_arguments_before_enter(self):
         captured = (FIXTURES / 'claude_2.1.337_skill_draft' / 'grill-me_120x40.ansi').read_text()
@@ -1720,6 +1823,110 @@ class SubmitTimingTests(unittest.TestCase):
                         terminal.submit(self.entry, self.message, run, expected_restore=self.message)
                 self.assertEqual(len(self.enters), 1)
 
+    def test_a_slow_claude_with_a_stash_gets_no_second_enter(self):
+        # B1049: a second Enter reached Claude after it had restored the stash, so it submitted the person's own draft.
+        # Live Claude 2.1.358 clears the box 0.3 to 0.6 s after Enter and writes its record 4.5 to 6.2 s after: the
+        # send must not wait for the record.
+        for delay in (.6, 2.5):
+            with self.subTest(delay=delay):
+                self.reset_pane('claude')
+                self.enter_delay = delay
+                self.receipt_log('claude')
+                terminal.submit(self.entry, self.message, self.run_tmux, expected_restore='my own half-written question')
+                self.assertEqual(len(self.enters), 1)
+                self.assertLess(self.clock.now - self.enters[0], delay + .3)
+
+    def test_a_stash_gets_no_second_enter_however_slow_claude_is(self):
+        # B1690: the box cannot tell an ignored Enter from a slow Claude. The footer also shows a stash that this send
+        # did not make: Tether was killed after Ctrl+S, or the person pressed it.
+        label = '  ⏸ manual mode on · ? for shortcuts            draft stashed'
+        for stash, footer in (('my own half-written question', ''), (None, label)):
+            for received in (True, False):
+                with self.subTest(stash=stash, received=received):
+                    self.reset_pane('claude')
+                    self.stash_label = footer
+                    self.swallow = 1
+                    append = self.receipt_log('claude')
+
+                    def run(command, **kwargs):
+                        if command[1] == 'send-keys' and received:
+                            append(self.message)
+                        return self.run_tmux(command, **kwargs)
+
+                    if received:
+                        self.assertEqual(terminal.submit(self.entry, self.message, run, expected_restore=stash),
+                                         'submitted')
+                    else:
+                        with self.assertRaises(terminal.DeliveryUncertain):
+                            terminal.submit(self.entry, self.message, run, expected_restore=stash)
+                    self.assertEqual(len(self.enters), 1)
+
+    def test_a_stash_that_came_back_proves_the_submit_without_a_record(self):
+        # B1732: the record waits for the prompt hooks and can miss the send budget. The footer changes at once.
+        # B1771: Claude's "draft restored" notice can wait behind another notice, so only the gone label counts.
+        waits = '  ⏸ manual mode on                      draft stashed'
+        notice = '  ⏸ manual mode on         ctrl+y to paste deleted text'
+        restored = '  ⏸ manual mode on                      draft restored'
+        both = '  ⏸ manual mode on     draft stashed · draft restored'
+        theirs = 'my own half-written question'
+        menu = '    /model    Set the AI model for Claude Code'  # A "/" or "@" menu replaces the footer.
+        wrapped = '  ⏸ manual mode\n   · draft\n     stashed'  # Under 20 columns.
+        # paste: the footer from the paste on, when it differs from the one over the empty box.
+        for before, after, box, typed, paste, delivered in (
+                (waits, notice, theirs, False, None, True), (waits, restored, theirs, False, None, True),
+                (waits, waits, theirs, False, None, False), (waits, both, theirs, False, None, False),
+                (waits, '', theirs, False, None, False), (waits, notice, None, False, None, False),
+                (waits, menu, theirs, False, None, False), (waits, wrapped, theirs, False, None, False),
+                ('', restored, theirs, False, None, False), (restored, restored, theirs, False, '', False),
+                ('', waits, theirs, False, waits, False), (waits, notice, theirs, True, None, False)):
+            with self.subTest(before=before, after=after, box=box, typed=typed):
+                self.reset_pane('claude')
+                self.stash_label = before
+                self.swallow = 1  # The box keeps text in it, as after Claude restores the stash.
+                self.receipt_log('claude')
+
+                def run(command, **kwargs):
+                    if paste is not None and command[1] == 'paste-buffer':
+                        self.stash_label = paste
+                    if command[1] == 'send-keys':
+                        self.stash_label = after
+                        if box:
+                            self.rendered_draft = box
+                    return self.run_tmux(command, **kwargs)
+
+                with patch.object(terminal, '_typed_in_pane',
+                                  side_effect=lambda *a, **k: typed and bool(self.enters)):
+                    if delivered:
+                        self.assertIsNone(terminal.submit(self.entry, self.message, run))
+                    else:
+                        with self.assertRaises(terminal.DeliveryUncertain):
+                            terminal.submit(self.entry, self.message, run)
+                if waits in (before, paste):
+                    self.assertEqual(len(self.enters), 1)
+
+    def test_a_stash_send_reports_a_message_that_claude_queued(self):
+        self.reset_pane('claude')
+        self.swallow = 1
+        self.receipt_log('claude')
+
+        def run(command, **kwargs):
+            if command[1] == 'send-keys':
+                stamp = datetime.fromtimestamp(terminal.time.time() + .01, timezone.utc).isoformat()
+                record = {'type': 'queue-operation', 'operation': 'enqueue', 'timestamp': stamp,
+                          'sessionId': self.entry['thread'], 'content': self.message}
+                with open(self.entry['transcript'], 'a') as stream:
+                    stream.write(json.dumps(record) + '\n')
+            return self.run_tmux(command, **kwargs)
+
+        self.assertEqual(terminal.submit(self.entry, self.message, run, expected_restore='my question'), 'queued')
+
+    def test_an_ignored_enter_is_retried_without_a_stash(self):
+        self.reset_pane('claude')
+        self.swallow = 1
+        self.receipt_log('claude')
+        terminal.submit(self.entry, self.message, self.run_tmux)
+        self.assertEqual(len(self.enters), 2)
+
     def test_live_codex_blank_rows_and_soft_and_hard_wrap_send(self):
         for name, message in (('blank', 'START  double   triple\n\n  indent END'),
                               ('soft', 'Word ' * 20 + 'END'),
@@ -1986,7 +2193,8 @@ class SubmitTimingTests(unittest.TestCase):
     def test_codex_missing_input_box_after_paste_refuses_enter(self):
         self.entry = {'id': '%45', 'agent': 'codex'}
         self.assert_refuses_unverified_input('redrawing', 'Cannot find the Codex input box on screen. '
-                                             'Open the pane in Terminals to see what it shows.')
+                                             'Open the pane in Terminals to see what it shows.',
+                                             note=' Tether has not checked how this Codex version draws a long message.')
 
     def assert_delivery_unconfirmed(self, run):
         with self.assertRaisesRegex(RuntimeError, 'Tether pressed Enter but could not read the tab afterward, '
@@ -2007,6 +2215,21 @@ class SubmitTimingTests(unittest.TestCase):
                 self.reset_pane(agent)
                 self.assert_delivery_unconfirmed(run)
                 self.assertAlmostEqual(self.clock.now, .3)
+
+    def test_an_unread_box_after_enter_records_no_proof(self):
+        # B1072: a box that could not be read is not an empty box, so it cannot restart a saved review.
+        def run(command, **kwargs):
+            if command[1] == 'capture-pane' and self.enters:
+                return Mock(stdout='redrawing')
+            return self.run_tmux(command, **kwargs)
+
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.reset_pane(agent)
+                proof = {}
+                with self.assertRaises(terminal.DeliveryUncertain):
+                    terminal.submit(self.entry, self.message, run, proof=proof)
+                self.assertEqual(proof, {})
 
     def test_unverified_input_during_retry_window_leaves_delivery_unconfirmed(self):
         self.swallow = 1
@@ -2193,7 +2416,7 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertEqual(self.enters, [])
 
     def test_unseen_paste_cannot_prove_delivery_with_a_retry(self):
-        self.paste_delay, self.swallow = .3, 1
+        self.paste_delay, self.swallow = terminal.PASTE_BUDGET + .1, 1
         proof = {}
         with self.assertRaises(terminal.DraftUnverified):
             terminal.submit(self.entry, self.message, self.run_tmux, proof=proof)
@@ -2414,7 +2637,8 @@ class PermissionsAttentionTests(unittest.TestCase):
 
 class KeyRouteTests(unittest.TestCase):
     retry_frame = frame('recently_blocked', 'ansi').replace(
-        'No recent blocks. Commands auto mode blocks will appear here.', '❯ Pending command').replace(
+        'No recent blocks. Commands auto mode blocks will appear here.',
+        'Commands auto mode recently blocked. Approving adds no rule.\n\n   ❯ 1. ✘ Pending command').replace(
         '↓ to select', 'r to retry')
 
     def setUp(self):

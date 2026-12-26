@@ -97,6 +97,18 @@ const cases = [
     assert.equal(pane.data, 'first\rnext')  // the pane model drops a DEL on an empty line; the raw bytes do not
     return pane
   }],
+  ['after a key from the key row, autocorrect does not delete at the new place', async page => {
+    const { insert } = await androidIme(page)
+    await insert('teh')
+    await page.evaluate(selector => {
+      window.terminalIme.terminalInput(window.term)('\r')
+      document.querySelector(selector).dispatchEvent(new Event(window.terminalIme.KEY_SENT))
+    }, textarea)
+    await insert('the ')
+    const pane = await assertPane(page, 'the ', ['teh'])
+    assert.equal(pane.data, 'teh\rthe ')
+    return pane
+  }],
   ['Android hardware keyboard sends each character once', hardwareKeyboard],
   ['desktop typing and paste use xterm', desktopTypingAndPaste, 'desktop'],
   ['a missing send API warns and leaves xterm active', async page => {

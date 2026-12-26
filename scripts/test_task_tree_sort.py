@@ -58,6 +58,8 @@ class FakeTmux:
 
     def run(self, cmd, **kwargs):
         action = cmd[1]
+        if action == 'capture-pane':  # send reads the helper's screen first: an empty one has no usage-limit menu
+            return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
         if action == 'display-message':
             if cmd[3] == '-t':
                 pane = cmd[4]
@@ -345,7 +347,7 @@ class TaskTreeSortTests(unittest.TestCase):
         def deliver():
             agent_tabs.serve(handler, {'action': 'send', 'session': '%1', 'pane': '%2', 'message': 'Follow up'},
                              sessions=lambda: entries, folder=None, snapshot=None, last_reply=lambda _: 'Last reply',
-                             run=hook, lock=send_lock, status=lambda _: {'state': 'Idle'}, send=lambda *_: 'submitted',
+                             run=hook, lock=send_lock, status=lambda _: {'state': 'Idle'}, send=lambda *_, sender: 'submitted',
                              timeline=None)
             return handler.respond.call_args.args[0]
 

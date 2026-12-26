@@ -1,17 +1,18 @@
 /* The footer's host name and its list of other Tether servers. The list opens upward, over the session list, in a portal so a clipped sidebar cannot cut it. */
 .host-menu-root { position: relative; flex: 1 1 auto; min-width: 0; }
 .host-switch { display: flex; width: 100%; align-items: center; gap: 8px; min-width: 0; max-width: 100%; min-height: var(--control); margin-left: -8px; padding: 0 8px; border-radius: var(--radius); color: var(--muted); font-size: 12px; }
-.host-switch:hover, .host-switch[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+.host-switch[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+@media (hover: hover) { .host-switch:hover { background: var(--hover); color: var(--text); } }
 .host-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .host-switch-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .host-switch svg { flex: none; opacity: .7; }
 
-.host-menu { position: fixed; z-index: 60; width: min(300px, calc(100vw - 32px)); max-height: min(70vh, 480px); overflow-y: auto; padding: 6px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); box-shadow: 0 6px 24px #0000001f; color: var(--text); font-size: 14px; }
+.host-menu { position: fixed; z-index: 60; width: min(300px, calc(100vw - 32px)); max-height: min(70vh, 480px); overflow-y: auto; overscroll-behavior: contain; padding: 6px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); box-shadow: 0 6px 24px #0000001f; color: var(--text); font-size: 14px; }
 .host-row { display: flex; align-items: center; gap: 4px; border-radius: var(--radius); }
 .host-row.current { gap: 12px; min-height: 48px; padding: 0 12px; }
 .host-row.current > svg { flex: none; margin-left: auto; color: var(--accent-ink); }
 .host-open { display: flex; flex: 1; align-items: center; gap: 12px; min-width: 0; min-height: 48px; padding: 0 4px 0 12px; border-radius: var(--radius); color: inherit; text-decoration: none; }
-.host-open:hover { background: var(--hover); }
+@media (hover: hover) { .host-open:hover { background: var(--hover); } }
 .host-open:focus-visible, .host-add:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .host-text { display: flex; flex-direction: column; min-width: 0; }
 .host-name, .host-address { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -21,7 +22,7 @@
 .host-note { margin: 4px 12px 8px; color: var(--muted); font-size: 13px; line-height: 1.4; }
 .host-add { display: flex; align-items: center; gap: 12px; width: 100%; min-height: var(--control-lg); margin-top: 4px; padding: 0 12px; border-top: 1px solid var(--line); border-radius: 0 0 var(--radius) var(--radius); color: var(--muted); font-size: 14px; text-align: left; }
 .host-row + .host-add, .host-row.current + .host-add { padding-top: 6px; }
-.host-add:hover { color: var(--text); background: var(--hover); }
+@media (hover: hover) { .host-add:hover { color: var(--text); background: var(--hover); } }
 
 .host-form { display: grid; gap: 10px; margin-top: 4px; padding: 10px 8px 4px; border-top: 1px solid var(--line); }
 .host-form label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }

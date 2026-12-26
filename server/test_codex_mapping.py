@@ -1,6 +1,6 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 import io
 import json
 import os
@@ -1656,6 +1656,22 @@ class CodexSendTests(unittest.TestCase):
             with self.assertRaises(Marked):
                 server.submit_locked('hello', {'agent': 'codex', 'id': '%fixture'})
         note.assert_called_once_with({'agent': 'codex', 'id': '%fixture'}, keep=None)
+
+    def test_a_failed_send_logs_its_reason_without_the_message(self):
+        import server
+        config = {'agent': 'claude', 'id': '%fixture'}
+        error = terminal_input.DeliveryUncertain()
+        error.__cause__ = subprocess.TimeoutExpired(['tmux', 'send-keys', '-l', 'private words'], 5)
+        with patch.object(server, 'terminal_submit', side_effect=error), \
+                patch.object(server.pane_transition, 'check'), patch.object(server, '_require_writable'), \
+                patch.object(server.ask_bridge, 'screen_reply', return_value=nullcontext()), \
+                patch('sys.stderr', new_callable=io.StringIO) as journal, \
+                self.assertRaises(terminal_input.DeliveryUncertain):
+            server.submit_locked('private words', config, exact=True)
+        line = journal.getvalue()
+        self.assertRegex(line, r'^Send to %fixture \(claude\) failed after \d+\.\ds, 13 characters, load \d+: DeliveryUncertain: ')
+        self.assertIn('(cause: TimeoutExpired: send-keys)', line)
+        self.assertNotIn('private', line)
 
     def test_upload_paths_are_messages_and_only_local_commands_capture_terminal_replies(self):
         import server

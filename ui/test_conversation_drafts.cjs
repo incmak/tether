@@ -173,7 +173,7 @@ async function beginRecovery({ page, hold }, action) {
 async function sendFromBox(page, box, thread, message) {
   await box.fill(message)
   const [request] = await Promise.all([requestFor(page, 'message'), box.press('Control+Enter')])
-  assert.deepEqual(request.postDataJSON(), { session: pane.id, thread, message })
+  assert.deepEqual(request.postDataJSON(), { session: pane.id, thread, message, send: request.postDataJSON().send })
 }
 
 async function refuse(page, hold, endpoint, act, json, status = 409) {
@@ -326,7 +326,7 @@ async function main() {
         const error = 'The server refused these answers.'
         const submit = () => width === 320 ? second.press('Enter') : send.click()
         const request = await refuse(page, hold, 'ask-answer', submit, { error }, 400)
-        assert.deepEqual(request.answers, { 'Which layout?': cjk, 'Which details?': 'Dates' })
+        assert.deepEqual(request.answers, { 'Which layout?': { other: cjk }, 'Which details?': { selected: [], other: 'Dates' } })
         const alert = dock.getByRole('alert')
         await alert.waitFor()
         assert.equal(await alert.textContent(), error)
@@ -354,8 +354,9 @@ async function main() {
       await run('composer send shows the guard refusal and keeps the draft', width, {}, async ({ page, box, hold }) => {
         const message = 'Composer text to keep'
         await box.fill(message)
-        assert.deepEqual(await refuse(page, hold, 'message', () => box.press('Control+Enter'),
-          { error: applying, hold: true }), { session: pane.id, thread: pane.thread, message })
+        const { send, ...sent } = await refuse(page, hold, 'message', () => box.press('Control+Enter'), { error: applying, hold: true })
+        assert.equal(typeof send, 'string')
+        assert.deepEqual(sent, { session: pane.id, thread: pane.thread, message })
         await checkRefusal(page, applying, threadChanged)
         assert.equal(await box.inputValue(), message)
         await refuse(page, hold, 'message', () => box.press('Control+Enter'), { error: 'Conversation changed.' })
@@ -415,13 +416,34 @@ async function main() {
           const quickBox = page.locator('.side-pin-quick textarea')
           const message = 'Quick reply to keep'
           await quickBox.fill(message)
-          assert.deepEqual(await refuse(page, hold, 'message', () => quickBox.press('Enter'),
-            { error: applying, hold: true }), { session: pane.id, thread: pane.thread, message })
+          const { send, ...sent } = await refuse(page, hold, 'message', () => quickBox.press('Enter'),
+            { error: applying, hold: true })
+          assert.ok(send)
+          assert.deepEqual(sent, { session: pane.id, thread: pane.thread, message })
           await checkRefusal(page, applying, chatChanged)
           assert.equal(await quickBox.inputValue(), message)
           await refuse(page, hold, 'message', () => quickBox.press('Enter'), { error: 'Conversation changed.' })
           await page.getByText(chatChanged, { exact: true }).waitFor()
           assert.equal(await quickBox.inputValue(), message)
+        })
+      await run('A Quick Reply closed during the delivery check does not touch the next one', width,
+        { initial: working, prefs: { sidePins: [{ pane: pane.id }] } }, async ({ page, advance, hold }) => {
+          await page.locator('.side-pin-bubble, .pins-status-chip').click()
+          const toggle = page.locator('.side-pin-action')
+          await toggle.click()
+          const quickBox = page.locator('.side-pin-quick textarea')
+          const said = { id: '9', text: 'First reply', role: 'user' }
+          await quickBox.fill(said.text)
+          await refuse(page, hold, 'message', () => quickBox.press('Enter'),
+            { error: 'Tether pressed Enter, so delivery is unconfirmed.', draft: false, code: 'delivery-unconfirmed' }, 503)
+          await page.locator('.side-pin-quick').getByText('Checking delivery…').waitFor()
+          await toggle.click()
+          await quickBox.waitFor({ state: 'detached' })
+          await toggle.click()
+          await quickBox.and(page.locator(':enabled')).fill('Second reply')
+          await advance(pane.thread, { ...working, messages: [{ id: '8', text: 'The first one arrived', role: 'assistant', time }, { ...said, time: new Date().toISOString() }] })
+          await page.waitForTimeout(4500)  // longer than the time between two reads of the check
+          assert.equal(await quickBox.inputValue(), 'Second reply', 'The old check must not close or clear the new reply')
         })
       await run('same pane reset isolates drafts and offers explicit recovery', width, {}, async ({ page, box, advance }) => {
         await box.fill('Old conversation draft')
@@ -444,7 +466,7 @@ async function main() {
         await box.fill('/clear')
         await page.getByRole('option', { name: /clear/i }).waitFor()
         const [request] = await Promise.all([requestFor(page, 'message'), box.press('Control+Enter')])
-        assert.deepEqual(request.postDataJSON(), { session: pane.id, thread: pane.thread, message: '/clear' })
+        assert.deepEqual(request.postDataJSON(), { session: pane.id, thread: pane.thread, message: '/clear', send: request.postDataJSON().send })
         await draftIs(page, box, '')
         await advance(second)
         assert(await box.evaluate(input => input === document.activeElement), 'A reset from the composer must retain focus')
@@ -569,7 +591,7 @@ async function main() {
           { name: 'fresh.txt', session: pane.id, thread: second },
         ])
         const [send] = await Promise.all([requestFor(page, 'message'), page.getByRole('button', { name: 'Send message', exact: true }).click()])
-        assert.deepEqual(send.postDataJSON(), { session: pane.id, thread: second, message: '/fixture/uploads/fresh.txt' })
+        assert.deepEqual(send.postDataJSON(), { session: pane.id, thread: second, message: '/fixture/uploads/fresh.txt', send: send.postDataJSON().send })
         await page.getByRole('button', { name: 'Remove fresh.txt', exact: true }).waitFor({ state: 'hidden' })
       })
     }

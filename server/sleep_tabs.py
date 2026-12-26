@@ -20,6 +20,7 @@ import audit
 import auto_resume
 import continuations
 import delegate
+import helper_close
 import helper_tabs
 import live
 import needs
@@ -94,6 +95,7 @@ def _entry(entries, pane):
     return next((entry for entry in entries if entry['id'] == pane), None)
 
 
+DIRECT = 'A direct tab cannot sleep yet. Switch it to the terminal first.'
 # Every server-side veto has one final read. A file-backed activity observation
 # is valid only while every source it used still has the same identity and version.
 BLOCKERS = {
@@ -139,6 +141,11 @@ def _reason(key):
 def _status_blockers(status):
     if status.get('state') == 'Working':
         yield 'busy'
+    hold = helper_close.background_work_hold(status)
+    if hold == 'unreadable':
+        yield 'busy'
+    elif hold == 'background':
+        yield 'tasks'
     for item, key in (('approval', 'permission'), ('attention', 'prompt'), ('tasks', 'tasks'), ('crons', 'crons')):
         if status.get(item):
             yield key
@@ -466,6 +473,8 @@ def eligibility(entry, thread, *, entries, web_draft, browser_grant, run=subproc
         return [_reason('dead')]
     if entry['agent'] not in ('claude', 'codex') or not isinstance(thread, str) or not terminal_input.UUID.fullmatch(thread):
         return [_reason('agent')]
+    if entry.get('agent_channel') == 'acp':
+        return [DIRECT]
     if entry.get('thread') != thread or entry.get('pending_conversation'):
         return [_reason('identity')]
     reasons = []
@@ -538,6 +547,8 @@ def _bounded_binding(entry, check_time):
             raise Refused(CHANGED)
         if registry.get('status') == 'busy':
             raise Refused(_reason('busy'))
+        if registry.get('status') in terminal_input.CLAUDE_BACKGROUND_STATUSES:
+            raise Refused(_reason('tasks'))
         if registry.get('status') == 'waiting':
             blocker = 'permission' if terminal_input.waiting_approval(registry, now=float('inf')) else 'prompt'
             raise Refused(_reason(blocker))

@@ -88,7 +88,8 @@ export default function SourceEditor({ initial, path, line, handleRef, onDirty, 
     clean = view.state.doc
     handleRef.current = {
       text: () => view.state.doc.toString(),
-      saved: () => { clean = view.state.doc; if (dirty) { dirty = false; latest.current.onDirty(false) } },
+      dirty: () => !view.state.doc.eq(clean),
+      saved: text => { clean = view.state.toText(text); dirty = !view.state.doc.eq(clean); latest.current.onDirty(dirty) },
     }
     if (line && line <= view.state.doc.lines) {
       const at = view.state.doc.line(line).from

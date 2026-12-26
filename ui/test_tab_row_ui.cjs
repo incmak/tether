@@ -349,6 +349,13 @@ test('tab fit changes from the row, keyboard and touch tab menus, and Sidebar & 
   assert.deepEqual(errors, [])
 })
 
+// Delete, Backspace and the X ask first: the prompt offers Remove from recent beside Close.
+async function removeFromRecent(page) {
+  const button = page.getByRole('dialog').getByRole('button', { name: 'Remove from recent', exact: true })
+  await button.click()
+  await button.waitFor({ state: 'hidden' })
+}
+
 test('Recent dropdown stays pinned, searches across sessions, and returns focus on Escape', async t => {
   const browser = await getBrowser()
   t.after(() => browser.close())
@@ -368,7 +375,10 @@ test('Recent dropdown stays pinned, searches across sessions, and returns focus 
   const query = recent.getByRole('searchbox', { name: 'Search tabs' })
   await query.waitFor()
   const titles = () => recent.locator('.recent-pick').evaluateAll(rows => rows.map(row => row.title))
-  assert.deepEqual(await titles(), [
+  // Every open tab is listed: the saved recent order, after the tabs that are not in it yet, newest first.
+  const all = await titles()
+  assert.equal(all.length, 17)
+  assert.deepEqual(all.slice(-4), [
     'Draft the weekly plan · Planning', 'Fix chat history paging · Readable stacks 1',
     'Lead integration reviews · Readable stacks 1', 'Fix redundant status badges · Readable stacks 1',
   ])
@@ -386,6 +396,11 @@ test('Recent dropdown stays pinned, searches across sessions, and returns focus 
   await page.keyboard.press('ArrowDown')
   assert.match(await page.locator(':focus').getAttribute('title'), /^Fix redundant status badges/)
   await page.keyboard.press('Delete')
+  // The prompt replaces the list, so the button takes the focus back. Open the list again to see the result.
+  await recent.waitFor({ state: 'hidden' })
+  await removeFromRecent(page)
+  await toggle.click()
+  await query.fill('fix')
   assert.deepEqual(await titles(), ['Fix chat history paging · Readable stacks 1'])
   await query.fill('planning weekly')
   assert.deepEqual(await titles(), ['Draft the weekly plan · Planning'])
@@ -417,20 +432,21 @@ test('Recent strip shows at once when Strip is picked, shares the tab sizing and
   // B517 saves both keys of the choice, so another tab and the next load show the strip too.
   await prefsSettled(page, { prefs: { recentMode: 'strip', recentStrip: true } })
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
-  assert.equal((await shell.boundingBox()).height, 32)
+  assert.equal((await shell.boundingBox()).height, 36)
   const top = await row.boundingBox()
   assert.ok((await shell.boundingBox()).y >= top.y + top.height)
-  assert.equal(await shell.getByRole('group', { name: 'Layout choices' }).getByRole('button').count(), 5)
-  assert.equal(await strip.getAttribute('data-tab-fit'), 'squeeze')
-  assert.equal((await active.boundingBox()).width, 176)
+  assert.equal(await shell.getByRole('group', { name: 'Layout choices' }).getByRole('button').count(), 6)
+  // The strip lists every open tab, so it always scrolls sideways at the full tab width.
+  assert.equal(await strip.getAttribute('data-tab-fit'), 'scroll')
+  assert.equal((await active.boundingBox()).width, 160)
   assert.equal(await active.locator('.workspace-tab-icon .lucide-bot').count(), 1)
   assert.equal(await active.locator('.workspace-tab-icon .task-dot').count(), 1)
   assert.equal(await active.locator('small').innerText(), 'Readable stacks 1')
   assert.equal(await active.locator('.recent-open').evaluate(el => getComputedStyle(el).fontWeight), '600')
-  assert.equal(await active.evaluate(el => getComputedStyle(el, '::after').content), 'none')
+  assert.equal(await active.evaluate(el => getComputedStyle(el, '::after').content), '""', 'the current tab has the curved foot of the top row')
   await row.locator('.tab-add').click({ button: 'right' })
   await page.getByRole('menuitemradio', { name: 'Scroll sideways' }).click()
-  assert.ok(await strip.locator('.workspace-tab-cell').evaluateAll(cells => cells.every(cell => cell.getBoundingClientRect().width === 150)))
+  assert.ok(await strip.locator('.workspace-tab-cell').evaluateAll(cells => cells.every(cell => cell.getBoundingClientRect().width === 160)))
   await overlaysClosed(page)
   await page.reload()
   await strip.waitFor()
@@ -476,11 +492,11 @@ test('Recent strip shows at once when Strip is picked, shares the tab sizing and
   const settings = page.getByRole('dialog', { name: 'Settings' })
   await settings.getByRole('button', { name: 'Sidebar & chat' }).first().click()
   const setting = settings.getByRole('group', { name: 'Recent tabs', exact: true })
-  assert.ok(await setting.getByRole('radio', { name: 'Strip' }).isChecked())
+  assert.ok(await setting.getByRole('radio', { name: 'Strip', exact: true }).isChecked())
   // The Settings choice acts the same way as the menu.
   await setting.getByRole('radio', { name: 'Dropdown' }).check()
   await shell.waitFor({ state: 'hidden' })
-  await setting.getByRole('radio', { name: 'Strip' }).check()
+  await setting.getByRole('radio', { name: 'Strip', exact: true }).check()
   await shell.waitFor()
   await setting.getByRole('radio', { name: 'Dropdown' }).check()
   await shell.waitFor({ state: 'hidden' })
@@ -525,7 +541,7 @@ test('Recent tabs show after Add in Tab row mode and remember the mode', async t
   assert.equal(await openChip.getAttribute('title'), 'Draft the weekly plan · Planning')
   assert.equal(await chip.locator('small').count(), 0)
   assert.equal(await chip.locator('.workspace-tab-icon').count(), 1)
-  assert.equal(await chip.getByRole('button', { name: 'Remove Draft the weekly plan from recent tabs' }).getAttribute('tabindex'), '-1')
+  assert.equal(await chip.getByRole('button', { name: 'Close or remove Draft the weekly plan' }).getAttribute('tabindex'), '-1')
   const { width, height } = await chip.boundingBox()
   assert.equal(height, 28)
   assert.ok(width >= 96 && width <= 180, `chip width ${width} is within 96–180 px`)
@@ -602,12 +618,15 @@ test('Tab row recent tabs move keyboard focus as chips are navigated and removed
   assert.ok(await focused(first), 'Home focuses the first chip')
   await page.keyboard.press('ArrowRight')
   await page.keyboard.press('Delete')
+  await removeFromRecent(page)
   assert.equal(await second.count(), 0)
   assert.ok(await focused(last), 'Delete gives focus to the next chip')
   await page.keyboard.press('Backspace')
+  await removeFromRecent(page)
   assert.equal(await last.count(), 0)
   assert.ok(await focused(first), 'Backspace on the last chip gives focus to the previous chip')
   await page.keyboard.press('Delete')
+  await removeFromRecent(page)
   assert.equal(await group.count(), 0, 'the empty group and its divider leave the row')
   assert.ok(await focused(row.locator('.recent-picker-toggle')), 'the chevron gets focus when no chips remain')
   assert.deepEqual(errors, [])
@@ -710,7 +729,7 @@ test('Show recent tabs switches Tab row mode to Strip in a desktop layout withou
   const menu = page.getByRole('dialog', { name: 'Search', exact: true })
   await menu.getByRole('combobox').fill('Show recent tabs')
   await menu.getByRole('option').filter({ has: page.getByText('Show recent tabs', { exact: true }) }).click()
-  await strip.getByRole('button', { name: 'Draft the weekly plan', exact: true }).waitFor()
+  await strip.getByRole('button', { name: 'Draft the weekly plan, Planning', exact: true }).waitFor()
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).recentMode), 'strip')
   assert.deepEqual(errors, [])
 })
@@ -727,7 +746,7 @@ test('Recent strip session names are readable on both current and inactive tabs'
         const row = page.locator('.desktop-top-tabs > .recent-tabs-row')
         const captions = row.locator('.recent-tab-label small')
         await captions.first().waitFor()
-        assert.equal((await row.boundingBox()).height, 32)
+        assert.equal((await row.boundingBox()).height, 36)
         const samples = await captions.evaluateAll(labels => {
           const context = document.createElement('canvas').getContext('2d')
           const luminance = color => {
@@ -748,7 +767,7 @@ test('Recent strip session names are readable on both current and inactive tabs'
               fits: caption.top >= tab.top && caption.bottom <= tab.bottom && caption.height >= 22 }
           })
         })
-        assert.equal(samples.length, 3)
+        assert.equal(samples.length, await row.locator('.recent-open').count(), 'every open tab names its session')
         assert.equal(samples.filter(sample => sample.current).length, 1)
         assert.ok(samples.every(sample => sample.size >= 11 && sample.contrast >= 4.5 && sample.fits), JSON.stringify(samples))
         t.diagnostic(samples.map(sample => `${sample.current ? 'current' : 'inactive'} ${sample.size}px, ${sample.contrast.toFixed(2)}:1`).join(' / '))

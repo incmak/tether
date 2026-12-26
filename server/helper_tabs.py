@@ -16,6 +16,7 @@ import json
 import re
 import subprocess
 import sys
+import syslog
 import threading
 import time
 import unicodedata
@@ -98,7 +99,7 @@ def verified_thread(entry):
     if entry is None:
         return None
     agent = entry.get('agent')
-    if agent == 'claude' and not entry.get('registry'):
+    if agent == 'claude' and not entry.get('registry') and entry.get('agent_channel') != 'acp':
         return None
     if agent == 'codex' and (entry.get('codex_binding') not in BOUND or entry.get('codex_unresolved')):
         return None
@@ -205,6 +206,29 @@ def mark_reported(pane, owner_pane, owner_thread, run, now=time.time):
     except (Stale, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         print(f'helper report mark failed for {pane}: {exc!r}', file=sys.stderr)
         return False
+
+
+def log_move_failure(pane, exc):
+    syslog.syslog(f'tether: helper record of {pane} not moved after /clear: {exc!r}')
+
+
+def rebind(pane, old, new, run):
+    """/clear in this pane made conversation `new` from `old`: every record that names `old` now names `new`.
+
+    Only the Claude hook calls this, with that proof (claude_hooks.link_cleared)."""
+    if not (PANE.fullmatch(pane) and UUID.fullmatch(old) and UUID.fullmatch(new)):
+        return
+    with record_lock():
+        for other, options in read_panes(run).items():
+            record = options.record or {}
+            changes = {f'{side}_thread': new for side in ('owner', 'home', 'root')
+                       if record.get(f'{side}_pane') == pane and record.get(f'{side}_thread') == old}
+            if not changes:
+                continue
+            try:
+                write_record(other, record, dict(record, **changes), run)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:  # one gone pane stops no other
+                log_move_failure(other, exc)
 
 
 def placement_owner(record):
@@ -381,7 +405,7 @@ def reply_ask_id(pane, thread):
     return ask['id'] if ask and ask.get('kind') == 'reply' else None
 
 
-def send_message(body, caller, entries, run, status, send, last_reply, lock, before_send=None, *, answered=False):
+def send_message(body, caller, entries, run, status, send, last_reply, lock, before_send=None, *, answered=False, clear_limit=None):
     """answered: refuse unless the helper is Idle and has replied since the last send (a reused test tab, B1149)."""
     pane = _pane(body)
     message = body.get('message')
@@ -408,6 +432,17 @@ def send_message(body, caller, entries, run, status, send, last_reply, lock, bef
         state = status(helper)['state']
         if state == 'Unavailable':
             raise RuntimeError('Messaging is unavailable for that helper.')
+        # The usage-limit menu asks nothing of the helper's owner: close it, then deliver as to an idle tab (B159).
+        # The screen decides, not the state: a menu that just opened can still read as Idle.
+        try:
+            if not answered and clear_limit is not None and clear_limit(helper):
+                state = 'Idle'
+        except BaseException:  # a refused send also undoes the conversation bindings made by check()
+            try:
+                write_record(pane, record, original, run)
+            except Exception:
+                pass
+            raise
         if state in ('Approval', 'Input needed'):
             raise RuntimeError('That helper waits on a prompt. Use wait to read it, then ask the user to answer it.')
         if answered and (state != 'Idle' or digest(last_reply(helper)) == record.get('before')):
@@ -456,7 +491,7 @@ def _approval_prompt(text, options):
     return choices[:MAX_PROMPT]
 
 
-def poll(body, caller, entries, run, status, last_reply, timeline, now=time.time):
+def poll(body, caller, entries, run, status, last_reply, timeline, now=time.time, reply_cut=None):
     pane = _pane(body)
     running = {'status': 'running', 'pane': pane}
     with record_lock():
@@ -504,7 +539,7 @@ def poll(body, caller, entries, run, status, last_reply, timeline, now=time.time
     if turn_seen:
         mark_reported(pane, caller['id'], verified_thread(caller), run, now)
         return {'status': 'finished', 'pane': pane, 'reply': reply[:MAX_REPLY],
-                'truncated': len(reply) > MAX_REPLY}
+                'truncated': len(reply) > MAX_REPLY or bool(reply_cut and reply_cut(helper, reply))}
     if current - record['sent_at'] >= NO_TURN_GRACE:
         return {'status': 'no_turn', 'pane': pane, 'state': state}
     return dict(running, state=state)

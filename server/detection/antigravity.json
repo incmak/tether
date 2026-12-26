@@ -47,9 +47,9 @@
       "comment": "Find the rule that ends the Antigravity startup banner."
     },
     "AGY_STATUS_ROW": {
-      "regex": "^[⠁-⣿] {2}\\S",
+      "regex": "^[⠁-⣿] {1,2}\\S",
       "flags": [],
-      "comment": "Find the unindented Braille spinner followed by status text."
+      "comment": "Find the unindented Braille spinner followed by status text: one space since agy 1.6.2, two before."
     },
     "AGY_STATUS_TIP": {
       "regex": "^└ Tip: ",

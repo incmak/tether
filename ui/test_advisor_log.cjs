@@ -37,6 +37,7 @@ const project = { id: PID, name: 'web', revision: 1, budget: 10000, budget_min: 
 const levels = [0, 1, 2, 3, 4].map(level => ({ level, name: `Level ${level}`, summary: 'Rules for this level.' }))
 const pane = { id: '%1', tmux_session: '$1', label: 'Advisor log test', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 'adv-thread', approval: null }
 const fixture = {
+  outcomes: { outcomes: [] },
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
   sessions: { sessions: [pane], default_thread: pane.thread },
   chat: { messages: [{ id: 'm1', role: 'user', text: 'Hello', time: '2026-11-15T08:00:00Z' }], busy: false, thread: pane.thread, agent: 'claude', writable: true, session: pane.id, earlier: 0, limit: 100, state: 'Idle', approval: null },

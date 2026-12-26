@@ -3,11 +3,29 @@ from datetime import datetime
 import json
 import math
 import os
+import re
+import sys
 import tempfile
-import time
 
 import paths
 import saved_accounts
+
+RETRY_AFTER = 60  # seconds before a failed check runs again; doubled for each further failure
+
+
+def recheck_after(failures, max_age):
+    """Seconds to wait after the last check. A failed check is not an answer, so it never counts as fresh for max_age."""
+    return min(max_age, RETRY_AFTER * 2 ** (failures - 1)) if failures else max_age
+
+
+def log_failure(agent, reason, failures, seconds):
+    """A journal line for failure 1, 2, 4, 8… in a row: the watch goes on for as long as an agent is missing or signed out.
+    The reason can quote an agent, so it loses line breaks and email addresses."""
+    if failures & (failures - 1):
+        return
+    reason = re.sub(r'\S+@\S+', '[email]', ' '.join(str(reason).split()))[:300]
+    print(f'plan usage check failed: agent={agent} failures={failures} seconds={seconds:.1f} reason={reason}',
+          file=sys.stderr, flush=True)
 
 
 def save(agent, report):
@@ -59,10 +77,3 @@ def headline(windows):
         for i, window in enumerate(windows):
             window['headline'] = i == index
     return windows
-
-
-def current_windows(windows, now=None):
-    now = time.time() if now is None else now
-    return [dict(window, percent=0, resets_at=None)
-            if isinstance(window.get('resets_at'), (int, float)) and window['resets_at'] <= now
-            else dict(window) for window in windows]

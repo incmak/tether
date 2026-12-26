@@ -16,6 +16,8 @@ const schemes = load('src/schemes.ts', name => { assert.equal(name, './tones'); 
 const { contrast, mix, luminance, accentFill, accentInk, markTone, layoutTagTone, TAG_TONES, HOVER_SHARE, TINT_SHARE } = tones
 const SURFACES = ['bg', 'sidebar', 'surface', 'bubble', 'hover']
 const warningShare = Number(readFileSync('src/App.css', 'utf8').match(/\.context-mark \{[^}]+var\(--error\) (\d+)%/)[1]) / 100
+// B1546: the red "Not checked" callout. Its label is --error text on the callout's --error tint of --surface.
+const notCheckedShare = Number(readFileSync('src/App.css', 'utf8').match(/\.not-checked \{[^}]+background: color-mix\(in srgb, var\(--error\) (\d+)%, var\(--surface\)\)/)[1]) / 100
 const tabletUsageShare = Number(readFileSync('src/TabletRail.css', 'utf8').match(/\.tablet-rail-attention \{[^}]+var\(--attention\) (\d+)%/)[1]) / 100
 const compactRollups = readFileSync('src/SidebarCompact.css', 'utf8').match(/:is\(\.side-mode-count, \.rollup\) \{([^}]*)\}/)[1]
 const compactPillFill = Number(compactRollups.match(/var\(--attention\) (\d+)%, transparent/)[1]) / 100
@@ -83,6 +85,9 @@ function check(name, p) {
     at(`ar-chip.${cls} dot`, chipDots[token], bg, 3)
   }
   if (p.bubble) at('ar-chip.off text', p.muted, p.bubble, 4.5)
+  const noteBg = mix(chipTokens.error, p.surface, notCheckedShare)
+  at('not-checked label', chipTokens.error, noteBg, 4.5)
+  at('not-checked text', p.text, noteBg, 4.5)
 }
 const vars = text => Object.fromEntries([...text.matchAll(/--([a-z-]+):\s*(#[0-9a-f]{6})\b/g)].map(m => [m[1], m[2]]))
 const palette = v => ({ bg: v.bg, sidebar: v.sidebar, surface: v.surface, bubble: v.bubble, hover: v.hover, muted: v.muted, text: v.text, accent: v.accent, accentText: v['accent-text'], fill: v['accent-fill'], ink: v['accent-ink'] })

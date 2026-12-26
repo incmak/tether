@@ -11,7 +11,7 @@ function loadConfig() {
   const source = ts.transpileModule(readFileSync(join(__dirname, 'vite.config.ts'), 'utf8').replaceAll('import.meta.url', '__filename'),
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText
   const stub = () => ({ default: () => ({}) })
-  const modules = { vite: () => ({ defineConfig: value => value }), '@vitejs/plugin-react': stub, '@tailwindcss/vite': stub }
+  const modules = { './uiNames': () => ({ uiNames: () => ({}) }), vite: () => ({ defineConfig: value => value }), '@vitejs/plugin-react': stub, '@tailwindcss/vite': stub }
   new Function('exports', 'require', '__filename', source)(exports, name => modules[name] ? modules[name]() : require(name), join(__dirname, 'vite.config.ts'))
   return exports
 }

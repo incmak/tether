@@ -1,0 +1,40 @@
+ [38;5;174m▝▝   ▝▝   [38;5;248m/workspace/probe-repo[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mUse the Agent tool once, subagent_type [39m
+  [38;5;231mgeneral-purpose, run_in_background true, [39m
+  [38;5;231mdescription "Probe agent", prompt: Use Bash [39m
+  [38;5;231monce in the foreground with the command [39m
+  [38;5;231mpython3 -c "import time; time.sleep(170)" and[39m
+  [38;5;231mthen reply done.   Then reply with the word [39m
+  [38;5;231mstarted and end your turn.[39m
+
+[38;5;114m[49m● [1m[39mAgent[0m(Probe agent)
+  [38;5;248m⎿  [39mBackgrounded agent [38;5;248m(↓ to manage ·…[39m
+
+[38;5;231m● [39mstarted
+
+[38;5;248m✻ Waiting for [1m1 [0m[38;5;248mbackground agent to finish[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mUse Bash once in the foreground (not in the [39m
+  [38;5;231mbackground) with the command: python3 -c [39m
+  [38;5;231m"import time; time.sleep(60)"   Then reply [39m
+  [38;5;231mdone.[39m
+
+[49m  [1mBash[0m(python3 -c "import time; time.sleep(60)")
+  [38;5;248m⎿  Running…[39m [38;5;248m(4s)[39m
+     [38;5;248m(ctrl+b twice to run in background)[39m
+
+[38;5;174m· [38;5;180mCogitating… [38;5;248m(23s · ↓ 100 tokens)[39m
+  [38;5;248m⎿  Tip: Run claude --continue or claude[39m
+     [38;5;248m--resume to resume a session[39m
+
+[38;5;244m────────────────────────────────────────────────
+[38;5;248m❯ [39m
+[38;5;244m────────────────────────────────────────────────
+  [38;5;248mHaiku 5.5 | ctx 9% (34k/1000k) | 7d 35% | e…[39m
+[38;5;248m  ⏸ manual mode on · esc to interrupt · ↓ to …[39m
+
+  [1m● main[0m
+  [38;5;248m◯ general-purpose  Pro… 28s · ↓ 21.6k tokens[39m
+

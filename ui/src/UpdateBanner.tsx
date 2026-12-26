@@ -1,11 +1,13 @@
 import { Spinner } from './Skeleton'
-import { useSyncExternalStore } from 'react'
+import { useState, useSyncExternalStore } from 'react'
 import { X } from 'lucide-react'
 import { errorText, request } from './api'
 import { reloadPage } from './backNav'
+import { ReleaseNotesDialog } from './ReleaseNotes'
+import { fetchReleaseNotes, findRelease, parseReleaseMarkdown, type ReleaseEntry } from './releaseNotes'
 
 interface Run { state: 'running' | 'failed' | 'done'; target: string; error?: string }
-interface Update { current?: string; latest: string | null; available: boolean; url: string; mode: 'notify' | 'auto' | 'off'; checking: boolean; can_update?: boolean; run?: Run | null }
+interface Update { current?: string; latest: string | null; available: boolean; url: string; notes?: string; mode: 'notify' | 'auto' | 'off'; checking: boolean; can_update?: boolean; run?: Run | null }
 interface Stage { state: 'running' | 'failed' | 'done'; target: string; error?: string }
 interface View { update: Update | null; stage: Stage | null }
 
@@ -99,13 +101,39 @@ function subscribe(listener: () => void) {
 
 export function UpdateBanner() {
   const shown = useSyncExternalStore(subscribe, () => view, () => null)
+  const [notesOpen, setNotesOpen] = useState(false)
+  const [notesEntry, setNotesEntry] = useState<ReleaseEntry | null>(null)
+  const [notesLoading, setNotesLoading] = useState(false)
   if (!shown) return null
+  const openDetails = (version: string, markdown?: string, url?: string, preferLocal = false) => {
+    setNotesOpen(true)
+    if (!preferLocal && markdown?.trim()) {
+      setNotesEntry(parseReleaseMarkdown(version, markdown, url))
+      setNotesLoading(false)
+      return
+    }
+    setNotesLoading(true)
+    void fetchReleaseNotes().then(manifest => {
+      const local = findRelease(manifest, version)
+      setNotesEntry(local ?? parseReleaseMarkdown(version, markdown ?? '', url))
+      setNotesLoading(false)
+    })
+  }
   const active = shown.stage
   if (active?.state === 'done') {
-    return <div className="release-update-banner" role="status">
-      <span>Updated to {label(active.target)}</span>
-      <button type="button" className="primary sm" onClick={reloadPage}>Reload</button>
-    </div>
+    const version = label(active.target)
+    return <>
+      <div className="release-update-banner" role="status">
+        <span>Updated to {version}</span>
+        <div className="release-update-controls">
+          <button type="button" className="secondary sm" aria-haspopup="dialog"
+            onClick={() => openDetails(version, shown.update?.notes, shown.update?.url, true)}>Details</button>
+          <button type="button" className="primary sm release-update-action" onClick={reloadPage}>Reload</button>
+        </div>
+      </div>
+      {notesOpen && <ReleaseNotesDialog open={notesOpen} release={notesEntry} loading={notesLoading}
+        actionLabel="Reload now" onAction={reloadPage} onClose={() => setNotesOpen(false)} />}
+    </>
   }
   if (active?.state === 'running') {
     return <div className="release-update-banner" role="status">
@@ -117,15 +145,26 @@ export function UpdateBanner() {
   if (!available?.latest || !available.url.startsWith('https://')) return null
   const latest = available.latest
   const version = label(latest)
-  return <div className="release-update-banner">
-    <a href={available.url} target="_blank" rel="noopener noreferrer">Update available: {version}</a>
-    <button type="button" className="icon-button" aria-label={`Dismiss update ${version}`} onClick={() => {
-      dismissed = latest
-      stage = null
-      try { localStorage.setItem('tether-dismissed-update', dismissed ?? '') } catch { /* Keep dismissal for this page. */ }
-      notify()
-    }}><X size={16} aria-hidden="true" /></button>
-    {active?.state === 'failed' && <p className="release-update-error" role="alert">Update failed. {active.error}</p>}
-    {available.can_update && <button type="button" className="primary sm release-update-action" onClick={() => start(latest)}>{active?.state === 'failed' ? 'Try again' : 'Update now'}</button>}
-  </div>
+  return <>
+    <div className="release-update-banner">
+      <a href={available.url} target="_blank" rel="noopener noreferrer">Update available: {version}</a>
+      <button type="button" className="icon-button" aria-label={`Dismiss update ${version}`} onClick={() => {
+        dismissed = latest
+        stage = null
+        setNotesOpen(false)
+        try { localStorage.setItem('tether-dismissed-update', dismissed ?? '') } catch { /* Keep dismissal for this page. */ }
+        notify()
+      }}><X size={16} aria-hidden="true" /></button>
+      {active?.state === 'failed' && <p className="release-update-error" role="alert">Update failed. {active.error}</p>}
+      <div className="release-update-controls">
+        <button type="button" className="secondary sm" aria-haspopup="dialog"
+          onClick={() => openDetails(version, available.notes, available.url)}>Details</button>
+        {available.can_update && <button type="button" className="primary sm release-update-action" onClick={() => start(latest)}>{active?.state === 'failed' ? 'Try again' : 'Update now'}</button>}
+      </div>
+    </div>
+    {notesOpen && <ReleaseNotesDialog open={notesOpen} release={notesEntry} loading={notesLoading}
+      actionLabel={available.can_update ? 'Update now' : undefined}
+      onAction={available.can_update ? () => { setNotesOpen(false); start(latest) } : undefined}
+      onClose={() => setNotesOpen(false)} />}
+  </>
 }

@@ -1,0 +1,4 @@
+/* The media viewer has its own dark colors: keep the text of the message readable on its surface. */
+.file-toast { color: var(--text); display: flex; align-items: center; gap: 14px; }
+.file-toast button { flex: none; min-height: 28px; padding: 0 8px; border-radius: var(--radius-sm); color: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+@media (pointer: coarse) { .file-toast button { min-height: 44px; margin: -8px -8px -8px 0; padding: 0 12px; } }

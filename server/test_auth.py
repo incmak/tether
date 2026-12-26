@@ -1,4 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import errno
 import http.client
 import json
 import os
@@ -51,6 +52,114 @@ class LoginContrastTests(unittest.TestCase):
                     low, high = sorted((luminance(foreground), luminance(background)))
                     ratio = (high + 0.05) / (low + 0.05)
                     self.assertGreaterEqual(ratio, 4.5, f'{foreground} on {background} is {ratio:.2f}:1')
+
+
+class TokenFileTests(unittest.TestCase):
+    """B1025: only a missing token file gets a new token; a new token signs out every device."""
+
+    def setUp(self):
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.path = self.folder / 'token'
+        self.enterContext(mock.patch.object(auth, 'TOKEN_FILE', self.path))
+        self.enterContext(mock.patch.object(auth, '_token', [None, '']))
+
+    def assert_refused_and_kept(self, content):
+        with self.assertRaises(auth.TokenFileError) as error:
+            auth.token()
+        self.assertIn(str(self.path), str(error.exception))
+        self.assertEqual(self.path.read_bytes(), content)
+
+    def test_an_unusable_file_is_refused_and_kept(self):
+        for content in (b'', b' \n', b'\xff\xfe'):
+            with self.subTest(content=content):
+                self.path.write_bytes(content)
+                self.assert_refused_and_kept(content)
+
+    def test_a_read_or_stat_error_keeps_the_token(self):
+        for method, code in (('read_text', errno.EIO), ('read_text', errno.EMFILE), ('stat', errno.EACCES)):
+            with self.subTest(method=method, code=code):
+                self.path.write_text('kept\n')
+                auth._token[:] = [None, '']
+                real = getattr(Path, method)
+
+                def fail(path, *args, **kwargs):
+                    if path == self.path:
+                        raise OSError(code, os.strerror(code))
+                    return real(path, *args, **kwargs)
+
+                with mock.patch.object(Path, method, fail), self.assertRaises(auth.TokenFileError):
+                    auth.token()
+                self.assertEqual(auth.token(), 'kept')
+
+    def test_a_changed_file_is_read_again_when_its_time_is_the_same(self):
+        self.path.write_text('old-token\n')
+        self.assertEqual(auth.token(), 'old-token')
+        stamp = self.path.stat().st_mtime_ns
+        self.path.write_text('')
+        os.utime(self.path, ns=(stamp, stamp))
+        self.assert_refused_and_kept(b'')
+        self.assertEqual(auth._token, [None, ''])
+        self.path.write_text('old-token\n')
+        os.utime(self.path, ns=(stamp, stamp))
+        self.assertEqual(auth.token(), 'old-token')
+        other = self.folder / 'other'
+        other.write_text('new-token\n')  # the same size and time: only the inode differs
+        os.utime(other, ns=(stamp, stamp))
+        os.replace(other, self.path)
+        self.assertEqual(auth.token(), 'new-token')
+
+    def test_a_link_without_a_target_is_refused_and_kept(self):
+        self.path.symlink_to(self.folder / 'away' / 'token')
+        for code in (None, errno.EPERM):
+            with self.subTest(code=code), \
+                    mock.patch.object(auth.os, 'link', side_effect=OSError(code, 'no links') if code else os.link), \
+                    self.assertRaises(auth.TokenFileError):
+                auth.token()
+            self.assertTrue(self.path.is_symlink())
+
+    def test_first_calls_at_the_same_time_get_one_token(self):
+        for name, fcntl, link in (('lock file', auth.file_lock.fcntl, os.link),
+                                  ('no fcntl, no links', None, OSError(errno.EPERM, 'no links'))):
+            with self.subTest(name), mock.patch.object(auth.file_lock, 'fcntl', fcntl), \
+                    mock.patch.object(auth.os, 'link', side_effect=link), \
+                    mock.patch.object(auth, '_create_token', wraps=auth._create_token) as create:
+                self.path.unlink(missing_ok=True)
+                start, values = threading.Barrier(8), []
+
+                def read():
+                    start.wait()
+                    values.append(auth.token())
+
+                threads = [threading.Thread(target=read) for _ in range(8)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(10)
+                self.assertEqual(values, [self.path.read_text().strip()] * 8)
+                create.assert_called_once()
+                self.assertEqual(list(self.folder.glob('.token.*')), [])
+
+    def test_a_token_another_process_publishes_first_wins(self):
+        def lose(source, target):
+            self.path.write_text('winner\n')
+            raise FileExistsError(errno.EEXIST, 'exists')
+
+        with mock.patch.object(auth.os, 'link', lose):
+            self.assertEqual(auth.token(), 'winner')
+        self.assertEqual(self.path.read_text(), 'winner\n')
+
+    def test_a_file_system_without_hard_links_still_gets_an_owner_only_token(self):
+        with mock.patch.object(auth.os, 'link', side_effect=OSError(errno.EPERM, 'no links')) as link:
+            value = auth.token()
+        link.assert_called_once()
+        self.assertEqual(self.path.read_text(), value + '\n')
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_a_failed_write_leaves_no_file(self):
+        with mock.patch.object(auth.os, 'fsync', side_effect=OSError(errno.ENOSPC, 'full')), \
+                self.assertRaises(OSError):
+            auth.token()
+        self.assertEqual([path.name for path in self.folder.iterdir()], ['token.lock'])
 
 
 class AuthTests(unittest.TestCase):
@@ -115,6 +224,14 @@ class AuthTests(unittest.TestCase):
                                {'Origin': 'http://phone.test', 'X-Codex-Mobile': '1', 'Content-Length': '15'})
         self.assertEqual(post.status, 401)
         self.assertEqual(self.request('DELETE', '/mobile/api/session', '{}', {'Origin': 'http://phone.test', 'X-Codex-Mobile': '1'})[0].status, 401)
+
+    def test_old_v2_addresses_open_the_chat_page(self):
+        for path, target in (('/chat/v2', '/chat/'), ('/chat/v2/?session=%25308', '/chat/?session=%25308'),
+                             ('/chat/v2/assets/x.js', '/chat/'), ('/mobile/ui', '/chat/')):
+            page, _ = self.request('GET', path)
+            self.assertEqual((page.status, page.getheader('Location')), (302, target), path)
+        switch, _ = self.request('POST', '/mobile/ui', 'ui=v2', {'Origin': 'http://phone.test'})
+        self.assertEqual((switch.status, switch.getheader('Location')), (303, '/chat/'))
 
     def test_your_tailscale_login_signs_in_without_the_token(self):
         for address in ('100.64.0.9', 'fd7a:115c:a1e0::9 '):

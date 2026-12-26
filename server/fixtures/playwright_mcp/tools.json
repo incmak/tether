@@ -1,0 +1,31 @@
+{
+ "version": "0.0.87",
+ "source": "tools/list of npx -y @playwright/mcp@0.0.87 over stdio; every argument name, nested ones too",
+ "tools": {
+  "browser_close": [],
+  "browser_resize": ["height", "width"],
+  "browser_console_messages": ["all", "filename", "level"],
+  "browser_handle_dialog": ["accept", "promptText"],
+  "browser_emulate_media": ["colorScheme", "contrast", "forcedColors", "media", "reducedMotion"],
+  "browser_evaluate": ["element", "filename", "format", "function", "target"],
+  "browser_file_upload": ["paths"],
+  "browser_drop": ["data", "element", "paths", "target"],
+  "browser_find": ["filename", "maxResults", "regex", "text"],
+  "browser_fill_form": ["element", "fields", "name", "target", "type", "value"],
+  "browser_press_key": ["key"],
+  "browser_type": ["element", "slowly", "submit", "target", "text"],
+  "browser_navigate": ["url"],
+  "browser_navigate_back": [],
+  "browser_network_requests": ["all", "filename", "filter", "static"],
+  "browser_network_request": ["filename", "index", "part"],
+  "browser_run_code_unsafe": ["code", "filename"],
+  "browser_take_screenshot": ["element", "filename", "fullPage", "omitBackground", "scale", "target", "type"],
+  "browser_snapshot": ["boxes", "depth", "filename", "target"],
+  "browser_click": ["button", "doubleClick", "element", "modifiers", "target"],
+  "browser_drag": ["endElement", "endTarget", "startElement", "startTarget"],
+  "browser_hover": ["element", "target"],
+  "browser_select_option": ["element", "target", "values"],
+  "browser_tabs": ["action", "index", "isolatedContext", "url"],
+  "browser_wait_for": ["text", "textGone", "time"]
+ }
+}

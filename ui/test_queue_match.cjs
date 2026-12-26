@@ -3,10 +3,13 @@ const assert = require('node:assert/strict')
 const { readFileSync } = require('node:fs')
 const ts = require('typescript')
 
-const source = ts.transpileModule(readFileSync('src/queueMatch.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
-const module_ = { exports: {} }
-new Function('module', 'exports', source)(module_, module_.exports)
-const { foreignQueued, matchQueued } = module_.exports
+function load(file, modules) {
+  const source = ts.transpileModule(readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
+  const module_ = { exports: {} }
+  new Function('module', 'exports', 'require', source)(module_, module_.exports, name => modules[name])
+  return module_.exports
+}
+const { foreignQueued, matchQueued } = load('src/queueMatch.ts', { './uploadPaths': load('src/uploadPaths.ts', {}) })
 
 const entry = text => ({ text, time: null })
 const local = text => ({ text, key: text.replace(/\s+/g, ' ').trim().slice(0, 80) })
@@ -24,7 +27,21 @@ assert.deepEqual(shown([`${head} first`, `${head} second`], [`${head} second`]),
 assert.deepEqual(shown(['again', 'again'], ['again']), ['again'])
 assert.deepEqual(shown(['again', 'again'], ['again', 'again']), [])
 // Whitespace and "! ls" vs "!ls" count as the same text.
-assert.deepEqual(shown(['! ls  -la', 'other'], ['!ls -la']), ['other'])
+assert.deepEqual(foreignQueued([{ ...entry('! ls  -la'), kind: 'queued' }, entry('other')], [local('!ls -la')]), [entry('other')])
+// B1627: Claude queues "!ls" as "ls" and "!! ls" as "! ls" (captured on 2.1.358).
+assert.deepEqual(shown(['echo one', '! echo two'], ['!echo one', '!! echo two']), [])
+assert.deepEqual(matchQueued([entry('echo two'), entry('! echo two')], [local('!echo two'), local('!! echo two')]).matches, [entry('echo two'), entry('! echo two')])
+assert.deepEqual(shown(['! echo two'], ['!echo two']), ['! echo two'])
+assert.deepEqual(shown(['ls'], ['! ls']), [])
+// Each command takes one entry, and the exact text comes first.
+assert.deepEqual(shown(['ls', 'ls'], ['!ls']), ['ls'])
+assert.deepEqual(matchQueued([entry('ls')], [local('!ls'), local('ls')]).matches, [undefined, entry('ls')])
+// A plain prompt is not a command, a longer entry is not the command, and "!" alone takes nothing.
+assert.deepEqual(shown(['! ls'], ['ls']), ['! ls'])
+assert.deepEqual(shown(['ls the folder'], ['!ls']), ['ls the folder'])
+assert.deepEqual(shown([''], ['!']), [''])
+// Codex keeps the "!", so its entry without one is another prompt.
+assert.deepEqual(matchQueued([{ ...entry('ls'), kind: 'queued' }], [local('!ls')]).matches, [undefined])
 // Two long prompts that share their first 80 characters: only the same text hides an entry (round 3 review cases).
 const start = 'Please check the deploy log for the share page and the files page, then list every error '
 assert.deepEqual(shown([`${start}from Friday`], [`${start}from this tab`]), [`${start}from Friday`])
@@ -63,5 +80,17 @@ assert.deepEqual(matchQueued([midUrl], [local('fix https://example.com/other and
 })
 const emptyPrefix ={ ...entry('…'), partial: true, kind: 'rejected' }
 assert.deepEqual(matchQueued([emptyPrefix], [mine]), { foreign: [emptyPrefix], matches: [undefined] })
+
+// B1629: Claude queues a message of only uploaded pictures as labels. The bubble holds the paths.
+const upload = name => `/srv/example/mobile-tmux/uploads/${name}-image.png`
+assert.deepEqual(shown(['[Image #4]'], [upload('a')]), [])
+assert.deepEqual(shown(['[Image #4] [Image #5]'], [`${upload('a')} ${upload('b')}`]), [])
+// The number of pictures must agree, and each bubble hides one entry.
+assert.deepEqual(shown(['[Image #4] [Image #5]'], [upload('a')]), ['[Image #4] [Image #5]'])
+assert.deepEqual(shown(['[Image #4]', '[Image #5]'], [upload('a')]), ['[Image #5]'])
+// Words beside a picture, or another file, are not a picture-only message.
+assert.deepEqual(shown(['[Image #4]'], [`look ${upload('a')}`]), ['[Image #4]'])
+assert.deepEqual(shown(['look [Image #4]'], [upload('a')]), ['look [Image #4]'])
+assert.deepEqual(shown(['[Image #4]'], ['/tmp/image.png']), ['[Image #4]'])
 
 console.log('ok test_queue_match')

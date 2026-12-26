@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { Blocks, CalendarClock, Check, ChevronRight, Copy, Folder, Gauge, Layers, ListTodo, Pencil, RefreshCw, Sparkles, Target, X } from 'lucide-react'
+import { Blocks, CalendarClock, Check, ChevronRight, Copy, Folder, Gauge, Layers, ListTodo, Pencil, RefreshCw, Tag, Target, X } from 'lucide-react'
 import { errorText, goalStatusLabel } from './api'
 import type { Api, Footer, Pane, TabBrief, TabBriefLink } from './api'
 import { useModal, usePolling } from './hooks'
@@ -19,7 +19,7 @@ const NAME_LIMIT = 40
 
 export interface SessionDetailsActions {
   onFiles: (folder: string) => void
-  onModel?: () => void  // undefined while the agent works or the tab is read-only: the model picker would refuse
+  onModel?: () => void  // undefined when the tab is read-only or its model list needs a terminal that is busy
   onUsage?: () => void
   onLive: (show: 'goal' | 'tasks' | 'crons') => void
   onTools?: () => void
@@ -133,7 +133,7 @@ export function SessionDetails({ api, pane, session, stack, footer, mode, model,
               <div className="sd-edit-buttons"><button type="button" className="secondary" disabled={busy === 'name'} onClick={() => setEditing('')}>Cancel</button><button type="submit" disabled={busy === 'name'}>{busy === 'name' ? 'Saving…' : 'Save name'}</button></div>
             </form>
           : <div className="sd-title-line"><h2 id="sd-title"><bdi>{title}</bdi></h2><button type="button" className="icon-button sd-small-button" data-sd-edit="name" aria-label="Rename this tab" title="Rename this tab" onClick={() => edit('name')}><Pencil size={16} /></button></div>}
-        <p className="sd-sub"><State state={state} />{nameByAi && <span className="sd-tag"><Sparkles size={12} aria-hidden="true" />Named by AI</span>}</p>
+        <p className="sd-sub"><State state={state} />{nameByAi && <span className="sd-tag"><Tag size={12} aria-hidden="true" />Named by AI</span>}</p>
       </div>
       <button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X /></button>
     </header>
@@ -162,7 +162,7 @@ export function SessionDetails({ api, pane, session, stack, footer, mode, model,
                 <div className="sd-brief-actions">
                   <button type="button" className="secondary" data-sd-edit="description" disabled={!!busy || running} onClick={() => edit('description')}><Pencil size={15} />{description ? 'Edit' : 'Write it yourself'}</button>
                   {description && <button type="button" className="secondary" disabled={!!busy || running} onClick={() => void saveDescription('')}><X size={15} />Clear</button>}
-                  {thread && !foundry && enabled && <button type="button" className="secondary" disabled={!canWrite} aria-busy={busy === 'write' || running} onClick={() => void write()}><Sparkles size={15} />{busy === 'write' || running ? 'Writing…' : description ? 'Write again with AI' : 'Write with AI'}</button>}
+                  {thread && !foundry && enabled && <button type="button" className="secondary" disabled={!canWrite} aria-busy={busy === 'write' || running} onClick={() => void write()}><Tag size={15} aria-hidden="true" />{busy === 'write' || running ? 'Writing…' : description ? 'Write again with AI' : 'Write with AI'}</button>}
                 </div>
                 <p className="sd-note">{disclosure}</p>
               </>}

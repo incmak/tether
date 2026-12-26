@@ -154,8 +154,8 @@ def turn_source(agent, records, *, identify=None, distinguish_missing=False, wit
                 if not isinstance(attachment, dict):
                     continue
                 if attachment.get('type') == 'queued_command':
-                    prompt = attachment.get('prompt')
-                    if not isinstance(prompt, str) or not prompt.strip():
+                    prompt = text_content(attachment.get('prompt'))
+                    if not prompt.strip():
                         continue
                     if found := prompt_source(record, tidy_user_text(prompt), claude_background(record, prompt)):
                         return found
@@ -233,8 +233,7 @@ def _claude_prompt(record, kind):
         content = text_content(message.get('content'))
     elif kind == 'attachment' and isinstance(record.get('attachment'), dict) \
             and record['attachment'].get('type') == 'queued_command':
-        content = record['attachment'].get('prompt')
-        content = content if isinstance(content, str) else ''
+        content = text_content(record['attachment'].get('prompt'))
     else:
         return False
     return bool(content.strip())

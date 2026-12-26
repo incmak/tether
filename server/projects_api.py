@@ -119,6 +119,11 @@ def post(handler, home=None):
             return backlog.save(body.get('text'), body.get('version'), key=body.get('save'))
         if name == 'backlog-start':  # Friday sent an item to a chat: mark who works on it
             return {'line': backlog.start(body.get('item'), body.get('who'))}
+        if name == 'backlog-claim':  # before a send, then after it (B1489)
+            if 'claim' not in body:
+                return backlog.claim_send(body.get('item'), body.get('who'), body.get('expect'))
+            backlog.send_settled(body.get('item'), body.get('claim'), body.get('who'), body.get('previous', []))
+            return {}
         if name == 'personal-notes':  # manual notes, personal todos, and later action items
             return personal_notes.apply(body)
         pid = body.get('project')

@@ -17,6 +17,7 @@ import auto_resume
 import backlog_release
 import choice_state
 import codex_command_center
+import crashed_tabs
 import delegate
 import helper_close
 import helper_tabs
@@ -33,8 +34,7 @@ import terminal_input
 import undo
 import undo_store
 
-SHELLS = ('zsh', 'bash', 'sh', 'dash', 'fish', 'ksh', 'tcsh')
-FIRST_RUN = ('claude-trust', 'codex-command-center')
+FIRST_RUN = ('claude-trust', 'agy-trust', 'codex-command-center')
 NO_AUTHORITY = 'That tab is not a helper of this tab, and this tab is not the coordinator of its session.'
 ENDED = 'That session has ended. Select another tab.'
 ERRORS = (*undo.CLOSE_ERRORS, projects.ProjectError)
@@ -71,18 +71,39 @@ def handles(body):
 
 def _claude_trust(plain):
     # A Tether tab shows the shell's launch command above the card, so the card starts at its own rule row:
-    # the last rule directly above "Accessing workspace:". The footer check below makes the card the screen's end.
+    # the last rule directly above "Accessing workspace:" or a 2.1.353 title. The footer check below makes the card the screen's end.
     rows = plain.splitlines()
+    yes_rows = {'Accessing workspace:': 'Yes, I trust this folder', **terminal_input.CLAUDE_TRUST_CARDS}
     start = next((i for i in reversed(range(len(rows) - 1)) if re.fullmatch(r'\s*─{10,}\s*', rows[i])
-                  and rows[i + 1].strip() == 'Accessing workspace:'), None)
+                  and rows[i + 1].strip() in yes_rows), None)
     if start is None:
         return False
+    title = rows[start + 1].strip()
     card = terminal_input.approval('\n'.join(rows[start:]), claude=True)
     return (card and card['_trust'] and card['actionable']
-            and card['text'].startswith('Accessing workspace:\n')
+            and card['text'].startswith(title + '\n')
             and card['_footer'] == 'Enter to confirm · Esc to cancel'
             and len(card['options']) == 2
-            and {option['text'] for option in card['options']} == {'No, exit', 'Yes, I trust this folder'})
+            and {option['text'] for option in card['options']} == {'No, exit', yes_rows[title]})
+
+
+def _agy_trust(plain):
+    # Agy draws the card on its own screen (B1539): the card's title is the first row, and only the footer and, since
+    # 1.6, one status row follow the options.
+    rows = [row.strip() for row in plain.splitlines() if row.strip()]
+    if not rows or rows[0] != 'Accessing workspace:':
+        return False
+    card = terminal_input.approval(plain)
+    if not (card and card['_trust'] and card['actionable']
+            and [option['text'].strip() for option in card['options']] == ['Yes, I trust this folder', 'No, exit']
+            and 'Do you trust the contents of this project?' in ' '.join(card['text'].split())):
+        return False
+    last = next((i for i, row in enumerate(rows) if row in ('No, exit', '> No, exit')), None)
+    if last is None:
+        return False
+    tail = rows[last + 1:]
+    return (tail[:1] == ['↑/↓ Navigate · enter Confirm']
+            and (len(tail) == 1 or len(tail) == 2 and ' · ' in tail[1]))
 
 
 def stuck_screen(entry, styled):
@@ -90,6 +111,8 @@ def stuck_screen(entry, styled):
     agent = entry['agent']
     if agent == 'claude' and _claude_trust(plain):
         kind = 'claude-trust'
+    elif agent == 'antigravity' and _agy_trust(plain):
+        kind = 'agy-trust'
     elif agent == 'codex' and (center := codex_command_center.parse(styled, allow_clipped=True)) and (
             center['state'] == 'list' and center['back'] is False):
         kind = 'codex-command-center'
@@ -104,7 +127,7 @@ def stuck_screen(entry, styled):
 def _screen_refusal(entry, version):
     agent = {'claude': 'Claude Code', 'codex': 'Codex', 'antigravity': 'Antigravity'}.get(entry['agent'], entry['agent'])
     return (f'Tether cannot verify this screen in {agent} {version or "(version unknown)"}. '
-            'It was checked against Claude Code 2.1.337 and Codex 0.172.0.')
+            'It was checked against Claude Code 2.1.353, Codex 0.172.0 and Antigravity 1.6.4.')
 
 
 def _agent_exited(target, run):
@@ -116,13 +139,12 @@ def _agent_exited(target, run):
                       '#{pane_id}\t#{pane_pid}\t#{pane_current_command}'],
                      capture_output=True, text=True, timeout=5)
         pane, pid, command = result.stdout.rstrip('\n').split('\t')
-        if result.returncode or pane != target['id'] or command not in SHELLS or not pid.isdigit():
+        if result.returncode or pane != target['id'] or command not in crashed_tabs.SHELLS or not pid.isdigit():
             return False
         pid = int(pid)
         if pid != target.get('pane_pid'):
             return False
-        processes = procinfo.table(run=run, fresh=True, strict=True)
-        return pid in processes and not any(parent == pid for parent, _ in processes.values())
+        return crashed_tabs.idle_shell(pid, procinfo.table(run=run, fresh=True, strict=True))
     except (OSError, subprocess.SubprocessError, ValueError):
         return False
 
@@ -178,6 +200,8 @@ def close_case(target, info, screen, record, run, *, server, role, timeline, las
         raise RuntimeError('Someone views that tab now. Try again later.')
     if info['state'] == 'Working':
         raise RuntimeError('That tab is working. Close it after its work is done.')
+    if reason := helper_close.background_work_reason(info, target):
+        raise RuntimeError(reason)
     if (target.get('codex_unresolved') or target.get('codex_candidates')) and not (
             # The first-run command center comes before any session: another client's thread of another folder,
             # loaded in the shared daemon, is not this pane's conversation (B1374).
@@ -472,7 +496,7 @@ def close(caller, target, record, role, detail, *, fresh, run, status, capture, 
 
     def guarded_close():
         helper_close.close_matching_pane(pane, run, expected=helper_close.close_identity(target),
-                                        bucket=helper_close.close_bucket(info), server=server, fresh=fresh,
+                                        bucket=helper_close.close_bucket(info, target), server=server, fresh=fresh,
                                         status=close_status, recheck=recheck, hold=hold)
 
     try:

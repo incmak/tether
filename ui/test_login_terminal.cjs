@@ -154,7 +154,7 @@ async function main() {
   const quick = load('src/QuickReply.tsx', { react: quickHooks.hooks,
     './paneState': load('src/paneState.ts', {}),
     './api': api,
-    './hooks': { usePolling: () => ({ data: { attention: dockProps.attention, messages: [], thread: 'conversation', holdEpoch: 'login:5', writable: true }, refresh: async () => {} }) },
+    './hooks': { useLife: () => () => new AbortController().signal, usePolling: () => ({ data: { attention: dockProps.attention, messages: [], thread: 'conversation', holdEpoch: 'login:5', writable: true }, refresh: async () => {} }) },
     './Dock': { ChoiceDock: Dock }, './Sidebar': { paneTitle: () => 'Fixture', agoSeconds: () => 'now', agentNames: { claude: 'Claude' } },
   }).QuickReply
   const quickProps = { pane: { id: '%fixture', agent: 'claude' }, api: async (...args) => quickCalls.push(args), focus: false, onSuccess() {} }

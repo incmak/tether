@@ -6,7 +6,9 @@
 .quick-toast-text small { display: block; margin-top: 2px; color: var(--muted); font-size: 13px; }
 .quick-toast-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; }
 .quick-toast-actions > button { min-height: 36px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg); color: var(--text); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
-.quick-toast-actions > button:hover { border-color: var(--muted); }
+@media (hover: hover) {
+  .quick-toast-actions > button:hover { border-color: var(--muted); }
+}
 .quick-toast-actions > .quick-toast-close { display: inline-flex; align-items: center; justify-content: center; min-width: 36px; padding: 0; border-color: transparent; background: transparent; color: var(--muted); }
 .quick-toast-move { width: auto; min-height: 36px; font-size: 13px; }
 @media (pointer: coarse) {

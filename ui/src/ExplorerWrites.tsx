@@ -16,16 +16,17 @@ import { useListSearch } from './listSearch'
 
 // The Files explorer's write actions (slice 3): the item menu, the trash and zip confirms, the folder picker and the upload panel.
 
-export interface MenuItem { label: string; icon: typeof Copy; run: () => void; key?: string; danger?: boolean; gap?: boolean }
+/** checked: the item is a choice in a group, and this says if it is the current one. */
+export interface MenuItem { label: string; icon?: typeof Copy; checked?: boolean; run: () => void; key?: string; danger?: boolean; gap?: boolean }
 /** The ⋯ menu of a row, or the right-click menu. */
 export function ItemMenu({ at, title, items, onClose }: { at: Anchor; title: string; items: MenuItem[]; onClose: () => void }) {
-  return <PopMenu at={at} label={`${title} options`} onClose={onClose}>
+  return <PopMenu logName="Options" at={at} label={`${title} options`} onClose={onClose}>
     <div className="sheet-heading"><h2>{title}</h2></div>
     <div className="action-list" role="menu">
       {items.map(item => <div key={item.label} className="fx-menu-row">
         {item.gap && <hr />}
-        <button type="button" role="menuitem" className={item.danger ? 'danger-item' : undefined} title={item.label} onClick={() => { onClose(); item.run() }}>
-          <item.icon size={16} aria-hidden="true" /><span className="fx-tb-text">{item.label}</span>{item.key && <kbd>{item.key}</kbd>}
+        <button type="button" role={item.checked === undefined ? 'menuitem' : 'menuitemradio'} aria-checked={item.checked} className={item.danger ? 'danger-item' : undefined} title={item.label} onClick={() => { onClose(); item.run() }}>
+          {item.icon ? <item.icon size={16} aria-hidden="true" /> : item.checked ? <Check size={16} aria-hidden="true" /> : item.checked === false && <span className="fx-menu-blank" />}<span className="fx-tb-text">{item.label}</span>{item.key && <kbd>{item.key}</kbd>}
         </button>
       </div>)}
     </div>
@@ -49,7 +50,7 @@ export function TrashConfirm({ names, onCancel, onConfirm }: { names: string[]; 
   return <dialog {...modal} className="sheet fx-dialog" aria-labelledby="fx-trash-title">
     <div className="confirm-box" role="alertdialog" aria-labelledby="fx-trash-title" aria-describedby="fx-trash-text">
       <h2 id="fx-trash-title">Move {names.length === 1 ? `“${names[0]}”` : `${names.length} items`} to the trash?</h2>
-      <p id="fx-trash-text">{sentence(host)} keeps {names.length === 1 ? 'it' : 'them'} in its trash. You can restore {names.length === 1 ? 'it' : 'them'} from the Trash in a file manager on {host}.</p>
+      <p id="fx-trash-text">{sentence(host)} keeps {names.length === 1 ? 'it' : 'them'} in its trash. You can undo this right after, or restore {names.length === 1 ? 'it' : 'them'} later from the Trash on {host}.</p>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="sheet-buttons">
         <button type="button" className="secondary" disabled={pending} onClick={onCancel}>Cancel</button>

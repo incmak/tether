@@ -41,6 +41,26 @@ class ClaudeWorkingTests(unittest.TestCase):
                     self.assertIs(terminal.claude_screen_working(terminal.prompt_actions.plain(screen)),
                                   screen_working)
 
+    def test_a_hook_that_still_runs_does_not_hide_the_spinner(self):
+        # B1678: the ask bridge hook outlives a prompt that was answered in the terminal.
+        group = 'claude_2.1.358_permission_hook'
+        shown = fixture('approved_running.txt', group)
+        row = '(running PermissionRequest hooks… 1/2 · 5s · '
+        self.assertIn(row, shown)
+        for text in (row, '(running PermissionRequest hook · 2s · ', '(running PermissionRequest hooks… 2/3 · ↓ 8.0k · '):
+            with self.subTest(text=text):
+                self.assertIs(terminal.claude_screen_working(shown.replace(row, text)), True)
+        self.assertIs(terminal.claude_screen_working(shown.replace(row, '(running late · ')), False)
+        self.assertIsNone(terminal.claude_screen_working(fixture('dialog.txt', group)))
+
+    def test_a_spinner_row_wrapped_in_a_narrow_pane_signals_working(self):
+        group = 'claude_2.1.358_permission_hook'
+        for width in (50, 40):
+            with self.subTest(width=width):
+                shown = fixture(f'approved_running_{width}.txt', group)
+                self.assertIs(terminal.claude_screen_working(shown), True)
+                self.assertIs(terminal.claude_screen_working(shown.replace('PermissionRequest hooks', 'late')), False)
+
     def test_reply_and_draft_text_do_not_signal_working(self):
         idle = fixture('idle_reply_quotes_status.txt').splitlines()
         top = next(index for index, row in enumerate(idle) if row.startswith('─'))
@@ -131,10 +151,14 @@ class ClaudeWorkingTests(unittest.TestCase):
     def test_side_question_uses_registry_instead_of_answer_text(self):
         side = {'reason': 'side'}
         with patch.object(side_question, 'observe', return_value=side):
-            for contents, state in ((None, 'Idle'), ('{', 'Idle'), ('null', 'Idle'),
-                                    ('{"status": "idle"}', 'Idle'), ('{"status": "busy"}', 'Working')):
+            for contents, state, hold in ((None, 'Idle', 'unreadable'), ('{', 'Idle', 'unreadable'),
+                                          ('null', 'Idle', 'unreadable'), ('{"status": "idle"}', 'Idle', None),
+                                          ('{"status": "shell"}', 'Idle', 'background'),
+                                          ('{"status": "busy"}', 'Working', None)):
                 with self.subTest(contents=contents):
                     if contents is not None:
                         self.registry.write_text(contents)
                     status = terminal._live_status(self.entry, self.run, 'esc to interrupt')
-                    self.assertEqual(status, {'state': state, 'approval': None, 'attention': side})
+                    expected = {'state': state, 'approval': None, 'attention': side,
+                                **({'closeHold': hold} if hold else {})}
+                    self.assertEqual(status, expected)

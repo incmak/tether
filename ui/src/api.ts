@@ -23,6 +23,7 @@ export interface SignedBrowserGrant {
   browser: SignedBrowserSource
   id: string; pane: string; agent: string; tab: string; expires: number; reason: string
   auto?: boolean
+  mcp?: boolean
 }
 export interface SignedBrowserEnded {
   id: string; pane: string; agent: string; browser: SignedBrowserSource; reason: string; message: string; at: number
@@ -31,11 +32,12 @@ export interface SignedBrowserEnded {
 export interface SignedBrowserAccess {
   browser: 'signed'; requests: SignedBrowserRequest[]; grants: SignedBrowserGrant[]; ended: SignedBrowserEnded[]
   auto?: boolean
+  mcp?: boolean
 }
 /** POST signed/dismiss {id} removes an ended row and returns SignedBrowserAccess. */
 export interface SignedBrowserDismiss { id: string }
 export interface SignedBrowserDecision { id: string; minutes?: number }
-export type SignedBrowserAskResult = { ok: true; browser: SignedBrowserSource; cdp: string; tab: string; expires: number }
+export type SignedBrowserAskResult = { ok: true; browser: SignedBrowserSource; cdp: string; tab: string; expires: number; mcp?: boolean }
   | { ok: false; reason: 'denied' | 'timeout' | 'request failed' }
 /** POST extension/pair {}, authenticated with the normal Tether cookie, Origin and write header. */
 export interface BrowserExtensionPair { code: string; expires: number }
@@ -96,8 +98,10 @@ export interface Pane {
   agent_name?: string  // the Claude or Codex session name (/rename); shown when the pane has no Tether name
   codex_profile?: string | null  // a Codex pane started with `codex -p foundry`: 'foundry'. null = the ChatGPT plan
   agy_mode?: 'auto' | 'accept-edits' | 'plan' | 'default'  // Antigravity active or launch mode (B1285)
+  agy_launch_notice?: string  // Antigravity Default-mode fallback (B1311), sandbox failure alert (B1514), or quiet unchecked notice (B1523)
   agy_credential?: 'vertex' | 'gemini-key' | null  // Antigravity credential route from the live process
-  agent_channel?: 'acp' | 'tui'  // Antigravity structured ACP channel (B1363)
+  agent_channel?: 'acp' | 'tui'  // acp: a direct connection without a terminal screen (Antigravity B1363, Claude B1774)
+  can_direct?: boolean  // a terminal Claude tab that this server can switch to a direct connection
   acp_note?: string  // Antigravity ACP file-edit behavior notice (B1363)
   since?: number | null
   finished?: number | null
@@ -157,7 +161,7 @@ export interface TabBrief { name?: string; description?: string; description_by?
 export interface TabBriefLink { id: string; title: string; state: 'doing' | 'added' | 'done'; open: boolean }
 export interface Needs { kind: 'approval' | 'plan' | 'question'; text: string }
 // since and snoozed_until are Unix seconds. next is the reply's "Next:" line or the prompt's question.
-export interface Ask { pane: string; thread: string | null; since: number; next: string; kind: 'reply' | 'approval' | 'plan' | 'question'; opened: boolean; snoozed_until: number | null; urgent?: boolean
+export interface Ask { pane: string; thread: string | null; since: number; next: string; kind: 'reply' | 'approval' | 'plan' | 'question' | 'alert'; opened: boolean; snoozed_until: number | null; urgent?: boolean
   /** The occurrence: a new turn that asks again gets a new id. Writes name it, so a stale page gets 409. */
   id?: string; asked_at?: number
   /** In Later: out of the queue until you put it back. by 'rule': the stale ask rule moved it (B335). */
@@ -165,7 +169,7 @@ export interface Ask { pane: string; thread: string | null; since: number; next:
 // images: how many images the tool result holds (Claude's Read of a screenshot). GET tool-image serves them.
 // artifact: a page Claude published with its Artifact tool. url: the claude.ai link; path: the local HTML file it came from.
 export interface ToolArtifact { url: string; path: string; title: string }
-export interface ToolSummary { id: string; name: string; title: string; is_error: boolean; status: 'pending' | 'complete'; images?: number; description?: string; started?: string; ended?: string; artifact?: ToolArtifact }
+export interface ToolSummary { id: string; name: string; title: string; is_error: boolean; status: 'pending' | 'complete'; images?: number; description?: string; note?: string; started?: string; ended?: string; artifact?: ToolArtifact }
 export interface ToolDetail extends ToolSummary { detail: string; format: 'text' | 'diff'; truncated: boolean }
 export interface AdvisorCall { id: string; model?: string; status: 'pending' | 'answered' | 'error' | 'unknown'; error?: string; result_type?: string; started?: string; ended?: string }
 export type StatusTab = { pane: string; session: string; thread: string | null }
@@ -199,7 +203,7 @@ export interface ChatMessage {
   advisor?: AdvisorCall
   count?: string
   time: string
-  images?: number  // Claude: images inside this user message. GET message-image serves them by image_key.
+  images?: number  // Claude and Codex 0.177.3: images inside this user message. GET message-image serves them by image_key.
   image_key?: string
   agy_input?: string  // Fingerprint of the native prompt before display formatting.
   worked_ms?: number  // The last reply of a turn: how long the turn took, from the agent's transcript.
@@ -212,7 +216,7 @@ const MESSAGE_FIELDS: Record<string, 'string' | 'number' | 'boolean'> = {
   rearmed: 'boolean', reported: 'boolean', agy_input: 'string',
 }
 const TOOL_FIELDS: Record<string, 'string' | 'number' | 'boolean'> = {
-  is_error: 'boolean', status: 'string', images: 'number', description: 'string', started: 'string', ended: 'string',
+  is_error: 'boolean', status: 'string', images: 'number', description: 'string', note: 'string', started: 'string', ended: 'string',
 }
 const isObject = (item: unknown): item is Record<string, unknown> => !!item && typeof item === 'object' && !Array.isArray(item)
 const hasStrings = (item: Record<string, unknown>, keys: string[]) => keys.every(key => typeof item[key] === 'string')
@@ -249,6 +253,11 @@ const cleanAdvisor = (item: unknown) => {
   return rest
 }
 const isStringList = (item: unknown) => Array.isArray(item) && item.every(entry => typeof entry === 'string')
+const STEP_STATUSES = new Set(['pending', 'in_progress', 'done', 'skipped', 'failed'])
+const cleanStep = (item: unknown): ChatStep | null =>
+  isObject(item) && typeof item.title === 'string' && item.title.trim()
+    && typeof item.status === 'string' && STEP_STATUSES.has(item.status)
+    ? item as unknown as ChatStep : null
 function isStatusTabs(item: unknown): item is StatusTab[] {
   if (!Array.isArray(item)) return false
   for (const tab of item) {
@@ -293,16 +302,26 @@ export const chatMessages = (data: { messages?: unknown } | null | undefined): C
   const list: unknown = data?.messages
   return Array.isArray(list) ? cleanList(list) : []
 }
-/** The same chat data with a clean transcript. Valid data comes back as the same object. */
-export const cleanChat = <T extends { messages?: unknown }>(data: T | undefined): T | undefined => {
+/** The same chat data with a clean transcript and step list. Valid data comes back as the same object. */
+export const cleanChat = <T extends { messages?: unknown; steps?: unknown; steps_stale?: unknown }>(data: T | undefined): T | undefined => {
   if (!data) return data
   const messages = chatMessages(data)
-  return messages === data.messages ? data : { ...data, messages }
+  const steps = data.steps === undefined ? undefined : Array.isArray(data.steps) ? cleanEach(data.steps, cleanStep) : undefined
+  const stepsStale = data.steps_stale === undefined ? undefined : typeof data.steps_stale === 'boolean' ? data.steps_stale : undefined
+  if (messages === data.messages && steps === data.steps && stepsStale === data.steps_stale) return data
+  const next = { ...data, messages }
+  if (steps === undefined) delete next.steps
+  else next.steps = steps
+  if (stepsStale === undefined) delete next.steps_stale
+  else next.steps_stale = stepsStale
+  return next
 }
 /** The rows as the terminal shows them. `complete` is false when part of the text is scrolled away or collapsed;
  * `command` is true when the text starts with / or !, where Enter would run a command. Actions send `token` back. */
 // `keys` is false when Tether does not send or clear from the chat for this agent yet (Antigravity): Open terminal only.
 export interface InputDraft { text: string; rows: string[]; complete: boolean; command: boolean; keys: boolean; token: string }
+export type ChatStepStatus = 'pending' | 'in_progress' | 'done' | 'skipped' | 'failed'
+export interface ChatStep { title: string; status: ChatStepStatus }
 export interface ChatData {
   holdEpoch?: string
   /** A hash of this payload. The chat stream takes it as `have` and skips sending the same payload again (B63). */
@@ -312,12 +331,15 @@ export interface ChatData {
   // A `!` shell command that is still running in Claude Code, read from the screen (the transcript gets it only at the end).
   bang?: { command: string; output: string; seconds: number | null }
   messages: ChatMessage[]
+  steps?: ChatStep[]
+  steps_stale?: boolean
   busy: boolean
   thread: string | null
   pending_thread?: string | null  // Antigravity's process-bound identity before the first conversation.
   agent: Agent
   agent_channel?: 'acp' | 'tui'
   acp_note?: string
+  agy_launch_notice?: string
   acp?: { instance?: string; session_id?: string; turn?: string | null; pending_count?: number; note?: string }
   writable: boolean
   session: string
@@ -335,13 +357,19 @@ export interface ChatData {
   usage?: { billing?: 'Gemini API key' | 'Vertex AI · Friday Google Cloud project'; model?: string }
   scheduled?: Record<string, ScheduledRun>
   // Prompts waiting in Claude's input queue or Codex's pending input preview, from any sender.
-  queued?: QueueEntry[]
+  // null: Tether could not read Codex's screen, so the queue is unknown.
+  queued?: QueueEntry[] | null
+  sending?: boolean  // B1625, only with sends=1: the server still has a send to this pane open, or it ended in the last 5 s
+  // B1659, only with sends=1: the ids of sends to this pane that may have reached the agent. The list is complete for
+  // sends after enteredSince (server time, ms); a restart of the server clears it.
+  entered?: string[]
+  enteredSince?: number
   // Text left in the agent's own input box that nobody sent (B1172). Only on an idle pane, after it stays the same for 2 s.
   inputDraft?: InputDraft
   sleeping?: Sleeping | null  // a sleeping tab: the history comes from the transcript and takes no input until Wake
 }
 // free: Claude's own-answer row ("Type something."). The answer goes in the message box, not a tap.
-export interface Choice { id: number; text: string; detail?: string; selected?: boolean; free?: boolean; preview?: string; kind?: 'option' | 'free' | 'chat' }
+export interface Choice { id: number; text: string; detail?: string; selected?: boolean; free?: boolean; placeholder?: string; preview?: string; kind?: 'option' | 'free' | 'chat' }
 export interface ScreenBinding { screenPrompt?: string; screenKeys?: string[] }
 export const screenKeysFor = (agent: Agent, card?: ScreenBinding | null) =>
   agent === 'claude' ? (card?.screenPrompt && card.screenKeys || []) : card?.screenKeys
@@ -355,6 +383,11 @@ export interface Approval extends ScreenBinding {
 }
 /** Claude's native question as the screen shows it now. Present only when the whole question is visible. checked = answer mark, selected = cursor. */
 export interface AskCurrent { index: number; total: number; header: string; question: string; multi: boolean; options: { id: number; label: string; text: string; description: string; selected: boolean; checked?: boolean; kind: 'option' | 'free' | 'chat' }[]; tabs: { label: string; active: boolean; answered: boolean }[]; keys: string[] }
+/** The row of the menu on screen that takes a typed answer. On a multi-select question Tether can type only into
+ * Claude 2.1.346+'s "Type something else" row, which ticks it: Done then submits it with the other ticks. */
+export const ownAnswerOption = (attention: Attention | null | undefined) =>
+  attention?.reason === 'menu' && attention.menu_verified !== false
+    ? attention.options?.find(option => option.free && (!attention.ask_current?.multi || option.placeholder === 'Type something else')) : undefined
 export interface AskQuestion { question: string; header: string; multi: boolean; options: { label: string; description: string }[] }
 /** Original hook questions use Claude's multiSelect field, unlike transcript AskQuestion. */
 export interface AskBridgeQuestion { question: string; header?: string; multiSelect?: boolean; options: { label: string; description?: string; preview?: string }[] }
@@ -565,7 +598,7 @@ export interface AntigravityProvider {
   account_warning?: string | null
 }
 export interface UsageAccount { email: string | null; plan: string | null }
-export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; gemini?: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string } }
+export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; gemini?: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string; gemini?: string } }
 export interface AutoResumeData { failed: number; tabs: { thread: string; agent: string; name: string; folder: string; error: string; state: string }[] }
 /** A group in a tmux session (session option @groups). `project` is its context bundle id, empty until made. */
 export interface GroupInfo { id: string; name: string; project: string; color?: StackColor }
@@ -808,18 +841,29 @@ export function noResponse(error: unknown) {
     || (typeof navigator !== 'undefined' && navigator.onLine === false)
 }
 
+/** What errorText says when there is no connection. */
+export const NO_ANSWER = 'Tether cannot reach the server.'
+/** What errorText says when the request ran out of time. The server can still be at work on it. */
+export const SLOW_ANSWER = 'The server is slow to answer.'
+
 /** A failure in words a person can act on. Deliberate cancellations and HTTP errors keep their own text. */
 export function errorText(error: unknown) {
-  if (noResponse(error)) return 'Tether cannot reach the server.'
+  if (noResponse(error)) {
+    const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+    return !offline && error instanceof Error && error.name !== 'NetworkError' ? SLOW_ANSWER : NO_ANSWER
+  }
   const codeError = [TypeError, ReferenceError, RangeError, SyntaxError, EvalError, URIError].some(kind => error instanceof kind)
   if (!codeError && error instanceof Error && error.message) return error.message
   console.error('Tether app error:', error)
   return `Something went wrong in Tether.${error instanceof Error && error.message ? ` (${error.name}: ${error.message})` : ''}`
 }
 
+// B1657: the message may have arrived, so no text may say that it did not.
+export const DELIVERY_UNKNOWN = 'Delivery unknown. Open the chat to check before you send it again.'
+
 export function prefixedErrorText(error: unknown, prefix: string) {
   const text = errorText(error)
-  return error instanceof ApiError && error.hold ? text : prefix + text
+  return (error instanceof ApiError && error.hold) || text === DELIVERY_UNKNOWN ? text : prefix + text
 }
 export interface CatalogItem { name: string; description: string; kind: 'builtin' | 'skill' | 'command'; aliases?: string[]; hint?: string; takesArg?: boolean; opens?: 'panel' | 'picker' | 'native' | 'refused' }
 export interface Catalog { commands: CatalogItem[]; plugins: { name: string; source: string; enabled: boolean }[]; mcp: { name: string; source: string }[]; note: string }
@@ -844,7 +888,9 @@ export const goalStatusLabel = (status: string) => ({ active: 'Active', paused: 
 export interface LiveGoal { condition: string; met: boolean; status?: string; token_budget?: number | null; tokens_used?: number; time_used_seconds?: number; reason?: string; set_at?: number | null; checked_at?: number | null }
 export interface LiveTask { id: string; kind: 'shell' | 'monitor'; title: string; command: string; started: number | null; output: string | null; state: 'running' | 'ended' }
 export interface LiveState { goal: LiveGoal | null; tasks: LiveTask[]; thread?: string | null; holdEpoch?: string }
-export interface ModelOptions { agent: string; models: { id: string; label: string; current: boolean; effort?: boolean }[]; efforts: string[]; current_effort: string | null }
+export interface ModelOptions { agent: string; models: { id: string; label: string; current: boolean; effort?: boolean; efforts?: string[] }[]; efforts: string[]; current_effort: string | null
+  // Claude only. state is null when Tether cannot tell, and reason says why.
+  ultracode?: { supported: boolean; state?: boolean | null; reason?: string } }
 
 /** One pane's outcome of a broadcast (server/broadcast.py). sent_busy: the agent was working and took the typed text;
  * Tether keeps no queue. handed_off: in the Claude master's target list. */

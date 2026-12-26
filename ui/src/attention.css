@@ -3,7 +3,10 @@
 .waiting-box .waiting-title { display: flex; align-items: center; gap: 6px; margin: 0; padding: 2px 4px 6px; color: var(--attention); font-family: inherit; font-size: 12px; font-weight: 600; }
 .waiting-count { margin-left: auto; font-variant-numeric: tabular-nums; }
 .waiting-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 8px; align-items: center; width: 100%; min-height: 44px; padding: 6px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
-.waiting-row:hover, .waiting-row[aria-current='page'] { background: color-mix(in srgb, var(--surface) 70%, transparent); }
+.waiting-row[aria-current='page'] { background: color-mix(in srgb, var(--surface) 70%, transparent); }
+@media (hover: hover) {
+  .waiting-row:hover { background: color-mix(in srgb, var(--surface) 70%, transparent); }
+}
 .waiting-row:focus-visible, .waiting-more:focus-visible, .oldest-button:focus-visible, .ask-chip:focus-visible { outline: 2px solid var(--focus, var(--accent)); outline-offset: 2px; }
 .waiting-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--attention); }
 .waiting-name { overflow: hidden; font-size: 14px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
@@ -12,7 +15,7 @@
 .waiting-next { display: -webkit-box; grid-column: 2 / 4; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; color: var(--muted); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
 .waiting-seen { grid-column: 2 / 4; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .waiting-dot.opened { background: none; box-shadow: inset 0 0 0 1.5px var(--attention); }
-.waiting-more { min-height: 32px; padding: 0 6px; border: 0; background: none; color: var(--attention); font: inherit; font-size: 12px; font-weight: 600; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.waiting-more { min-height: 32px; padding: 0 6px; border: 0; background: none; color: var(--attention); font: inherit; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 
 /* Sidebar form: a section of the session list, like Pinned or Terminals. No card or wash; the dot and the late age carry the colour. */
 .waiting-box.waiting-list { margin: 0 0 8px; padding: 0; border: 0; border-radius: 0; background: none; }
@@ -20,32 +23,40 @@
 .waiting-list .waiting-title svg { color: var(--attention); }
 .waiting-list .waiting-count { margin-left: 0; }
 .waiting-list .waiting-row { gap: 1px 10px; min-height: 0; padding: 6px 10px; border-radius: var(--radius); }
-.waiting-list .waiting-row:hover { background: var(--hover); }
+@media (hover: hover) {
+  .waiting-list .waiting-row:hover { background: var(--hover); }
+}
 .waiting-list .waiting-row[aria-current='page'] { background: var(--hover); }
 .waiting-list .waiting-name { font-size: 13px; }
 .waiting-list .waiting-age { font-size: 11.5px; }
 .waiting-list .waiting-next { display: block; -webkit-line-clamp: unset; line-clamp: none; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .waiting-list .waiting-more { padding: 0 10px; color: var(--muted); text-decoration: none; }
-.waiting-list .waiting-more:hover { color: var(--text); }
+@media (hover: hover) {
+  .waiting-list .waiting-more:hover { color: var(--text); }
+}
 @media (pointer: coarse) { .waiting-list .waiting-row { min-height: 44px; } }
 
 .waiting-sort { width: 28px; height: 28px; min-height: 0; margin: -6px -4px -6px 0; color: var(--muted); }
-.waiting-sort:hover { color: var(--text); }
+@media (hover: hover) {
+  .waiting-sort:hover { color: var(--text); }
+}
 .waiting-list .waiting-title .waiting-sort { margin-left: auto; }
 .waiting-box:not(.waiting-list) .waiting-sort { color: var(--attention); }
 .home-sort { margin-left: auto; }
 @media (pointer: coarse) { .waiting-sort { width: 40px; height: 40px; margin-block: -10px; } }
 
 .oldest-button { display: inline-flex; flex: none; align-items: center; gap: 8px; min-height: 36px; padding: 0 12px; border: 0; border-radius: 999px; background: var(--attention); color: var(--bg); font: inherit; font-size: 13px; font-weight: 600; white-space: nowrap; cursor: pointer; }
-.oldest-button:hover { filter: brightness(1.08); }
-/* The base button:hover (index.css) is more specific and would paint --hover under --bg text. */
-button.oldest-button:not(:disabled):hover { background-color: var(--attention); color: var(--bg); }
+@media (hover: hover) {
+  .oldest-button:hover { filter: brightness(1.08); }
+  /* The base button:hover (index.css) is more specific and would paint --hover under --bg text. */
+  button.oldest-button:not(:disabled):hover { background-color: var(--attention); color: var(--bg); }
+}
 .oldest-button.compact { gap: 5px; min-width: 44px; min-height: 36px; padding: 0 10px; }
 /* 320 px phones: the count alone, so the chat title keeps some room. */
 @media (max-width: 359px) { .oldest-button.compact > svg { display: none; } }
 .oldest-count { min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--bg); color: var(--attention); font-size: 11px; font-weight: 700; line-height: 16px; text-align: center; font-variant-numeric: tabular-nums; }
 
-.waiting-sheet { display: flex; flex-direction: column; max-height: 80dvh; padding: 10px 10px max(14px, env(safe-area-inset-bottom)); overflow: auto; }
+.waiting-sheet { display: flex; flex-direction: column; max-height: 80dvh; padding: 10px 10px max(14px, env(safe-area-inset-bottom)); overflow: auto; overscroll-behavior: contain; }
 .waiting-sheet:not([open]) { display: none; }
 .waiting-grab { flex: none; width: 36px; height: 4px; margin: 0 auto 10px; border-radius: 2px; background: var(--line); }
 .waiting-sheet .waiting-box { margin: 0; }
@@ -53,16 +64,20 @@ button.oldest-button:not(:disabled):hover { background-color: var(--attention); 
 
 .ask-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 4px 0 12px; }
 .ask-chip { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--text); font: inherit; font-size: 13px; cursor: pointer; }
-.ask-chip:hover:not(:disabled) { background: var(--hover); }
+@media (hover: hover) {
+  .ask-chip:hover:not(:disabled) { background: var(--hover); }
+}
 .ask-chip:disabled { opacity: .6; cursor: default; }
 .ask-chip.primary { border-color: var(--attention); color: var(--attention); font-weight: 600; }
 /* Beat the shared button.primary hover (accent fill), which would put the attention text on the accent colour. */
-button.ask-chip.primary:not(:disabled):hover { background: color-mix(in srgb, var(--attention) 12%, var(--surface)); color: var(--attention); }
-.ask-state { flex-basis: 100%; color: var(--muted); font-size: 12px; }
+@media (hover: hover) {
+  button.ask-chip.primary:not(:disabled):hover { background: color-mix(in srgb, var(--attention) 12%, var(--surface)); color: var(--attention); }
+}
+.ask-state { flex-basis: 100%; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 
 .attention-digest { margin-top: 16px; }
 .attention-digest .digest-hour { display: flex; align-items: center; gap: 10px; margin-top: 8px; font-size: 14px; }
-.attention-digest select { min-height: 36px; padding: 0 8px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg); color: var(--text); font: inherit; }
+.attention-digest select { min-height: 36px; padding: 0 8px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg); color: var(--text); font: inherit; font-variant-numeric: tabular-nums; }
 .attention-digest .digest-error { margin: 6px 0 0; color: var(--error); font-size: 13px; }
 /* A layout with its own waiting panel shows the asks there, so the sidebar box hides. */
 .app-shell[data-waiting] .sidebar .waiting-box{display:none}
@@ -70,9 +85,11 @@ button.ask-chip.primary:not(:disabled):hover { background: color-mix(in srgb, va
 
 /* B335: "Handled for you" on Home, and its dialog (the automation log, Later, Undo). Quiet: no colour, no motion. */
 .home-handled { display: inline-flex; flex: none; align-items: center; gap: 6px; min-height: 36px; padding: 0 10px; border-radius: 999px; color: var(--muted); font-size: 13px; }
-.home-handled:hover { color: var(--text); }
+@media (hover: hover) {
+  .home-handled:hover { color: var(--text); }
+}
 .home-handled-count { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
-.handled-sheet { display: flex; flex-direction: column; max-height: 90dvh; }
+.handled-sheet { display: flex; flex-direction: column; max-height: 90dvh; overscroll-behavior: contain; }
 .handled-sheet:not([open]) { display: none; }
 .handled-sheet h2:focus { outline: none; }
 .handled-sheet h2:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -90,7 +107,9 @@ button.ask-chip.primary:not(:disabled):hover { background: color-mix(in srgb, va
 .handled-undo, .handled-later-row > .secondary { display: inline-flex; flex: none; align-items: center; gap: 5px; min-height: 36px; }
 .handled-open { display: flex; flex: 1; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; min-height: 44px; padding: 4px 0; border: 0; background: none; color: var(--text); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
 .handled-open b { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.handled-open:hover b { text-decoration: underline; }
+@media (hover: hover) {
+  .handled-open:hover b { text-decoration: underline; }
+}
 .handled-next { display: -webkit-box; max-width: 100%; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
 .handled-open small { color: var(--muted); font-size: 12px; }
 .handled-empty { margin: 4px 0; color: var(--muted); font-size: 13px; }

@@ -8,6 +8,7 @@ import re
 import secrets
 import shlex
 import shutil
+import subprocess
 import sys
 import time
 
@@ -25,6 +26,7 @@ MODES = {'default': '', 'plan': '⏸ plan mode on', 'acceptEdits': '⏵⏵ accep
 TURN_MAX_AGE = 1800
 LINEAGE_DEPTH = 32
 LINEAGE_HISTORY = 8
+CLEAR_GAP = 60  # seconds from /clear ending one conversation to it starting the next (B1424)
 LINEAGE_FRESH = 5  # seconds: a hook's own wrapper processes start this close to the hook
 PROC = Path('/proc')
 RESOLVING_EVENTS = ('PostToolUse', 'PostToolUseFailure', 'PermissionDenied')
@@ -175,6 +177,87 @@ def update_lineage(state, now):
         state['lineage'] = (lineage + [{'at': now, 'chain': chain}])[-LINEAGE_HISTORY:]
 
 
+def claude_ancestor(proc=None):
+    """[pid, start ticks] of the nearest ancestor that runs Claude Code, or None.
+
+    process_lineage() cannot name it: it leaves out a Claude that started seconds ago."""
+    proc = PROC if proc is None else proc
+    try:
+        pid = os.getppid()
+        for _ in range(LINEAGE_DEPTH):
+            if pid <= 1:
+                break
+            parent, started = _proc_stat(pid, proc)
+            exe = Path(os.readlink(proc / str(pid) / 'exe'))
+            if exe.name == 'claude' or exe.parent.name == 'versions':
+                return [pid, started] if valid_process_identity(pid, started) else None
+            pid = parent
+    except (OSError, ValueError, IndexError, UnicodeDecodeError):
+        pass
+    return None
+
+
+def link_cleared(folder, session, data, now):
+    """After /clear, move this pane's helper records to the new conversation (B1424).
+
+    One Claude process ends the old conversation with reason "clear", then starts the new one with source "clear".
+    The note between the two hooks is named by the pane and that process. A resume, a new process or another pane
+    moves nothing. Every failure moves nothing: the tab's helpers keep refusing the new conversation."""
+    event, pane = data['hook_event_name'], os.environ.get('TMUX_PANE', '')
+    if data.get('agent_id') or event not in ('SessionStart', 'SessionEnd') or not re.fullmatch(r'%[0-9]+', pane):
+        return
+    process = claude_ancestor()
+    if process is None:
+        return
+    notes = folder / 'cleared'
+    note = notes / f'{pane}-{process[0]}-{process[1]}.json'
+    try:
+        if event == 'SessionEnd' and data.get('reason') == 'clear':
+            notes.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for old in notes.iterdir():
+                try:
+                    if old.stat().st_mtime < time.time() - CLEAR_GAP:
+                        old.unlink()
+                except OSError:
+                    continue  # another pane's hook removed it
+            temporary = note.with_suffix(f'.{os.getpid()}.tmp')
+            try:
+                with os.fdopen(os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), 'w') as stream:
+                    json.dump({'session': session, 'at': now}, stream)
+                temporary.replace(note)
+            finally:
+                temporary.unlink(missing_ok=True)
+            return
+        try:
+            if event != 'SessionStart' or data.get('source') != 'clear':
+                return
+            earlier = json.loads(note.read_text())
+        finally:
+            note.unlink(missing_ok=True)  # any other start or end makes a waiting note stale
+        old, at = earlier['session'], earlier['at']
+        if not valid_session(old) or old == session or not is_timestamp(at) or not 0 <= now - at <= CLEAR_GAP:
+            return
+        # The hook has 1 s and the record lock can be held longer: a detached process moves the records.
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'rebind', pane, old, session],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except FileNotFoundError:
+        pass  # no /clear is waiting for this start
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f'helper records not moved after /clear in {pane}: {exc!r}', file=sys.stderr)
+
+
+def run_rebind(pane, old, new):
+    """The detached step of link_cleared. It logs to the journal: no one reads its stderr."""
+    try:
+        _ensure_server_path()
+        import helper_tabs
+        helper_tabs.rebind(pane, old, new, subprocess.run)
+    except Exception as exc:
+        import syslog
+        syslog.syslog(f'tether: helper records not moved after /clear in {pane}: {exc!r}')
+
+
 def short(value):
     return ' '.join(value.split())[:160] if isinstance(value, str) else ''
 
@@ -201,16 +284,22 @@ def update_prompt_resolution(state, data, event, agent, now):
         state['resolved'] = sorted(resolved, key=lambda item: item['at'])[-32:]
 
 
+def _state_file(path):
+    """One hook state file. Read through file_cache: do not change what this returns."""
+    return json.loads(path.read_text())
+
+
 def prompt_resolution(entry):
     """Read evidence of Claude hook activity and completed requests."""
     session = entry.get('thread')
     missing = (), float('-inf'), None
     if entry.get('agent') != 'claude' or entry.get('ambiguous') or not valid_session(session):
         return missing
+    import file_cache
     import paths
 
     try:
-        state = json.loads((paths.CACHE / 'hooks' / (session + '.json')).read_text())
+        state = file_cache.read(paths.CACHE / 'hooks' / (session + '.json'), _state_file)
         if state.get('session_id') != session or state.get('agent', 'claude') != 'claude':
             return missing
         resolved = [item for item in state.get('resolved', []) if isinstance(item, dict)
@@ -324,6 +413,10 @@ def update(state, data, now):
         return  # subagent completions must not end the parent's turn
     else:
         state['reported_at'] = now
+        # B1654: Codex names the turn in each hook of a turn; its rollout names it in the end record.
+        turn = short(data.get('turn_id'))
+        if turn or event == 'UserPromptSubmit':
+            state['turn_id'] = turn
         # B1368: proof that the main turn ended. Only a main-session Stop sets it; any other main event that can
         # start or continue a turn clears it. Claude's idle reminder does not clear it.
         if event == 'Stop':
@@ -426,6 +519,8 @@ def capture(data, now=None, agent='claude'):
             os.utime(mark, (now, now))
         except OSError:
             pass
+    if agent == 'claude':
+        link_cleared(folder, session, data, now)
     # Atomic rename protects readers; a short lock also protects concurrent writers.
     with contextlib.ExitStack() as stack:
         # Give permission requests up to 0.5 s for the writer lock. Claude's hook timeout is 1 s.
@@ -489,18 +584,64 @@ def transcript_newer(path, reported):
     return False
 
 
+def finished_calls(path, agent=None):
+    """Read tool calls that ended, from a bounded tail of a Claude transcript.
+
+    Claude Code 2.1.358 denies some calls itself (its removal check, after two minutes without an answer) and runs no
+    hook for that. The tool result in the transcript is then the only record. A call counts only when every call with
+    the same tool and input has its result, so a finished twin never stands for a prompt that is still open.
+    """
+    from datetime import datetime
+    calls, ended = {}, {}
+    try:
+        with open(path, 'rb') as stream:
+            stream.seek(0, 2)
+            start = max(0, stream.tell() - 262144)
+            stream.seek(start)
+            if start:
+                stream.readline()
+            lines = stream.readlines()
+    except OSError:
+        return []
+    for line in lines:
+        if b'"tool_use' not in line:
+            continue
+        try:
+            record = json.loads(line)
+            if record.get('type') not in ('assistant', 'user'):
+                continue
+            for part in record['message']['content']:
+                if record['type'] == 'assistant' and part['type'] == 'tool_use':
+                    calls[part['id']] = part['name'], hashlib.sha256(canonical_input(part['input'])).hexdigest()
+                elif record['type'] == 'user' and part['type'] == 'tool_result':
+                    ended[part['tool_use_id']] = datetime.fromisoformat(
+                        record['timestamp'].replace('Z', '+00:00')).timestamp()
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            continue
+    waiting = {call for identifier, call in calls.items() if identifier not in ended}
+    return [dict(tool=call[0], digest=call[1], agent=agent, at=ended[identifier])
+            for identifier, call in calls.items() if identifier in ended and call not in waiting]
+
+
 def elapsed(started, now):
     seconds = max(0, int(now - started))
     return f'{seconds // 60}m {seconds % 60}s' if seconds >= 60 else f'{seconds}s'
 
 
-def _newer_codex_event(tail, reported):
+def _newer_codex_event(tail, reported, turn=''):
+    """True when a lifecycle record is newer than the hook report, or ends the reported turn.
+
+    Rollout writes can lag the hook for the same event, so a time comparison allows one second.
+    The end of `turn` needs no time: Codex does not reuse a turn id (B1654).
+    """
     from datetime import datetime
     for line in tail.splitlines():
         try:
             record = json.loads(line)
             if record.get('type') == 'event_msg' and record['payload']['type'] in (
                     'task_started', 'task_complete', 'turn_aborted'):
+                if turn and record['payload']['type'] != 'task_started' and record['payload'].get('turn_id') == turn:
+                    return True
                 stamp = datetime.fromisoformat(record['timestamp'].replace('Z', '+00:00')).timestamp()
                 if stamp > reported + 1:
                     return True
@@ -509,7 +650,7 @@ def _newer_codex_event(tail, reported):
     return False
 
 
-def codex_transcript_newer(path, reported, *, parse_screen=None):
+def codex_transcript_newer(path, reported, turn='', *, parse_screen=None):
     """Read at most 256 KiB; only rollout lifecycle records invalidate hooks."""
     with open(path, 'rb') as stream:
         stream.seek(0, 2)
@@ -518,7 +659,8 @@ def codex_transcript_newer(path, reported, *, parse_screen=None):
         tail = stream.read(262144)
     if start:
         tail = tail.partition(b'\n')[2]
-    return parse_screen(_newer_codex_event, tail, reported) if parse_screen else _newer_codex_event(tail, reported)
+    return (parse_screen(_newer_codex_event, tail, reported, turn) if parse_screen
+            else _newer_codex_event(tail, reported, turn))
 
 
 def codex_live(entry, now=None, *, parse_screen=None):
@@ -541,7 +683,9 @@ def codex_live(entry, now=None, *, parse_screen=None):
             return None
         if state.get('busy') and not tools and now - reported > TURN_MAX_AGE:
             return None
-        if entry.get('transcript') and codex_transcript_newer(entry['transcript'], reported, parse_screen=parse_screen):
+        # An idle report already includes the turn end, so only a running turn needs the id.
+        turn = state.get('turn_id', '') if state.get('busy') or state.get('waiting') else ''
+        if entry.get('transcript') and codex_transcript_newer(entry['transcript'], reported, turn, parse_screen=parse_screen):
             return None
         tool = max(tools.values(), key=lambda item: item['started']) if tools else None
         return {'busy': bool(state.get('busy')), 'waiting': bool(state.get('waiting')),
@@ -858,10 +1002,11 @@ def crons(config, now=None, *, strict=False):
     """The session's cron jobs for the tab list, from the last Stop hook; [] when unknown or ended."""
     if config.get('agent') != 'claude' or config.get('ambiguous') or not valid_session(config.get('thread')):
         return []
+    import file_cache
     import paths
     import session_crons
     try:
-        state = json.loads((paths.CACHE / 'hooks' / (config['thread'] + '.json')).read_text())
+        state = file_cache.read(paths.CACHE / 'hooks' / (config['thread'] + '.json'), _state_file)
         if state.get('session_id') != config['thread'] or state.get('ended'):
             return []
         return session_crons.summary(state.get('session_crons'), time.time() if now is None else now)
@@ -1004,8 +1149,8 @@ def agy_hook_output(data, *, launch_dir, env=os.environ, tmux=None, base=None, f
         commits.append(lambda d=hook_data: prompt_context.forget(d))
         if env.get('TETHER_CDP_URL'):
             try:
-                from agent_browser_cli import note
-                browser_text = note()
+                from agent_browser_cli import agy_note
+                browser_text = agy_note()
                 if browser_text:
                     parts.append(browser_text)
             except Exception:  # noqa: BLE001 - fail open per builder
@@ -1037,7 +1182,7 @@ def agy_hook_output(data, *, launch_dir, env=os.environ, tmux=None, base=None, f
             pass
         codex_commits = []
         try:
-            text = codex_level.hook_text(hook_data, env=env, tmux=tmux, defer=codex_commits)
+            text = codex_level.hook_text(hook_data, env=env, tmux=tmux, agent='antigravity', defer=codex_commits)
             if text:
                 parts.append(text)
                 commits.extend(codex_commits)
@@ -1077,6 +1222,9 @@ def _run_agy_hook(args):
 def main():
     if sys.argv[1:2] == ['agy']:
         _run_agy_hook(sys.argv[2:])
+        return
+    if sys.argv[1:2] == ['rebind'] and len(sys.argv) == 5:
+        run_rebind(*sys.argv[2:])
         return
     if sys.argv[1:] == ['install-codex']:
         added = install_codex()

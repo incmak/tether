@@ -9,11 +9,13 @@ import hmac
 import json
 import os
 import secrets
+import shutil
 from email.message import Message
 from http.client import HTTPConnection
 from pathlib import Path
 import socket
 import struct
+import subprocess
 import tempfile
 import threading
 import time
@@ -21,14 +23,20 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import auto_resume
 import browser
+import auto_resume
 import browser_api
+import auto_resume
 import browser_cdp as cdp
 import caller_pane
 import mac_browser
 import signed_access
+import terminal_input
+import tmux_merge
 from test_browser import FakeChrome, FakeHandler
 from test_browser_container import FakeContainer
+from test_tmux_isolation import private_tmux
 
 
 class Chrome(FakeChrome):
@@ -529,6 +537,7 @@ class ProxyTests(unittest.TestCase):
     def test_browser_stop_closes_clients_with_1011_and_idle_watcher_sees_busy(self):
         self.proxy.browser_stopped()
         self.assertEqual(self.client.transport.closes, [1011])
+        self.assertEqual(self.client.transport.close_reasons, ['The browser stopped.'])
         self.assertTrue(self.proxy.busy())
         self.browser.used = -browser.IDLE_SECONDS * 2
         with patch.object(self.browser.idle_stop, 'wait', side_effect=[False, RuntimeError('end watch')]), \
@@ -537,6 +546,279 @@ class ProxyTests(unittest.TestCase):
                 self.browser._watch(self.browser.idle_stop)
             stop.assert_not_called()
         self.assertGreater(self.browser.used, 0)
+
+    def test_stalled_forwarded_command_times_out_once_and_clears_conn_waiting(self):
+        target = self.request('Target.createTarget')['result']['targetId']
+        session = self.request('Target.attachToTarget', {'targetId': target, 'flatten': True})['result']['sessionId']
+        self.client.command_timeout = 0.05
+        stalled = []
+        original_forward = self.browser.conn.forward
+
+        def stall_eval(message, reply):
+            if message.get('method') == 'Runtime.evaluate':
+                # Register in conn.waiting like a real unanswered pipe command, without sending to FakeChrome.
+                with self.browser.conn.lock:
+                    self.browser.conn.next_id += 1
+                    ident = self.browser.conn.next_id
+                    with self.browser.conn.pending_lock:
+                        self.browser.conn.waiting[ident] = reply
+                        self.browser.conn.pending_sessions[ident] = message.get('sessionId')
+                stalled.append((ident, reply))
+                return ident
+            return original_forward(message, reply)
+
+        with patch.object(self.browser.conn, 'forward', side_effect=stall_eval):
+            reply = self.request('Runtime.evaluate', {'expression': '1+1'}, session=session)
+        self.assertEqual(reply['sessionId'], session)
+        self.assertIn('timed out', reply['error']['message'].lower())
+        self.assertIn('Runtime.evaluate', reply['error']['message'])
+        self.assertEqual(len(stalled), 1)
+        pipe_id, _ = stalled[0]
+        with self.browser.conn.pending_lock:
+            self.assertNotIn(pipe_id, self.browser.conn.waiting)
+            self.assertNotIn(pipe_id, self.browser.conn.pending_sessions)
+        # A late Chromium reply for the cancelled pipe id must not send a second reply to the client.
+        before = len(self.client.transport.messages)
+        self.browser.conn._dispatch(json.dumps({'id': pipe_id, 'result': {'value': 2}}).encode())
+        self.assertEqual(len(self.client.transport.messages), before)
+        # Transport is also closed with 1011 so Playwright aborts waits that swallow single CDP errors and reconnects.
+        self.assertEqual(self.client.transport.closes, [1011])
+        self.assertIn('Runtime.evaluate', self.client.transport.close_reasons[0])
+
+    def _stall_forward(self, methods):
+        stalled = []
+        original_forward = self.browser.conn.forward
+
+        def wrapped(message, reply):
+            if message.get('method') in methods:
+                with self.browser.conn.lock:
+                    self.browser.conn.next_id += 1
+                    ident = self.browser.conn.next_id
+                    with self.browser.conn.pending_lock:
+                        self.browser.conn.waiting[ident] = reply
+                        self.browser.conn.pending_sessions[ident] = message.get('sessionId')
+                stalled.append((ident, message))
+                return ident
+            return original_forward(message, reply)
+
+        return stalled, wrapped
+
+    def test_open_js_dialog_pauses_session_deadlines_and_rearms_on_close(self):
+        target = self.request('Target.createTarget')['result']['targetId']
+        session = self.request('Target.attachToTarget', {'targetId': target, 'flatten': True})['result']['sessionId']
+        self.client.command_timeout = 0.06
+        stalled, wrapped = self._stall_forward({'Input.dispatchMouseEvent', 'Runtime.evaluate', 'Page.captureScreenshot'})
+
+        with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+            self.client.handle({'id': 501, 'sessionId': session, 'method': 'Input.dispatchMouseEvent',
+                                'params': {'type': 'mouseReleased', 'x': 10, 'y': 10}})
+            self.client.event({'method': 'Page.javascriptDialogOpening', 'sessionId': session,
+                               'params': {'type': 'alert', 'message': 'hi'}})
+            self.client.handle({'id': 502, 'sessionId': session, 'method': 'Runtime.evaluate',
+                                'params': {'expression': '1+1'}})
+            # Wait well past command_timeout while the dialog is open: neither command times out and socket stays up.
+            time.sleep(0.16)
+            self.assertEqual(self.client.transport.closes, [])
+            replies = {m.get('id'): m for m in self.client.transport.messages if m.get('id') in (501, 502)}
+            self.assertEqual(replies, {})
+
+            # Close the dialog and deliver Chromium's replies for both queued commands.
+            self.client.event({'method': 'Page.javascriptDialogClosed', 'sessionId': session,
+                               'params': {'result': True, 'userInput': ''}})
+            self.browser.conn._dispatch(json.dumps({'id': stalled[0][0], 'result': {}}).encode())
+            self.browser.conn._dispatch(json.dumps({'id': stalled[1][0], 'result': {'result': {'value': 2}}}).encode())
+            replies = {m.get('id'): m for m in self.client.transport.messages if m.get('id') in (501, 502)}
+            self.assertEqual(replies[501]['result'], {})
+            self.assertEqual(replies[502]['result'], {'result': {'value': 2}})
+            self.assertEqual(self.client.transport.closes, [])
+
+            # Once the dialog is closed, a genuinely stalled command on the same session still times out.
+            reply = self.request('Page.captureScreenshot', {}, session=session)
+        self.assertIn('timed out', reply['error']['message'].lower())
+        self.assertEqual(self.client.transport.closes, [1011])
+
+    def test_handle_js_dialog_itself_still_times_out_while_dialog_is_open(self):
+        target = self.request('Target.createTarget')['result']['targetId']
+        session = self.request('Target.attachToTarget', {'targetId': target, 'flatten': True})['result']['sessionId']
+        self.client.command_timeout = 0.05
+        self.client.event({'method': 'Page.javascriptDialogOpening', 'sessionId': session,
+                           'params': {'type': 'alert', 'message': 'stuck'}})
+        _, wrapped = self._stall_forward({'Page.handleJavaScriptDialog'})
+        with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+            reply = self.request('Page.handleJavaScriptDialog', {'accept': True}, session=session)
+        self.assertIn('Page.handleJavaScriptDialog', reply['error']['message'])
+        self.assertEqual(self.client.transport.closes, [1011])
+
+    def test_await_promise_uses_longer_timeout_and_still_bounds_stalls(self):
+        target = self.request('Target.createTarget')['result']['targetId']
+        session = self.request('Target.attachToTarget', {'targetId': target, 'flatten': True})['result']['sessionId']
+        self.client.command_timeout = 0.05
+        self.client.await_promise_timeout = 0.25
+        stalled, wrapped = self._stall_forward({'Runtime.callFunctionOn', 'Runtime.evaluate'})
+        with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+            self.client.handle({'id': 601, 'sessionId': session, 'method': 'Runtime.callFunctionOn',
+                                'params': {'functionDeclaration': 'async () => 42', 'awaitPromise': True}})
+            self.client.handle({'id': 602, 'sessionId': session, 'method': 'Runtime.evaluate',
+                                'params': {'expression': 'new Promise(() => {})', 'awaitPromise': True}})
+            # Survives past command_timeout (0.05s) without dropping the socket.
+            time.sleep(0.11)
+            self.assertEqual(self.client.transport.closes, [])
+            # First promise resolves before await_promise_timeout and returns cleanly.
+            self.browser.conn._dispatch(json.dumps({'id': stalled[0][0], 'result': {'result': {'value': 42}}}).encode())
+            r601 = next(m for m in self.client.transport.messages if m.get('id') == 601)
+            self.assertEqual(r601['result'], {'result': {'value': 42}})
+            self.assertEqual(self.client.transport.closes, [])
+            # Second never-resolving promise still hits await_promise_timeout (0.25s).
+            deadline = time.monotonic() + 1.0
+            while not self.client.transport.closes and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(self.client.transport.closes, [1011])
+        r602 = next(m for m in self.client.transport.messages if m.get('id') == 602)
+        self.assertIn('Runtime.evaluate', r602['error']['message'])
+
+    def test_target_detach_clears_dialog_pause_so_pending_commands_still_time_out(self):
+        target = self.request('Target.createTarget')['result']['targetId']
+        session = self.request('Target.attachToTarget', {'targetId': target, 'flatten': True})['result']['sessionId']
+        self.client.command_timeout = 0.05
+        _, wrapped = self._stall_forward({'Runtime.evaluate'})
+        with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+            self.client.event({'method': 'Page.javascriptDialogOpening', 'sessionId': session,
+                               'params': {'type': 'alert', 'message': 'hi'}})
+            self.client.handle({'id': 701, 'sessionId': session, 'method': 'Runtime.evaluate',
+                                'params': {'expression': '1+1'}})
+            time.sleep(0.09)
+            self.assertEqual(self.client.transport.closes, [])
+            self.client.event({'method': 'Target.detachedFromTarget', 'sessionId': self.client.root,
+                               'params': {'sessionId': session}})
+            deadline = time.monotonic() + 1.0
+            while not self.client.transport.closes and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(self.client.transport.closes, [1011])
+
+    def _page(self):
+        target = self.request('Target.createTarget')['result']['targetId']
+        return self.request('Target.attachToTarget', {'targetId': target, 'flatten': True})['result']['sessionId']
+
+    def _child(self, parent, session, kind='iframe'):
+        self.client.event({'method': 'Target.attachedToTarget', 'sessionId': parent, 'params': {
+            'sessionId': session, 'waitingForDebugger': False,
+            'targetInfo': {'targetId': 'T-' + session, 'type': kind, 'browserContextId': self.client.default}}})
+
+    def _closes_within(self, seconds):
+        deadline = time.monotonic() + seconds
+        while not self.client.transport.closes and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return self.client.transport.closes
+
+    def test_a_dialog_reported_on_the_page_pauses_the_iframe_that_opened_it(self):
+        # Captured from Chromium 147 (B1532): a cross-site iframe's alert() is reported on the page's session, and the
+        # commands that stall are the iframe's.
+        page, other = self._page(), self._page()
+        self._child(page, 'S-frame')
+        self._child('S-frame', 'S-nested')
+        self.client.command_timeout = 0.06
+        _, wrapped = self._stall_forward({'Runtime.releaseObject', 'DOM.getDocument'})
+        with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+            self.client.handle({'id': 801, 'sessionId': 'S-frame', 'method': 'Runtime.releaseObject', 'params': {}})
+            self.client.event({'method': 'Page.javascriptDialogOpening', 'sessionId': page,
+                               'params': {'type': 'alert', 'message': 'hi'}})
+            self.client.handle({'id': 802, 'sessionId': 'S-nested', 'method': 'DOM.getDocument', 'params': {}})
+            time.sleep(0.16)
+            self.assertEqual(self.client.transport.closes, [])
+            self.client.event({'method': 'Page.javascriptDialogClosed', 'sessionId': page, 'params': {'result': True}})
+            # The full time starts again at the close, so nothing expires at once.
+            self.assertEqual(self.client.transport.closes, [])
+            self.assertEqual(self._closes_within(1), [1011])
+        self.assertNotEqual(other, page)
+
+    def test_a_dialog_does_not_pause_another_page(self):
+        page, other = self._page(), self._page()
+        self._child(page, 'S-frame')
+        self.client.command_timeout = 0.05
+        _, wrapped = self._stall_forward({'DOM.getDocument'})
+        with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+            self.client.event({'method': 'Page.javascriptDialogOpening', 'sessionId': page,
+                               'params': {'type': 'alert', 'message': 'hi'}})
+            self.client.handle({'id': 811, 'sessionId': other, 'method': 'DOM.getDocument', 'params': {}})
+            self.assertEqual(self._closes_within(1), [1011])
+
+    def test_a_detached_iframe_or_page_ends_the_pause_with_a_full_deadline(self):
+        for gone in ('frame', 'page'):
+            with self.subTest(gone):
+                client = self.client = self.connect('%12')
+                page = self._page()
+                self._child(page, 'S-' + gone)
+                client.command_timeout = 0.08
+                _, wrapped = self._stall_forward({'DOM.getDocument'})
+                with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+                    client.event({'method': 'Page.javascriptDialogOpening', 'sessionId': page,
+                                  'params': {'type': 'alert', 'message': 'hi'}})
+                    client.handle({'id': 821, 'sessionId': 'S-' + gone, 'method': 'DOM.getDocument', 'params': {}})
+                    time.sleep(0.14)
+                    parent, child = (page, 'S-frame') if gone == 'frame' else (client.root, page)
+                    client.event({'method': 'Target.detachedFromTarget', 'sessionId': parent, 'params': {'sessionId': child}})
+                    time.sleep(0.02)
+                    self.assertEqual(client.transport.closes, [])
+                    self.assertEqual(self._closes_within(1), [1011])
+                client.cleanup()
+
+    def test_a_page_that_never_answers_keeps_the_connection(self):
+        page = self._page()
+        self.client.command_timeout = 0.05
+        _, wrapped = self._stall_forward({'Page.navigate'})
+        with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+            reply = self.request('Page.navigate', {'url': 'http://127.0.0.1:9/'}, session=page)
+        self.assertIn('timed out', reply['error']['message'])
+        self.assertIn('The page did not answer', reply['error']['message'])
+        self.assertEqual(self.client.transport.closes, [])
+        self.assertIn('result', self.request('Target.getTargets'))
+
+    def test_commands_that_expire_together_close_once(self):
+        page = self._page()
+        self.client.command_timeout = 0.05
+        _, wrapped = self._stall_forward({'DOM.getDocument'})
+        with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+            for ident in (831, 832, 833):
+                self.client.handle({'id': ident, 'sessionId': page, 'method': 'DOM.getDocument', 'params': {}})
+            self.assertEqual(self._closes_within(1), [1011])
+            time.sleep(0.05)
+        self.assertEqual(self.client.transport.closes, [1011])
+        self.assertEqual({m['id'] for m in self.client.transport.messages if 'error' in m}, {831, 832, 833})
+
+    def test_cleanup_cancels_pending_forwarded_commands_and_stops_reaper(self):
+        self.client.command_timeout = 5.0
+        stalled_ids = []
+        original_forward = self.browser.conn.forward
+
+        def stall_version(message, reply):
+            if message.get('method') == 'Browser.getVersion':
+                with self.browser.conn.lock:
+                    self.browser.conn.next_id += 1
+                    ident = self.browser.conn.next_id
+                    with self.browser.conn.pending_lock:
+                        self.browser.conn.waiting[ident] = reply
+                stalled_ids.append(ident)
+                return ident
+            return original_forward(message, reply)
+
+        with patch.object(self.browser.conn, 'forward', side_effect=stall_version):
+            self.client.handle({'id': 999, 'method': 'Browser.getVersion'})
+        self.assertEqual(len(stalled_ids), 1)
+        reaper = self.client._reaper
+        self.assertIsNotNone(reaper)
+        self.client.cleanup()
+        reaper.join(timeout=2)
+        self.assertFalse(reaper.is_alive())
+        with self.browser.conn.pending_lock:
+            self.assertNotIn(stalled_ids[0], self.browser.conn.waiting)
+
+    def test_browser_stopped_marks_pre_transport_client_aborted(self):
+        pre = cdp.AgentClient(self.proxy, None, '%99')
+        with self.proxy.lock:
+            self.proxy.clients.add(pre)
+        self.addCleanup(pre.cleanup)
+        self.proxy.browser_stopped()
+        self.assertTrue(pre._aborted)
 
     def test_panel_adoption_size_no_emulation_and_panel_close_keeps_context(self):
         target = self.request('Target.createTarget')['result']['targetId']
@@ -707,7 +989,10 @@ class ProxyTests(unittest.TestCase):
             register.assert_called_once_with(self.proxy.stop)
             saved_handler[0](cdp.signal.SIGTERM, None)
             previous.assert_called_once_with(cdp.signal.SIGTERM, None)
-            self.assertEqual(self.env.call_args_list[-1].args[0][-2:], ['-gu', 'TETHER_CDP_URL'])
+            last_call = self.env.call_args_list[-1]
+            self.assertEqual(last_call.args[0], [cdp.paths.TMUX, 'source-file', '-'])
+            self.assertIn('set-environment -gu TETHER_CDP_URL', last_call.kwargs.get('input', ''))
+            self.assertNotIn(saved['token'], last_call.kwargs.get('input', ''))
             httpd.shutdown.assert_called_once()
         with patch.object(cdp, 'ThreadingHTTPServer', side_effect=PermissionError(errno.EPERM, 'blocked')) as factory:
             with self.assertRaises(PermissionError):
@@ -937,7 +1222,11 @@ class ProxyTests(unittest.TestCase):
         self.assertFalse(successor.config['enabled'])
         self.assertFalse(cdp.load_config(self.proxy.config_path)['enabled'])
         self.assertTrue(env.call_args_list)
-        self.assertTrue(all('-gu' in call.args[0] for call in env.call_args_list))
+        source_calls = [call for call in env.call_args_list if call.args[0][-2:] == ['source-file', '-']]
+        self.assertTrue(source_calls)
+        self.assertTrue(all('set-environment -gu TETHER_CDP_URL' in call.kwargs.get('input', '')
+                            and successor.config['token'] not in call.kwargs.get('input', '')
+                            for call in source_calls))
 
     def test_a_stopped_owner_never_writes_the_env_or_the_config_again(self):
         # B1392 r1: a late Chromium callback published the old URL after the lock went to the next owner.
@@ -946,7 +1235,10 @@ class ProxyTests(unittest.TestCase):
         self.proxy.port_wait = 0
         self.proxy.start()
         self.proxy.stop()
-        self.assertEqual(self.env.call_args_list[-1].args[0][-2:], ['-gu', 'TETHER_CDP_URL'])
+        last_call = self.env.call_args_list[-1]
+        self.assertEqual(last_call.args[0], [cdp.paths.TMUX, 'source-file', '-'])
+        self.assertIn('set-environment -gu TETHER_CDP_URL', last_call.kwargs.get('input', ''))
+        self.assertNotIn(self.proxy.config['token'], last_call.kwargs.get('input', ''))
         saved = self.proxy.config_path.read_text()
         self.env.reset_mock()
         self.proxy.sync_env()
@@ -967,7 +1259,10 @@ class ProxyTests(unittest.TestCase):
             stopped()
         self.proxy.browser_stopped = late
         self.proxy.stop()
-        self.assertEqual(self.env.call_args_list[-1].args[0][-2:], ['-gu', 'TETHER_CDP_URL'])
+        last_call = self.env.call_args_list[-1]
+        self.assertEqual(last_call.args[0], [cdp.paths.TMUX, 'source-file', '-'])
+        self.assertIn('set-environment -gu TETHER_CDP_URL', last_call.kwargs.get('input', ''))
+        self.assertNotIn(self.proxy.config['token'], last_call.kwargs.get('input', ''))
 
     def test_stop_waits_for_a_setting_save_before_it_releases_the_owner_lock(self):
         # A disable that lands while stop() runs must reach the file before the next owner may read it (B1392 r1).
@@ -1100,23 +1395,42 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(config.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(len(self.proxy.config['token']), 43)
         self.assertEqual(cdp.load_config(config), self.proxy.config)
+        def fake_tmux(argv, **kw):
+            if 'list-sessions' in argv:
+                return SimpleNamespace(returncode=0, stdout='$1\n$2\n', stderr='')
+            if 'show-options' in argv:
+                if argv == [cdp.paths.TMUX, 'show-options', '-t', '$1', '-v', '@tether_session']:
+                    return SimpleNamespace(returncode=0, stdout='1\n', stderr='')
+                return SimpleNamespace(returncode=1, stdout='', stderr='invalid option')
+            return SimpleNamespace(returncode=0, stdout='', stderr='')
+        self.env.side_effect = fake_tmux
         self.proxy.sync_env()
-        published = [call.args[0] for call in self.env.call_args_list[-2:]]
-        self.assertEqual(published, [
-            [cdp.paths.TMUX, 'set-environment', '-g', 'PLAYWRIGHT_MCP_CDP_ENDPOINT', self.proxy.cdp_endpoint],
-            [cdp.paths.TMUX, 'set-environment', '-g', 'TETHER_CDP_URL', self.proxy.url],
-        ])
+        token = self.proxy.config['token']
+        for call in self.env.call_args_list:
+            self.assertFalse(any(token in str(arg) for arg in call.args[0]),
+                             f'Token appeared in tmux argv: {call.args[0]!r}')
+        last = self.env.call_args_list[-1]
+        self.assertEqual(last.args[0], [cdp.paths.TMUX, 'source-file', '-'])
+        script = last.kwargs['input']
+        self.assertIn('set-environment -gu PLAYWRIGHT_MCP_CDP_ENDPOINT', script)
+        self.assertIn('set-environment -gu TETHER_CDP_URL', script)
+        self.assertIn(f"set-environment -t $1 PLAYWRIGHT_MCP_CDP_ENDPOINT '{self.proxy.cdp_endpoint}'", script)
+        self.assertIn(f"set-environment -t $1 TETHER_CDP_URL '{self.proxy.url}'", script)
+        self.assertNotIn('$2', script)
         self.assertEqual(self.proxy.cdp_endpoint,
                          'ws://127.0.0.1:%d/cdp?token=%s' % (self.proxy.live_port, self.proxy.config['token']))
         self.assertFalse(hasattr(self.proxy, 'cdp_headers'))
         handler = FakeHandler('/mobile/api/browser/agents', {'enabled': False})
         browser_api.post(handler, self.browser, self.proxy)
         self.assertFalse(handler.replies[0][1]['available'])
-        cleared = [call.args[0][-2:] for call in self.env.call_args_list[-2:]]
-        self.assertEqual(cleared, [
-            ['-gu', 'PLAYWRIGHT_MCP_CDP_ENDPOINT'],
-            ['-gu', 'TETHER_CDP_URL'],
-        ])
+        cleared = self.env.call_args_list[-1]
+        self.assertEqual(cleared.args[0], [cdp.paths.TMUX, 'source-file', '-'])
+        clear_script = cleared.kwargs['input']
+        self.assertIn('set-environment -gu PLAYWRIGHT_MCP_CDP_ENDPOINT', clear_script)
+        self.assertIn('set-environment -gu TETHER_CDP_URL', clear_script)
+        self.assertIn('set-environment -t $1 -u PLAYWRIGHT_MCP_CDP_ENDPOINT', clear_script)
+        self.assertIn('set-environment -t $1 -u TETHER_CDP_URL', clear_script)
+        self.assertNotIn(token, clear_script)
         self.assertEqual(self.client.transport.closes, [1011])
         self.proxy.set_enabled(True)
         self.proxy.version_checked('Chrome/119.0.0.0')
@@ -1478,6 +1792,213 @@ class PeerTests(unittest.TestCase):
         ticks = iter([0, 0, 0, 3])
         fixture['clock'] = lambda: next(ticks, 3)
         self.assertIsNone(cdp.peer_pane(55001, 47123, **fixture))
+
+
+@unittest.skipUnless(shutil.which('tmux'), 'needs tmux')
+class TmuxEnvScopeTests(unittest.TestCase):
+    """Real private tmux server checks for B1447: scoped session env and zero token in argv or global env."""
+
+    @staticmethod
+    def _wait_file(path, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.exists() and path.stat().st_size > 0:
+                return path.read_text()
+            time.sleep(0.05)
+        return path.read_text() if path.exists() else ''
+
+    def test_sync_env_scopes_to_tether_sessions_without_argv_or_global_leak(self):
+        private = private_tmux(
+            self, 'tcdp-',
+            env={'TETHER_CDP_URL': None, 'PLAYWRIGHT_MCP_CDP_ENDPOINT': None},
+        )
+        folder = Path(private.folder)
+        recorded_argvs = []
+
+        def tracked_run(argv, **kwargs):
+            recorded_argvs.append(list(argv))
+            return private.run(argv, **kwargs)
+
+        # Create three sessions: Tether-marked, legacy @project, and unrelated.
+        s_tether = private.tmux('new-session', '-d', '-s', 'tether_owned', '-P', '-F', '#{session_id}', '/bin/sh').stdout.strip()
+        private.tmux('set-option', '-t', s_tether, '@tether_session', '1').check_returncode()
+        s_project = private.tmux('new-session', '-d', '-s', 'tether_proj', '-P', '-F', '#{session_id}', '/bin/sh').stdout.strip()
+        private.tmux('set-option', '-t', s_project, '@project', 'abcdef012345').check_returncode()
+        s_unrelated = private.tmux('new-session', '-d', '-s', 'unrelated', '-P', '-F', '#{session_id}', '/bin/sh').stdout.strip()
+
+        # Pre-populate legacy global env to verify sync_env cleans it up.
+        private.tmux('set-environment', '-g', 'TETHER_CDP_URL', 'ws://127.0.0.1:29000/cdp/legacy').check_returncode()
+        private.tmux('set-environment', '-g', 'PLAYWRIGHT_MCP_CDP_ENDPOINT', 'ws://127.0.0.1:29000/cdp?token=legacy').check_returncode()
+
+        real_browser = browser.Browser(chrome_finder=Mock(return_value='/fake/chrome'))
+        proxy = cdp.Proxy(real_browser, folder / 'config/agent-browser.json', env_runner=tracked_run)
+        proxy.owner = True
+        token = proxy.config['token']
+
+        proxy.migrate_sessions()
+        proxy.sync_env()
+
+        # 1. No tmux argv ever carried the token.
+        for argv in recorded_argvs:
+            self.assertFalse(any(token in str(arg) for arg in argv), f'Token leaked in tmux argv: {argv!r}')
+
+        # 2. Global tmux environment has neither variable.
+        global_env = private.tmux('show-environment', '-g').stdout
+        global_lines = global_env.splitlines()
+        self.assertFalse(any(line.startswith('TETHER_CDP_URL=') for line in global_lines))
+        self.assertFalse(any(line.startswith('PLAYWRIGHT_MCP_CDP_ENDPOINT=') for line in global_lines))
+        self.assertNotIn(token, global_env)
+
+        # 3. Tether sessions have both vars; unrelated session does not.
+        for sid in (s_tether, s_project):
+            s_env = private.tmux('show-environment', '-t', sid).stdout
+            self.assertIn(f'TETHER_CDP_URL={proxy.url}', s_env)
+            self.assertIn(f'PLAYWRIGHT_MCP_CDP_ENDPOINT={proxy.cdp_endpoint}', s_env)
+        unrel_env = private.tmux('show-environment', '-t', s_unrelated).stdout
+        self.assertNotIn('TETHER_CDP_URL', unrel_env)
+        self.assertNotIn('PLAYWRIGHT_MCP_CDP_ENDPOINT', unrel_env)
+        self.assertNotIn(token, unrel_env)
+
+        # 4. A brand-new unrelated session created afterwards inherits neither variable.
+        out_unrel = folder / 'unrel_child.env'
+        private.tmux(
+            'new-session', '-d', '-s', 'unrelated_after',
+            '/bin/sh', '-c', f'env > {out_unrel}; sleep 5',
+        ).check_returncode()
+        child_unrel = self._wait_file(out_unrel)
+        self.assertNotIn('TETHER_CDP_URL=', child_unrel)
+        self.assertNotIn('PLAYWRIGHT_MCP_CDP_ENDPOINT=', child_unrel)
+        self.assertNotIn(token, child_unrel)
+
+        # 5. A new Tether session via terminal_input.create_session gets both vars in its initial pane
+        #    and future windows, with zero token in argv and clean global env.
+        recorded_argvs.clear()
+        out_first = folder / 'first_pane.env'
+        with patch.object(cdp, 'PROXY', proxy):
+            pane = terminal_input.create_session(
+                'fresh_tether', str(folder), run=tracked_run,
+                command=('/bin/sh', '-c', f'env > {out_first}; sleep 5'),
+            )
+            for argv in recorded_argvs:
+                self.assertFalse(any(token in str(arg) for arg in argv), f'Token leaked in create_session argv: {argv!r}')
+            first_env = self._wait_file(out_first)
+            self.assertIn(f'TETHER_CDP_URL={proxy.url}', first_env)
+            self.assertIn(f'PLAYWRIGHT_MCP_CDP_ENDPOINT={proxy.cdp_endpoint}', first_env)
+            self.assertEqual(
+                private.tmux('display-message', '-p', '-t', pane, '#{@tether_session}').stdout.strip(), '1',
+            )
+            # A subsequent window in fresh_tether inherits both vars too.
+            out_second = folder / 'second_pane.env'
+            terminal_input.new_window_after(
+                pane, run=tracked_run,
+                command=('/bin/sh', '-c', f'env > {out_second}; sleep 5'),
+            )
+            second_env = self._wait_file(out_second)
+            self.assertIn(f'TETHER_CDP_URL={proxy.url}', second_env)
+            self.assertIn(f'PLAYWRIGHT_MCP_CDP_ENDPOINT={proxy.cdp_endpoint}', second_env)
+            # Adopting a previously unmarked session via new_window_after gives the new tab both vars.
+            out_adopted = folder / 'adopted_pane.env'
+            unrel_pane = private.tmux('display-message', '-p', '-t', s_unrelated + ':', '#{pane_id}').stdout.strip()
+            terminal_input.new_window_after(
+                unrel_pane, run=tracked_run,
+                command=('/bin/sh', '-c', f'env > {out_adopted}; sleep 5'),
+            )
+            adopted_env = self._wait_file(out_adopted)
+            self.assertIn(f'TETHER_CDP_URL={proxy.url}', adopted_env)
+            self.assertIn(f'PLAYWRIGHT_MCP_CDP_ENDPOINT={proxy.cdp_endpoint}', adopted_env)
+            # break_out marks and syncs the broken-out session.
+            broken = tmux_merge.break_out(pane, run=tracked_run)
+            broken_sid = broken['session']
+            self.assertEqual(
+                private.tmux('display-message', '-p', '-t', broken_sid + ':', '#{@tether_session}').stdout.strip(), '1',
+            )
+            self.assertIn(f'TETHER_CDP_URL={proxy.url}', private.tmux('show-environment', '-t', broken_sid).stdout)
+            # auto_resume._new_session on a bound server passes env via stdin and marks @tether_session.
+            _, server_id = auto_resume.server_id(run=tracked_run)
+            out_resumed = folder / 'resumed_pane.env'
+            resumed_pane, _ = auto_resume._new_session(
+                {'session': 'resumed_tether', 'folder': str(folder)},
+                tracked_run, server_id,
+                command=('/bin/sh', '-c', f'env > {out_resumed}; sleep 5'),
+            )
+            resumed_env = self._wait_file(out_resumed)
+            self.assertIn(f'TETHER_CDP_URL={proxy.url}', resumed_env)
+            self.assertIn(f'PLAYWRIGHT_MCP_CDP_ENDPOINT={proxy.cdp_endpoint}', resumed_env)
+            self.assertEqual(
+                private.tmux('display-message', '-p', '-t', resumed_pane, '#{@tether_session}').stdout.strip(), '1',
+            )
+            resumed_sid = private.tmux('display-message', '-p', '-t', resumed_pane, '#{session_id}').stdout.strip()
+
+        for argv in recorded_argvs:
+            self.assertFalse(any(token in str(arg) for arg in argv), f'Token leaked in tmux argv: {argv!r}')
+        self.assertNotIn(token, private.tmux('show-environment', '-g').stdout)
+
+        # 6. sync_env(clear=True) clears all Tether sessions and global env.
+        proxy.sync_env(clear=True)
+        for sid in (s_tether, s_project, s_unrelated, broken_sid, resumed_sid):
+            s_env = private.tmux('show-environment', '-t', sid).stdout
+            self.assertNotIn(token, s_env)
+            self.assertNotIn('TETHER_CDP_URL=', s_env)
+            self.assertNotIn('PLAYWRIGHT_MCP_CDP_ENDPOINT=', s_env)
+        self.assertNotIn(token, private.tmux('show-environment', '-g').stdout)
+
+    def test_inherited_global_and_pane_options_never_mark_unrelated_session(self):
+        # B1447 r1 A1: global -g/-gw options and -gp options must never make an unrelated session count as Tether's.
+        private = private_tmux(
+            self, 'tcdp-a1-',
+            env={'TETHER_CDP_URL': None, 'PLAYWRIGHT_MCP_CDP_ENDPOINT': None, 'ANTIGRAVITY_SOURCE_METADATA': None},
+        )
+        folder = Path(private.folder)
+        s_tether = private.tmux('new-session', '-d', '-s', 'tether_marked', '-P', '-F', '#{session_id}', '/bin/sh').stdout.strip()
+        private.tmux('set-option', '-t', s_tether, '@tether_session', '1').check_returncode()
+        s_project = private.tmux('new-session', '-d', '-s', 'legacy_proj', '-P', '-F', '#{session_id}', '/bin/sh').stdout.strip()
+        private.tmux('set-option', '-t', s_project, '@project', 'abcdef012345').check_returncode()
+        s_pane_legacy = private.tmux('new-session', '-d', '-s', 'legacy_pane', '-P', '-F', '#{session_id}', '/bin/sh').stdout.strip()
+        p_legacy = private.tmux('display-message', '-p', '-t', s_pane_legacy + ':', '#{pane_id}').stdout.strip()
+        private.tmux('set-option', '-p', '-t', p_legacy, '@tether_helper', '{"kind":"test"}').check_returncode()
+
+        # Pollute server with global session/window options AND -gp @project_rev x before creating unrelated session.
+        private.tmux('set-option', '-g', '@tether_session', '1').check_returncode()
+        private.tmux('set-option', '-g', '@project', 'globalproj').check_returncode()
+        private.tmux('set-option', '-gw', '@project_rev', 'global_win_rev').check_returncode()
+        private.tmux('set-option', '-gw', '@tether_role', 'global_role').check_returncode()
+        private.tmux('set-option', '-gp', '@project_rev', 'x').check_returncode()
+
+        s_unrelated = private.tmux('new-session', '-d', '-s', 'unrelated', '-P', '-F', '#{session_id}', '/bin/sh').stdout.strip()
+
+        real_browser = browser.Browser(chrome_finder=Mock(return_value='/fake/chrome'))
+        proxy = cdp.Proxy(real_browser, folder / 'config/agent-browser.json', env_runner=private.run)
+        proxy.owner = True
+        token = proxy.config['token']
+
+        proxy.migrate_sessions()
+        proxy.sync_env()
+
+        # Tether sessions (marked + migrated @project + migrated pane-level @tether_helper) get @tether_session and env.
+        for sid in (s_tether, s_project, s_pane_legacy):
+            opt = private.tmux('show-options', '-t', sid, '-v', '@tether_session')
+            self.assertEqual((opt.returncode, opt.stdout.strip()), (0, '1'), f'Expected @tether_session on {sid}')
+            s_env = private.tmux('show-environment', '-t', sid).stdout
+            self.assertIn(f'TETHER_CDP_URL={proxy.url}', s_env)
+            self.assertIn(f'PLAYWRIGHT_MCP_CDP_ENDPOINT={proxy.cdp_endpoint}', s_env)
+
+        # Unrelated session stays unmarked and gets NO browser env, despite global @tether_session and @project_rev.
+        unrel_opt = private.tmux('show-options', '-t', s_unrelated, '-v', '@tether_session')
+        self.assertNotEqual(unrel_opt.returncode, 0)
+        unrel_env = private.tmux('show-environment', '-t', s_unrelated).stdout
+        self.assertNotIn('TETHER_CDP_URL=', unrel_env)
+        self.assertNotIn('PLAYWRIGHT_MCP_CDP_ENDPOINT=', unrel_env)
+        self.assertNotIn(token, unrel_env)
+
+        # Even if set-option -gp @project_rev x hits a later unrelated session after startup migration,
+        # sync_env classifies ONLY by session-scoped @tether_session and never publishes to it.
+        s_later = private.tmux('new-session', '-d', '-s', 'unrelated_later', '-P', '-F', '#{session_id}', '/bin/sh').stdout.strip()
+        private.tmux('set-option', '-gp', '@project_rev', 'x').check_returncode()
+        proxy.sync_env()
+        later_env = private.tmux('show-environment', '-t', s_later).stdout
+        self.assertNotIn('TETHER_CDP_URL=', later_env)
+        self.assertNotIn('PLAYWRIGHT_MCP_CDP_ENDPOINT=', later_env)
+        self.assertNotIn(token, later_env)
 
 
 if __name__ == '__main__':

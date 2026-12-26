@@ -3,7 +3,7 @@
 // as they are. "Finish review" starts the next 14 days; "Remind me in 3 days" snoozes the card. The advisor check asks
 // the advisor model for a second look; it only suggests, and nothing changes until the person acts.
 import { useCallback, useEffect, useState } from 'react'
-import { Check, Pencil, Sparkles, Trash2, X } from 'lucide-react'
+import { Check, ListChecks, Pencil, Trash2, X } from 'lucide-react'
 import type { Api } from './api'
 import { errorText } from './api'
 import { useModal, usePolling } from './hooks'
@@ -40,7 +40,7 @@ function CheckPanel({ check, busy, error, onStart }: { check: LessonsCheck; busy
       : <p className="setting-note">{who} reads your project notes and saved answers, then suggests what to keep, fix or remove. You still decide. It takes a few minutes.</p>}
     {check.state === 'failed' && check.error && <p className="error" role="alert">{check.error}</p>}
     {error && <p className="error" role="alert">{error}</p>}
-    {!running && <button type="button" className="secondary" disabled={busy} onClick={onStart}><Sparkles size={15} aria-hidden="true" />
+    {!running && <button type="button" className="secondary" disabled={busy} onClick={onStart}><ListChecks size={15} aria-hidden="true" />
       {check.state === 'done' ? 'Check again' : check.state === 'failed' || error ? 'Try again' : 'Ask the advisor to check these'}</button>}
   </section>
 }

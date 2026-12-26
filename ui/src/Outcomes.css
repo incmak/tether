@@ -1,6 +1,6 @@
 .outcomes-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .outcomes-head h3 { margin: 0; display: flex; align-items: center; gap: 6px; }
-.outcomes-count { padding: 1px 7px; border-radius: var(--radius); background: var(--hover); color: var(--muted); font-size: 11px; font-weight: 600; }
+.outcomes-count { padding: 1px 7px; border-radius: var(--radius); background: var(--hover); color: var(--muted); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .outcomes-add-btn { display: inline-flex; align-items: center; gap: 5px; min-height: 36px; padding: 0 12px; }
 
 .outcomes-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
@@ -14,18 +14,18 @@
 .outcome-pill[data-status="checking"] { background: color-mix(in srgb, var(--attention) 18%, transparent); color: var(--attention-ink); }
 
 .outcome-title { flex: 1 1 160px; min-width: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
-.outcome-id { color: var(--muted); font-weight: 400; font-size: 13px; }
+.outcome-id { color: var(--muted); font-weight: 400; font-size: 13px; font-variant-numeric: tabular-nums; }
 .outcome-goal { margin: 0; font-size: 14px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .outcome-access { font-size: 13px; }
 .outcome-access summary { cursor: pointer; color: var(--accent-ink); font-weight: 600; user-select: none; }
 .outcome-access pre { margin: 6px 0 0; padding: 8px 10px; border-radius: var(--radius); background: var(--hover); font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14em; overflow: auto; }
 
-.outcome-status-line { margin: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.outcome-status-line { margin: 0; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 
 .outcome-watch-row { display: flex; align-items: center; gap: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
 .outcome-watch-meta { flex: 1 1 auto; min-width: 0; display: grid; gap: 4px; }
-.outcome-watch-meta small { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.outcome-watch-meta small { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .outcome-watch-row[data-state="failed"] .outcome-watch-meta small,
 .outcome-watch-error { color: var(--error); }
 .outcome-watch-cmd { display: block; padding: 4px 6px; border-radius: 4px; background: var(--hover); font-size: 12px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 4.2em; overflow: auto; }

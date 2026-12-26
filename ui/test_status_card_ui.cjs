@@ -132,7 +132,9 @@ async function main() {
       await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
       await card.waitFor()
     }
-    const showMineBarAt = async id => {
+    // The bar measures in an animation frame and React paints after it: wait for this row's text, not for a frame.
+    const exactly = text => new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)
+    const showsMineBarAt = async (id, text) => {
       const scroll = live('section.chat-panel[data-pane="%1"] .chat-scroll')
       await scroll.evaluate(async (node, id) => {
         node.scrollTop = node.scrollHeight
@@ -143,7 +145,7 @@ async function main() {
         node.dispatchEvent(new Event('scroll'))
         await new Promise(requestAnimationFrame)
       }, id)
-      return live('.mine-bar.shown .mine-bar-text').innerText()
+      return live('.mine-bar.shown .mine-bar-text').filter({ hasText: text }).waitFor().then(() => true, () => false)
     }
     // WCAG 2.2 1.4.3: text against the background it sits on (every ancestor layer composited).
     const contrast = selector => page.evaluate(selector => {
@@ -261,10 +263,10 @@ async function main() {
       check(`${at} Up recalls the legacy review request`, await composer.inputValue() === review.request)
       await composer.fill('')
 
-      check(`${at} the You pill skips the marked prompt`, await showMineBarAt('pill-marked') === realPrompt)
+      check(`${at} the You pill skips the marked prompt`, await showsMineBarAt('pill-marked', exactly(realPrompt)))
       await shot(`you-pill-${width}.png`)
-      check(`${at} the You pill shows the identical unmarked paste`, await showMineBarAt('pill-pasted') === sharedPrompt)
-      check(`${at} the You pill keeps the legacy review card`, (await showMineBarAt('legacy-request')).startsWith('[Tether review] The Codex tab'))
+      check(`${at} the You pill shows the identical unmarked paste`, await showsMineBarAt('pill-pasted', exactly(sharedPrompt)))
+      check(`${at} the You pill keeps the legacy review card`, await showsMineBarAt('legacy-request', /^\[Tether review\] The Codex tab/))
 
       await live('button.search-toggle').click()
       await live('input[type="search"][aria-label="Words to find"]').fill(sharedPrompt)

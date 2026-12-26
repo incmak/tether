@@ -7,6 +7,8 @@
   It fails when a module does not load the tests that discovery found.
   CI runs the serial `discover` command. Run it too when you change test isolation or state that tests share: only one process shows leaks between modules.
   If you run a suite with `timeout`, add `-k 10s` so a leaked child cannot keep it alive after SIGTERM.
+- The server suite does not run the tests in `scripts/`. After a change in `scripts/`, or in a server module that a script there imports, also run
+  `python3 scripts/run_tests.py scripts --jobs 8` (under 1 minute).
 - Run agent load tests, full test suites, builds and benchmarks in a low-weight scope.
   Use `systemd-run --user --scope --quiet --collect -p CPUWeight=20 -- COMMAND`.
   On cgroup v2, `nice -n 19` only orders tasks inside the agent's own cgroup.
@@ -31,6 +33,7 @@ A test that passes on one run and fails on another is a failure.
 - Install with `python3 scripts/deploy-ui.py --verified STAMP BUILD_DIR ui/dist`. It preserves old chunks and publishes the entry page last.
 - The commit gate checks each Claude `git commit` for a valid `Verified:` line (`server/commit_gate.py`; mode in Settings › Commit & merge, log in `~/.cache/tether/commit-gate.log`). It starts in observe mode: it logs and does not block.
   Install it as a Git `commit-msg` hook for Codex and terminal commits with `python3 server/commit_gate.py install-hook`.
+  It also installs `post-commit` and `post-merge`. They record each landed commit, so review binding does not need the reflog. Run it again in a repository that has only the old hook.
 - The review gate refuses a push to `main` or a tag, a `deploy-ui.py` install, and an auto-merge when the commit is not the hash that every live reviewer of the tab approved. For a `main` push and a deploy only, a clean merge of remote `main` into the approved commit also passes; a tag push and auto-merge need the exact hash. Install it from the main checkout with `python3 server/review_gate.py install-hook`; it adds a block to the `pre-push` hook. Any lookup error refuses.
 - Every commit and deploy says how it was verified. End each commit message with a stamp such as `Verified: tests(server 412 ok, ui 91/93) screenshots(24) review(codex APPROVED)`, or `Verified: none (reason)`. Give the same stamp to `deploy-ui.py --verified`; it refuses an install without one and adds the `DEPLOYED.md` line. For a backend-only deploy, run `python3 scripts/verification.py log --verified STAMP --commit HASH "what changed"`. List unverified work with `python3 scripts/verification.py unverified`.
 - The build writes `.build-commit`; the install records it in `ui/dist/.live-commit`. The install refuses a build that does not contain the live commit, or one from uncommitted changes. To fix, rebase or merge `origin/main` and any deployed commits not yet pushed, then rebuild. Check first with `--dry-run`. Use `--force` only to remove deployed work on purpose.

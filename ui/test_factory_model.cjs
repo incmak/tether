@@ -154,17 +154,21 @@ test('Factory uses the end of a 25-hour deploy day for an open item', () => {
 })
 
 test('Factory proof renders an untimed deploy from an older backend without day', () => {
-  const { TaskLevel } = load('src/Factory.tsx', {
-    './backlogItems': items, './backlogNews': {}, './backNav': {}, './paneState': paneState,
-    './factoryModel': m, './zone': zone, './Factory.css': {},
-  }, '\nexport { TaskLevel }')
+  const fm = load('src/factoryFloorModel.ts', { './factoryModel': m, './paneState': paneState, './sleep': sleep })
+  const { TaskView } = load('src/FactoryViews.tsx', {
+    './factoryModel': m, './factoryFloorModel': fm, './paneState': paneState, './sleep': sleep, './zone': zone,
+    './api': { errorText: () => '' },
+  })
   const line = { at: Date.parse('2026-11-20T18:30Z') / 1000, timed: false, text: 'old backend deploy', refs: ['B15'] }
-  const task = byId(floor([], {}, { deployed: [line] }), 'B15')
+  const raw = floor([], {}, { deployed: [line] })
+  const cmd = fm.buildCommandModel({ floor: raw, rows: items.parseBacklog(backlog), panes: [], data: { now: NOW / 1000, tools: {}, deployed: [line], commits: [], history: {} }, filters: fm.DEFAULT_FILTERS, now: NOW })
+  const task = cmd.allTasks.find(entry => entry.id === 'B15')
   assert.ok(task)
-  const html = renderToStaticMarkup(React.createElement(TaskLevel, { task, history: [], now: NOW }))
+  const noop = () => {}
+  const html = renderToStaticMarkup(React.createElement(TaskView, { api: () => Promise.resolve({}), task, history: [], now: NOW, onOpenPane: noop, onAnswer: noop, onTarget: noop, onRefresh: noop, onBack: noop }))
   assert.ok(html.includes(`<b>DEPLOYED.md</b> ${zone.fmtDate(line.at * 1000)}: old backend deploy`))
   const modern = { ...line, day: '2026-11-21', text: 'date-only deploy' }
-  const dated = renderToStaticMarkup(React.createElement(TaskLevel, { task: { ...task, deploys: [modern] }, history: [], now: NOW }))
+  const dated = renderToStaticMarkup(React.createElement(TaskView, { api: () => Promise.resolve({}), task: { ...task, deploys: [modern] }, history: [], now: NOW, onOpenPane: noop, onAnswer: noop, onTarget: noop, onRefresh: noop, onBack: noop }))
   assert.ok(dated.includes(`<b>DEPLOYED.md</b> ${zone.fmtDay(modern.day)}: date-only deploy`))
 })
 
@@ -536,6 +540,223 @@ test('advisors never lead the phase even when their tools are newest', () => {
   assert.equal(m.nearest(grid[2], grid, 'right'), -1)
   // Down prefers the item straight below over a nearer one far to the side.
   assert.equal(m.nearest(box(0, 0), [box(0, 0), box(300, 50), box(0, 90)], 'down'), 2)
+}
+
+// Component-level rendering checks for FactoryViews, FactoryModals, and FactoryRulesPanel.
+{
+  const fm = load('src/factoryFloorModel.ts', { './factoryModel': m, './paneState': paneState, './sleep': sleep })
+  const views = load('src/FactoryViews.tsx', {
+    './factoryModel': m, './factoryFloorModel': fm, './paneState': paneState, './sleep': sleep, './zone': zone,
+    './api': { errorText: err => String(err) },
+  })
+  const noop = () => {}
+  const emptyApi = () => Promise.resolve({})
+
+  test('FloorView adds has-beam on ingots with beams, sets region roles, omits stuck quiet toggle, and hides duplicate project chips', () => {
+    const askPane = pane('%50', {
+      pane_name: 'Ask worker',
+      state: 'Approval',
+      since: NOW / 1000 - 120,
+      needs: { kind: 'approval', text: 'Allow test?' },
+    })
+    const quietPane = pane('%51', { pane_name: 'Quiet done', finished: NOW / 1000 - 600 })
+    const raw = floor([askPane, quietPane])
+    const cmd = fm.buildCommandModel({
+      floor: raw,
+      rows: items.parseBacklog(backlog),
+      panes: [askPane, quietPane],
+      data: { now: NOW / 1000, tools: {}, deployed: [], commits: [], history: {} },
+      filters: fm.DEFAULT_FILTERS,
+      now: NOW,
+    })
+    const html = renderToStaticMarkup(React.createElement(views.FloorView, {
+      model: cmd, projectName: 'All projects', moved: new Set(), now: NOW, hasFilters: false,
+      onOpenTask: noop, onOpenBay: noop, onAnswer: noop, onResetFilters: noop,
+    }))
+    assert.ok(html.includes('class="ff-ingot-wrap has-beam"'), 'ingot with a beam carries has-beam class')
+    assert.ok(html.includes('class="ff-ingot-wrap"'), 'ingot without a beam omits has-beam class')
+    assert.ok(html.includes('class="ff-gantry" role="region"'), 'gantry has role="region"')
+    assert.ok(html.includes('class="ff-bay-list" role="region"'), 'bay list has role="region"')
+    // Duplicate project chip omitted when bay.name matches bay.projectName case-insensitively
+    const sameNameBay = {
+      ...cmd.allBays[0],
+      id: 'b-same',
+      name: 'Tether',
+      projectName: 'tether',
+      tasks: cmd.allTasks.slice(0, 1),
+    }
+    const diffNameBay = {
+      ...cmd.allBays[0],
+      id: 'b-diff',
+      name: 'Platform',
+      projectName: 'Tether',
+      tasks: cmd.allTasks.slice(0, 1),
+    }
+    const quietOnlyModel = {
+      ...cmd,
+      projects: [
+        { id: 'all', name: 'All projects', blocked: 0, asks: 0, total: 2 },
+        { id: 'tether', name: 'Tether', blocked: 0, asks: 0, total: 1 },
+        { id: 'other', name: 'Other', blocked: 0, asks: 0, total: 1 },
+      ],
+      activeBays: [],
+      quietBays: [sameNameBay, diffNameBay],
+      allBays: [sameNameBay, diffNameBay],
+    }
+    const quietHtml = renderToStaticMarkup(React.createElement(views.FloorView, {
+      model: quietOnlyModel, projectName: 'All projects', moved: new Set(), now: NOW, hasFilters: false,
+      onOpenTask: noop, onOpenBay: noop, onAnswer: noop, onResetFilters: noop,
+    }))
+    assert.ok(!quietHtml.includes('ff-quiet-toggle'), 'quiet-only floor omits stuck quiet toggle button')
+    // Only diffNameBay renders the project chip (desktop + phone = 2 occurrences, not 4)
+    const projChipMatches = quietHtml.match(/class="ff-chip proj">Tether<\/span>/g) ?? []
+    assert.equal(projChipMatches.length, 2, 'duplicate project chip omitted when bay name matches project name')
+  })
+
+  test('TaskView handles sleeping agent label, ACP live screen omission, Move-to label-in-name, and breadcrumb deduplication', () => {
+    const rawSleeper = pane('%60', { agent: 'shell', state: 'Shell', sleeping: SLEPT, pane_name: 'B191 sleepy' })
+    const acpPane = pane('%61', { agent: 'antigravity', agent_channel: 'acp', state: 'Working', pane_name: 'B191 acp' })
+    const tuiPane = pane('%62', { agent: 'claude', state: 'Working', pane_name: 'B191 tui' })
+    const baseTask = {
+      id: 'B191',
+      ref: 'B191',
+      title: 'Factory view',
+      shortTitle: 'Factory view',
+      projectId: 'tether',
+      projectName: 'Tether',
+      bayId: 'tether::tether',
+      origBayId: 'tether::tether',
+      bayName: 'tether',
+      origBayName: 'tether',
+      stage: 'building',
+      phaseWhy: 'working',
+      agents: [
+        { pane: rawSleeper, name: 'Sleepy', role: 'worker', state: 'asleep', step: 'Asleep', tools: [], sweep: [] },
+        { pane: acpPane, name: 'ACP tab', role: 'worker', state: 'working', step: 'Working', tools: [], sweep: [] },
+        { pane: tuiPane, name: 'TUI tab', role: 'main', state: 'working', step: 'Working', tools: [], sweep: [] },
+      ],
+      ask: null,
+      laterAsk: null,
+      problem: false,
+      stuck: false,
+      last: NOW,
+      doneAt: 0,
+      commits: [],
+      deploys: [],
+      sweep: [],
+      source: 'backlog',
+    }
+    const html = renderToStaticMarkup(React.createElement(views.TaskView, {
+      api: emptyApi,
+      task: baseTask,
+      history: [],
+      now: NOW,
+      bays: [{ id: 'tether::tether', name: 'tether' }, { id: 'custom::rel', name: 'Release' }],
+      onMoveTask: noop,
+      onOpenPane: noop,
+      onAnswer: noop,
+      onTarget: noop,
+      onRefresh: noop,
+      onBack: noop,
+    }))
+    // Sleeping tab displays sleeping.agent ('claude'), never 'shell'
+    assert.ok(html.includes('Worker · claude'), 'sleeping tab shows sleeping.agent')
+    assert.ok(!html.includes('Worker · shell'), 'sleeping tab never displays shell')
+    // Only the non-ACP awake TUI tab renders Live screen, using aria-expanded without aria-pressed
+    const liveButtons = html.match(/<button\b[^>]*>(?:(?!<\/button>).)*Live screen<\/button>/g) ?? []
+    assert.equal(liveButtons.length, 1, 'ACP and sleeping tabs omit Live screen button')
+    assert.ok(liveButtons[0].includes('aria-expanded="false"') && !liveButtons[0].includes('aria-pressed='),
+      'Live screen toggle uses aria-expanded instead of aria-pressed')
+    // Move-to select has no overriding aria-label and matches <label htmlFor="...">Move to:</label>
+    const labelMatch = /<label for="([^"]+)"[^>]*>Move to:<\/label><select id="([^"]+)"([^>]*)>/.exec(html)
+    assert.ok(labelMatch && labelMatch[1] === labelMatch[2], 'Move to: label points to select id')
+    assert.ok(!labelMatch[3].includes('aria-label='), 'Move to select omits overriding aria-label')
+    // Duplicate bay breadcrumb omitted when bayName matches projectName case-insensitively
+    assert.ok(!html.includes('<span class="ff-chip">tether</span>'), 'duplicate bay breadcrumb omitted')
+    // Non-matching bay name IS rendered
+    const diffHtml = renderToStaticMarkup(React.createElement(views.TaskView, {
+      api: emptyApi,
+      task: { ...baseTask, bayName: 'Release' },
+      history: [],
+      now: NOW,
+      onOpenPane: noop,
+      onAnswer: noop,
+      onTarget: noop,
+      onRefresh: noop,
+      onBack: noop,
+    }))
+    assert.ok(diffHtml.includes('<span class="ff-chip">Release</span>'), 'distinct bay breadcrumb rendered')
+  })
+
+  test('QueueView and GoalsView render honest empty states for filtered vs genuinely empty views', () => {
+    const emptyModel = {
+      projects: [{ id: 'all', name: 'All projects', blocked: 0, asks: 0, total: 0 }],
+      otherProjectBlocked: 0,
+      allTasks: [],
+      visibleTasks: [],
+      laterTasks: [],
+      calls: [],
+      allBays: [],
+      activeBays: [],
+      quietBays: [],
+      unsorted: [],
+      counts: { blocked: 0, asks: 0, working: 0, asleep: 0, done: 0, problems: 0, total: 0 },
+      parked: 0,
+    }
+    const queueEmpty = renderToStaticMarkup(React.createElement(views.QueueView, {
+      model: emptyModel, projectName: 'All projects', scopeBayId: null, now: NOW, hasFilters: false,
+      onClearBayScope: noop, onOpenTask: noop, onAnswer: noop, onTarget: noop, onHandled: noop,
+      onLater: noop, onBackFromLater: noop, onResetFilters: noop,
+    }))
+    assert.ok(queueEmpty.includes('No tasks yet') && !queueEmpty.includes('No tasks match these filters'))
+    const queueFiltered = renderToStaticMarkup(React.createElement(views.QueueView, {
+      model: emptyModel, projectName: 'All projects', scopeBayId: null, now: NOW, hasFilters: true,
+      onClearBayScope: noop, onOpenTask: noop, onAnswer: noop, onTarget: noop, onHandled: noop,
+      onLater: noop, onBackFromLater: noop, onResetFilters: noop,
+    }))
+    assert.ok(queueFiltered.includes('No tasks match these filters') && queueFiltered.includes('Reset filters'))
+
+    const goalsEmpty = renderToStaticMarkup(React.createElement(views.GoalsView, {
+      model: emptyModel, projectName: 'All projects', now: NOW, hasFilters: false,
+      onOpenBay: noop, onRenameBay: noop, onResetFilters: noop,
+    }))
+    assert.ok(goalsEmpty.includes('No goal bays yet') && !goalsEmpty.includes('Reset filters'))
+    const goalsFiltered = renderToStaticMarkup(React.createElement(views.GoalsView, {
+      model: emptyModel, projectName: 'All projects', now: NOW, hasFilters: true,
+      onOpenBay: noop, onRenameBay: noop, onResetFilters: noop,
+    }))
+    assert.ok(goalsFiltered.includes('No goal bays match these filters') && goalsFiltered.includes('Reset filters'))
+  })
+
+  test('FactoryModals and FactoryRulesPanel copy, tool parity, and static contracts', () => {
+    const rulesSrc = readFileSync('src/FactoryRulesPanel.tsx', 'utf8')
+    assert.ok(!rulesSrc.includes('as unknown as ApprovalAction'), 'FactoryRulesPanel removes ApprovalAction cast')
+    for (const toolName of ['Bash', 'exec_command', 'shell', 'run_command', 'Edit', 'Write', 'Read', 'WebFetch', 'MCP']) {
+      assert.ok(rulesSrc.includes(`'${toolName}'`), `FactoryRulesPanel includes tool ${toolName}`)
+    }
+    const modalsSrc = readFileSync('src/FactoryModals.tsx', 'utf8')
+    assert.ok(!modalsSrc.includes('sendToTab'), 'AnswerModal uses bound api message instead of sendToTab')
+    assert.ok(!modalsSrc.includes('{ capture: true }'), 'ModalFrame Escape listener runs in bubble phase')
+
+    const modalsMod = load('src/FactoryModals.tsx', {
+      './api': { errorText: err => String(err) },
+      './attention': { askAction: () => Promise.resolve(), splitToday: () => ({ today: [], older: [] }) },
+      './CommandHistory': { CommandHistory: () => null },
+      './delivery': { sendMessage: () => Promise.resolve() },
+      './factorySound': { SOUND_SPEC: [], playFactoryCue: () => false, unlockFactoryAudio: noop },
+      './needs': { inboxItems: () => [] },
+      './useAnswers': { answerError: err => String(err), captureAnswer: () => ({}), sendAnswer: () => Promise.resolve() },
+      './work': { answerItem: () => Promise.resolve() },
+      './zone': zone,
+    })
+    const legendHtml = renderToStaticMarkup(React.createElement(modalsMod.LegendModal, { onClose: noop }))
+    assert.ok(legendHtml.includes('Asleep') && !legendHtml.includes('B577'), 'LegendModal omits internal B577 code')
+    const handledHtml = renderToStaticMarkup(React.createElement(modalsMod.HandledModal, {
+      api: emptyApi, laterTasks: [], onOpenPane: noop, onRefresh: noop, onToast: noop, onClose: noop,
+    }))
+    assert.ok(!handledHtml.includes('B335'), 'HandledModal omits internal B335 code')
+    assert.ok(!handledHtml.includes('Permission prompt rules'), 'HandledModal hides approval rules (B1709)')
+  })
 }
 
 console.log('factory model: ok')

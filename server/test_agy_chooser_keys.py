@@ -26,7 +26,7 @@ from test_agy_file_approval import REVIEW_SCREEN, ChooserHarness, after_down, sc
 
 
 FIXTURES = Path(__file__).with_name('fixtures')
-# The 4-row command chooser as agy drew it, from 1.5.22 to 1.5.31. At 50 columns rows 2 and 3 wrap.
+# The 4-row command chooser as agy drew it, from 1.5.22 to 1.6.4. At 50 columns rows 2 and 3 wrap.
 COMMANDS = {
     '1.5.22 120': FIXTURES / 'antigravity_1.5.22_working' / 'approval_command.ansi',
     '1.5.25 120': FIXTURES / 'antigravity_1.5.25_approval' / 'command_120.ansi',
@@ -38,6 +38,21 @@ COMMANDS = {
     '1.5.30 four 50': FIXTURES / 'antigravity_1.5.30_approval' / 'command_four_50.ansi',
     '1.5.31 four 120': FIXTURES / 'antigravity_1.5.31_approval' / 'command_four_120.ansi',
     '1.5.31 four 50': FIXTURES / 'antigravity_1.5.31_approval' / 'command_four_50.ansi',
+    '1.5.32 four 120': FIXTURES / 'antigravity_1.5.32_approval' / 'command_four_120.ansi',
+    '1.5.32 four 50': FIXTURES / 'antigravity_1.5.32_approval' / 'command_four_50.ansi',
+    '1.6.0 four 120': FIXTURES / 'antigravity_1.6.0_approval' / 'command_four_120.ansi',
+    '1.6.0 four 50': FIXTURES / 'antigravity_1.6.0_approval' / 'command_four_50.ansi',
+    '1.6.1 four 120': FIXTURES / 'antigravity_1.6.1_approval' / 'command_four_120.ansi',
+    '1.6.1 four 50': FIXTURES / 'antigravity_1.6.1_approval' / 'command_four_50.ansi',
+    '1.6.2 four 120': FIXTURES / 'antigravity_1.6.2_approval' / 'command_four_120.ansi',
+    '1.6.2 four 50': FIXTURES / 'antigravity_1.6.2_approval' / 'command_four_50.ansi',
+    '1.6.3 four 120': FIXTURES / 'antigravity_1.6.3_approval' / 'command_four_120.ansi',
+    '1.6.3 four 50': FIXTURES / 'antigravity_1.6.3_approval' / 'command_four_50.ansi',
+    '1.6.4 four 120': FIXTURES / 'antigravity_1.6.4_approval' / 'command_four_120.ansi',
+    '1.6.4 four 50': FIXTURES / 'antigravity_1.6.4_approval' / 'command_four_50.ansi',
+    '1.6.3 Orchestrator 120': FIXTURES / 'antigravity_1.6.3_orchestrator' / 'command_four_120.ansi',
+    '1.6.3 Orchestrator 85': FIXTURES / 'antigravity_1.6.3_orchestrator' / 'command_four_85.ansi',
+    '1.6.3 Orchestrator 50': FIXTURES / 'antigravity_1.6.3_orchestrator' / 'command_four_50.ansi',
 }
 # The same chooser live on agy 1.5.30 after each Down (default mode, `sleep 2`): only the cursor mark moves. At 50
 # columns rows 2 and 3 wrap, and `capture-pane -e` pads the selected row's wrapped line; `-p` drops the padding.
@@ -74,9 +89,10 @@ def command_screens():
 def file_screens():
     for name in FILES:
         yield name, screen(name), terminal.AntigravityFileKeyRefused
-    for name in ('create_120', 'create_50'):  # agy 1.5.31 draws the same file chooser
-        yield f'1.5.31 {name}', plain(FIXTURES / 'antigravity_1.5.31_approval' / f'{name}.ansi'), \
-            terminal.AntigravityFileKeyRefused
+    for version in ('1.5.31', '1.5.32', '1.6.0', '1.6.1', '1.6.2', '1.6.3', '1.6.4'):  # the same file chooser
+        for name in ('create_120', 'create_50'):
+            yield f'{version} {name}', plain(FIXTURES / f'antigravity_{version}_approval' / f'{name}.ansi'), \
+                terminal.AntigravityFileKeyRefused
 
 
 class RawKeyRouteTests(unittest.TestCase):
@@ -117,7 +133,7 @@ class RawKeyRouteTests(unittest.TestCase):
                         self.run.assert_not_called()
                         self.assertRegex(payload['error'], note)
                         if version != '1.5.29':
-                            self.assertNotIn('1.5.29', payload['error'])
+                            self.assertNotIn(terminal.AGY_CHECKED_VERSION, payload['error'])
 
     def test_enter_on_a_standing_permission_row_sends_nothing(self):
         # B1360 r3 #1 as reported: Enter with row 3 selected, on the 1.5.30 120-column and 1.5.29 50-column captures.
@@ -348,7 +364,7 @@ class QuestionScreenTests(RawKeyRouteTests):
                     self.run.assert_not_called()
                     self.assertRegex(payload['error'], note)
                     self.assertIn('Antigravity CLI 1.5.30', payload['error'])
-                    self.assertNotIn('1.5.29', payload['error'])
+                    self.assertNotIn(terminal.AGY_CHECKED_VERSION, payload['error'])
 
     def test_no_text_reaches_a_known_chooser(self):
         for version, note in (('1.5.30', VERSION), (None, UNKNOWN_VERSION)):
@@ -506,7 +522,7 @@ class QuestionScreenTests(RawKeyRouteTests):
             for typed, rows in blocks:
                 with self.subTest(width=width, typed=typed[:30]):
                     self.assertTrue(terminal.agy_draft_is(rows, width, typed))
-                    self.assertTrue(terminal.agy_draft_is(rows, width, typed + '  '))  # tmux cuts trailing spaces
+                    self.assertTrue(terminal.agy_draft_is(rows, width, typed + ' '))  # tmux cuts trailing spaces
                     # One space more or less inside a row (not at a row break, where agy shows no difference).
                     last = rows[-1]
                     seen = len(last) - len(last.lstrip(' ')) + 1  # after the row's first visible character
@@ -756,7 +772,7 @@ class CaptureLastTests(ChooserHarness):
 
     def test_a_cursor_move_after_observe_sends_no_key(self):
         # The capture after observe differs from the checked screen: no key, and the refusal names the version agy
-        # reports, or says it is unknown and names 1.5.30. Never 1.5.29.
+        # reports, or says it is unknown and names 1.5.30. Never AGY_CHECKED_VERSION.
         cases = (('four 120', self.command_frames(120), 3), ('four 50', self.command_frames(50), 2),
                  ('create_120', [screen('create_120'), after_down(screen('create_120'))], None),
                  ('access_120', [screen('access_120'), after_down(screen('access_120'))], None))
@@ -772,7 +788,7 @@ class CaptureLastTests(ChooserHarness):
                 self.changes = {2: (lambda text: frames[moved - 1]) if moved else after_down}
                 with self.assertRaisesRegex(RuntimeError, note) as raised:
                     terminal.respond_approval(self.entry, shown['id'], action='approve', run=self.run_tmux)
-                self.assertNotIn('1.5.29', str(raised.exception))
+                self.assertNotIn(terminal.AGY_CHECKED_VERSION, str(raised.exception))
                 self.assertEqual(self.keys, [])
                 self.assertEqual(self.events[-2:], ['observe', 'capture'])
                 self.changes = {}
@@ -959,7 +975,7 @@ class AnswerPathTests(CaptureLastTests):
 
 class VersionNoteTests(ChooserHarness):
     """B1415 r1 #6: every refusal on an agy question names agy's version report, or says it is unknown, and the
-    version Tether checked the question on. Never 1.5.29 there."""
+    version Tether checked the question on. Never AGY_CHECKED_VERSION there."""
 
     def test_stop_on_a_chooser_names_the_version(self):
         for name, text in (('four 120', plain(COMMANDS['1.5.30 four 120'])), ('four 50', plain(COMMANDS['1.5.30 four 50'])),
@@ -971,7 +987,7 @@ class VersionNoteTests(ChooserHarness):
                     self.keys.clear()
                     with self.assertRaisesRegex(terminal.AntigravityStopRefused, note) as raised:
                         terminal.stop_antigravity(self.entry, self.run_tmux)
-                    self.assertNotIn('1.5.29', str(raised.exception))
+                    self.assertNotIn(terminal.AGY_CHECKED_VERSION, str(raised.exception))
                     self.assertEqual(self.keys, [])
 
     def test_trust_refusals_name_the_version(self):
@@ -1000,13 +1016,13 @@ class VersionNoteTests(ChooserHarness):
                 with self.assertRaisesRegex(RuntimeError, note) as raised:
                     terminal.respond_approval(self.entry, shown['id'], choice=4, run=self.run_tmux)
                 self.assertIn('Antigravity CLI 1.5.30', str(raised.exception))
-                self.assertNotIn('1.5.29', str(raised.exception))
+                self.assertNotIn(terminal.AGY_CHECKED_VERSION, str(raised.exception))
                 self.assertEqual(self.keys, [])
 
 
     def test_a_scrolled_chooser_names_one_note_on_every_route(self):
         # Review r2 #5: the question scrolled off above the numbered rows. Stop, a stale bound answer and raw Enter
-        # each refuse with the same note (agy_question_refusal), never the 1.5.29 screen note.
+        # each refuse with the same note (agy_question_refusal), never the agy_screen_changed note.
         def scrolled(text):
             lines = text.splitlines()
             at = next(i for i, line in enumerate(lines) if line.rstrip().endswith('?') and not line.startswith(' '))

@@ -9,6 +9,7 @@ undo.py holds the inverses and the checks. This module only stores.
 """
 import contextlib
 import contextvars
+import damaged_file
 import file_lock
 import json
 import os
@@ -38,7 +39,7 @@ _STEP = contextvars.ContextVar('undo_step', default=None)
 
 
 class LockError(OSError):
-    """The history file lock could not be taken: nothing is read or written without it."""
+    """The history could not be locked or read: nothing is written then."""
 
 
 def _path():
@@ -68,9 +69,16 @@ def _read():
     try:
         with _path().open(encoding='utf-8') as stream:
             data = json.load(stream)
-    except (OSError, ValueError, UnicodeError, RecursionError):
+        if not isinstance(data, dict) or not isinstance(data.get('entries', []), list):
+            raise ValueError('not an undo history')
+        return [entry for entry in data.get('entries', []) if _valid(entry)]
+    except FileNotFoundError:
         return []
-    return [entry for entry in data.get('entries', []) if _valid(entry)] if isinstance(data, dict) else []
+    except OSError as error:
+        raise LockError('Tether could not read the undo history. Try again.') from error
+    except (ValueError, RecursionError) as error:
+        damaged_file.keep(_path(), error)  # the next write replaces the file
+        return []
 
 
 def _write(entries):

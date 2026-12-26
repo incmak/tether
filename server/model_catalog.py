@@ -13,6 +13,11 @@ import time
 import codex_level
 import paths
 
+# Here and not in delegate: the prompt hook reads these, and delegate loads terminal_input and more (B1656).
+CLAUDE_MODELS = [('fable', 'Fable'), ('opus', 'Opus'), ('sonnet', 'Sonnet'), ('haiku', 'Haiku'),
+                 ('claude-fable-5-2', 'Fable 5.2'), ('claude-opus-5-5', 'Opus 5.5'), ('claude-sonnet-5-5', 'Sonnet 5.5'),
+                 ('claude-haiku-5-5', 'Haiku 5.5')]
+EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 ALIASES = ('fable', 'opus', 'sonnet', 'haiku')
 FAMILIES = ALIASES
 PREFER = ('mythos', *ALIASES)
@@ -211,19 +216,17 @@ def _version(version):
 
 
 def _row(family, version):
-    import delegate
     major, minor = version
     suffix = str(major) + (f'-{minor}' if minor is not None else '')
     name = f'{family.title()} {major}' + (f'.{minor}' if minor is not None else '')
-    return {'slug': f'claude-{family}-{suffix}', 'name': name, 'efforts': list(delegate.EFFORTS),
+    return {'slug': f'claude-{family}-{suffix}', 'name': name, 'efforts': list(EFFORTS),
             'family': family, 'rank': None}
 
 
 def _builtin():
-    import delegate
-    rows = [{'slug': slug, 'name': name, 'efforts': list(delegate.EFFORTS),
+    rows = [{'slug': slug, 'name': name, 'efforts': list(EFFORTS),
              'family': slug.split('-')[1], 'rank': None}
-            for slug, name in delegate.CLAUDE_MODELS if slug.startswith('claude-')]
+            for slug, name in CLAUDE_MODELS if slug.startswith('claude-')]
     return {'latest': {'launch': 'fable', 'slug': rows[0]['slug'], 'name': rows[0]['name']},
             'models': rows, 'new_families': [], 'source': 'built-in'}
 

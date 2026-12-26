@@ -40,7 +40,7 @@ const fixtures = {
   'work/board': { projects: [], items: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   'codex-runs': { runs: [] },
-  chat: { messages: [], busy: false, thread: '1', agent: 'claude', writable: true, session: PANE, earlier: 0 },
+  chat: { messages: [], busy: false, thread: '1', agent: 'claude', writable: true, session: PANE, earlier: 0, state: 'Idle' },
 }
 const openButton = page => page.getByRole('button', { name: 'Open the browser in its own window', exact: true })
 const dockPanel = page => page.locator('section.panel[aria-label="Browser"]')

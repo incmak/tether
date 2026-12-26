@@ -58,13 +58,16 @@ ALLOWED = {
         'browser/agents', 'browser/signed/access', 'ui-usage',
         # Settings › Command history reads the fixture's own command store (CONFIG is inside the fixture root).
         'command-history',
+        # Factory goals, approval rules (read-only), automation log and in-memory write receipts live in the fixture root/process.
+        'factory/goals', 'approval-rules', 'command/auto', 'command/receipt',
         # Saved layouts (B1211) live in the fixture cache.
         'saved-layouts',
     },
-    # Edits to the fixture's preferences, backlog, personal notes, Factory history, UI usage log, command history and saved layouts.
-    'POST': {'prefs', 'projects/backlog', 'projects/personal-notes', 'factory/history', 'ui-usage', 'command-history/count', 'command-history/delete',
+    # Edits to the fixture's preferences, backlog, personal notes, Factory history/goals, UI usage log, command history/record/route and saved layouts.
+    'POST': {'prefs', 'projects/backlog', 'projects/personal-notes', 'factory/history', 'factory/goals',
+             'ui-usage', 'command-history/count', 'command-history/delete', 'command/record', 'command/route',
              'saved-layouts/save', 'saved-layouts/rename', 'saved-layouts/update', 'saved-layouts/delete',
-             'saved-layouts/restore', 'saved-layouts/opened'},
+             'saved-layouts/restore', 'saved-layouts/opened', 'projects/backlog-claim'},
 }
 def factory_fixture(_pane):
     import factory_history
@@ -125,7 +128,7 @@ REFUSED = {
         'agent-catalog', 'roles',
         # These browse or expose files outside the fixture chat transcript.
         'file', 'files', 'files/list', 'files/places', 'files/preview', 'files/raw',
-        'files/search', 'files/size', 'files/stat', 'files/zip', 'office/copy',
+        'files/search', 'files/size', 'files/stat', 'files/thumb', 'files/zip', 'office/copy',
         'repo/changes', 'repo/diff', 'repo/tree', 'worktree-info',
         # The fixture has no Share store, generated assets, or attached media.
         'app-identity/generate', 'app-identity/preview/art.png', 'app-identity/preview/draft.png',
@@ -148,7 +151,7 @@ REFUSED = {
         'agent-catalog', 'roles',
         # These can type into, start, stop, or reconfigure a terminal or agent.
         'approval', 'ask-answer', 'attention/back', 'attention/digest', 'attention/handled',
-        'attention/later', 'attention/opened', 'attention/rules', 'attention/snooze', 'auto-resume', 'broadcast', 'clear-draft', 'input-draft',
+        'attention/later', 'attention/opened', 'attention/rules', 'attention/snooze', 'auto-resume', 'broadcast', 'clear-draft', 'command/execute', 'input-draft',
         'continue', 'continue-preview', 'coordinator-role', 'delegate', 'dialog', 'fork', 'groups/close', 'key',
         'live/summary',
         'menu', 'merge', 'message', 'mode', 'model', 'model-options', 'pane-icon', 'pane-icon/draw',
@@ -156,7 +159,7 @@ REFUSED = {
         'quick-tab/route', 'quick-tab/start', 'rename', 'restart-tab', 'resume', 'review-grant', 'review-link',
         'review-stalled', 'review-stop',
         'side-shell', 'side-shell/end', 'sleep', 'split', 'start', 'stop-task', 'subagent-stop',
-        'suggest-groups', 'suggest-name', 'tab-brief', 'task-models', 'tmux-sessions', 'type', 'unqueue',
+        'suggest-groups', 'suggest-name', 'tab-brief', 'tab-channel', 'task-models', 'tmux-sessions', 'type', 'unqueue',
         'task-tree/answer', 'task-tree/close', 'task-tree/done', 'task-tree/move',
         # These access live browsers, host services, login flows, or external workers.
         'accounts/add-token', 'accounts/refresh', 'accounts/switch', 'antigravity-provider', 'browser/ack', 'browser/agents',
@@ -175,12 +178,13 @@ REFUSED = {
         # These act on files, uploads, or generated assets with no fixture.
         'app-identity', 'app-identity/generate', 'app-identity/upload', 'backgrounds/delete',
         'backgrounds/generate', 'backgrounds/upload', 'file-check', 'files/copy', 'files/delete',
-        'files/duplicate', 'files/mkdir', 'files/move', 'files/rename', 'files/save', 'files/secrets',
+        'files/duplicate', 'files/mkdir', 'files/move', 'files/rename', 'files/restore',
+        'files/save', 'files/secrets',
         'files/upload', 'layouts/delete', 'layouts/generate', 'layouts/save', 'office/open',
         'share/delete', 'share/rename', 'share/restore', 'share/thumb/{}', 'share/to-chat',
         'share/upload', 'share/uploads', 'share/uploads/{}', 'share/uploads/{}/cancel', 'upload',
         # These change state outside the small set of fixture writes in ALLOWED.
-        'activity', 'activity/publish', 'auto-merge', 'autonomy', 'autonomy/decisions', 'autonomy/lessons',
+        'activity', 'activity/publish', 'approval-rules', 'auto-merge', 'autonomy', 'autonomy/decisions', 'autonomy/lessons',
         'autonomy/review', 'autonomy/setup', 'browser/bookmarks/add', 'browser/bookmarks/remove',
         'claude-advisor', 'codex-level', 'codex-provider', 'optimizations',
         'codex-trust', 'commit-gate', 'feedback', 'friday-notes/hold', 'friday-notes/drop',
@@ -593,13 +597,21 @@ def seed(root, pane, pane_pid, session):
               "This diff changes the UI (1 file(s), for example ui/src/Messages.tsx). Do not approve without before and "
               "after screenshots at 320 px and 1280 px for each changed screen: the worker's reply must name the folder "
               "that holds them. Open the screenshots and check them against the claims. "
-              "Its last reply:\n\nThe review card now shows the commit and the reply format.\n\n"
+              "Its last reply:\n\nThe review card now shows the commit and the reply format.\n"
+              "Not checked: the tablet layout (checked 2 of 3 widths).\n\n"
               "Transcript: /work/.codex/sessions/fixture.jsonl")
     entry = {'agent': 'claude', 'transcript': transcript}
     with injected_prompts.track_send(entry, review, 'review') as delivery, transcript.open('w') as stream:
         turns = [('user', delivery),
                  ('user', 'Check the Settings page at phone width.'),
                  ('assistant', 'The Settings page fits a 320 px screen. Each control keeps a 44 px touch target.'),
+                 ('user', 'Audit the chat against the style guide.'),
+                 # B1546: a partial audit names what it skipped; the chat shows it as a red callout.
+                 ('assistant', 'Compared the chat with the first sections of the style guide. Spacing and color match.\n'
+                               '**Not checked:** checked 5 of 70 rules. These sections are left:\n'
+                               '- Motion and reduced motion\n- Error states and empty states, including the long '
+                               '`ExtremelyLongComponentNameThatMustWrapOnAPhone` component\n\n'
+                               'The 5 rules I checked all pass.'),
                  ('user', 'Where does this conversation go?'),
                  ('assistant', CHAT_LINE)]
         for index, (role, text) in enumerate(turns):
