@@ -23,6 +23,7 @@ from unittest import mock
 import commit_gate
 import paths
 import stamp
+from own_time import own_time
 
 GATE = Path(commit_gate.__file__).resolve()
 HELPER = GATE.with_name('commit_msg_hook.sh')
@@ -82,6 +83,42 @@ class AncestorTimes(unittest.TestCase):
         self.assertEqual(ancestors, [(50, 'git', now - 303), (40, 'sh', now - 3723), (30, 'relay', None),
                                      (20, 'claude', now - 176523), (10, 'init', now)])
         self.assertEqual(ps.call_args_list[0].args[0], ['ps', '-o', 'ppid=,etime=,comm=', '-p', '50'])
+
+    def test_a_busy_host_does_not_cut_the_linux_walk(self):
+        """B1738: 0.05 s for the whole walk lost git_pid, so the commit's row could not be matched to its landing."""
+        elapsed = 0.0
+
+        def slow_read(pid, clock):
+            nonlocal elapsed
+            elapsed += 1.0
+            return pid - 10, 'git' if pid == 30 else 'sh', None, b'S'
+
+        with (mock.patch.object(commit_gate.sys, 'platform', 'linux'),
+              mock.patch.object(commit_gate.os, 'getppid', return_value=50),
+              mock.patch.object(commit_gate, '_boot_clock', return_value=None),
+              mock.patch.object(commit_gate, '_linux_process', side_effect=slow_read),
+              mock.patch.object(commit_gate, '_linux_start_ticks', return_value=(100, b'S')),
+              own_time(commit_gate, monotonic=lambda: elapsed)):
+            ancestors = list(commit_gate._ancestors())
+            self.assertEqual([ancestor.pid for ancestor in ancestors], [50, 40, 30, 20, 10])
+            self.assertEqual(commit_gate._git_process(ancestors), {'git_pid': 30, 'git_started': 100})
+
+    def test_slow_ps_calls_share_one_limit(self):
+        elapsed = 0.0
+
+        def ps(command, *, timeout, **_):
+            nonlocal elapsed
+            self.assertAlmostEqual(timeout, commit_gate.PS_SECONDS - elapsed)
+            elapsed += 0.1
+            return subprocess.CompletedProcess(command, 0, stdout=f'{int(command[-1]) + 1} 00:00 sh\n')
+
+        with (mock.patch.object(commit_gate.sys, 'platform', 'darwin'),
+              mock.patch.object(commit_gate.os, 'getppid', return_value=50),
+              mock.patch.object(commit_gate.subprocess, 'run', side_effect=ps),
+              own_time(commit_gate, monotonic=lambda: elapsed)):
+            ancestors = list(commit_gate._ancestors())
+        self.assertGreaterEqual(len(ancestors), 5)
+        self.assertLess(elapsed, commit_gate.PS_SECONDS + 0.11)
 
 
 class CommitMsgHook(unittest.TestCase):

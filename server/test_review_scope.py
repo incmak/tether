@@ -257,6 +257,10 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
                       'process_start': '1234'}
         self.enterContext(patch.object(server.paths, 'COMMIT_GATE_LOG', self.log))
         self.enterContext(patch.object(server.agents, 'started_ms', return_value=100_000))
+        # B1738: a busy host must not use up the walk's time limit. The deadline tests move their own clock.
+        now = time.monotonic()
+        self.enterContext(own_time(server, monotonic=lambda: now))
+        self.enterContext(own_time(server.commit_gate, monotonic=lambda: now))
         # B553: a log gap holds a request only where the Tether commit-msg hook writes rows for new commits.
         server.commit_gate.install_hook(str(self.start), gate=Path(server.commit_gate.__file__).resolve(),
                                         python=sys.executable)
@@ -878,7 +882,7 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
     def test_replacement_worktree_holds_review_with_warm_and_cold_cache(self):
         self.log.write_bytes(self.line())
         row, = server.review_gate_records()[0]['claude', SESSION]
-        deadline = float('inf')
+        deadline = time.monotonic() + 60
         self.assertIs(server._review_gate_landed(row, deadline=deadline), True)
         self.replace_worktree(self.work)
         # Git kept the original metadata directory intact. Stat alone still finds the old inode.
@@ -2870,7 +2874,7 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
     def test_landing_cache_does_not_confirm_a_same_time_row_with_another_message(self):
         self.log.write_bytes(self.line())
         row, = server.review_gate_records()[0]['claude', SESSION]
-        deadline = float('inf')
+        deadline = time.monotonic() + 60
         self.assertIs(server._review_gate_landed(row, deadline=deadline), True)
         self.log.write_bytes(self.line(messages=['0' * 32]))
         changed, = server.review_gate_records()[0]['claude', SESSION]
@@ -2972,6 +2976,12 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
               patch.object(server.commit_gate, '_git', side_effect=advance_command)):
             self.assertIsNone(server.review_folder(self.entry))
             self.assertLessEqual(elapsed, server.REVIEW_GATE_SECONDS + 0.3)
+
+    def test_one_slow_git_call_can_use_the_rest_of_the_deadline(self):
+        with (own_time(server.commit_gate, monotonic=lambda: 3),
+              patch.object(server.commit_gate.subprocess, 'run', wraps=subprocess.run) as run):
+            self.assertIs(server.commit_gate.record_landed(self.work_check, deadline=33), True)
+        self.assertEqual({call.kwargs['timeout'] for call in run.call_args_list}, {30})
 
     def test_expired_landing_deadline_skips_git(self):
         with own_time(server.commit_gate, monotonic=lambda: 3), patch.object(server.commit_gate, '_git') as git:

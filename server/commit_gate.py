@@ -90,6 +90,7 @@ LOG_BYTES = 2_000_000  # the log moves to commit-gate.log.1 above this size
 LOCK_SECONDS = 0.3
 HOOK_LOCK_SECONDS = 5
 CLI_SECONDS = 5  # Fail open if the commit-msg CLI is stuck.
+PS_SECONDS = 0.5  # macOS: for all ps calls of one parent walk, and for the one that reads Git's start
 PENDING_SECONDS = 3600  # a commit command that has not ended after this long gets no result
 PENDING_MAX = 50
 LOG_TIME_TOLERANCE = 0.001  # allow for log timestamps rounded to milliseconds
@@ -1162,7 +1163,8 @@ def _write_session(session, state, now):
 
 
 def _git(folder, *args, text=True, env=None, input=None, deadline=None):
-    timeout = 0.5 if deadline is None else min(0.5, deadline - time.monotonic())
+    # A deadline covers all calls of its caller, so one slow call can use what is left of it (B1738).
+    timeout = 0.5 if deadline is None else deadline - time.monotonic()
     if timeout <= 0:
         return None
     try:
@@ -2460,14 +2462,15 @@ def _hook_git_alive(row, *, deadline):
 
 
 def _ancestors():
-    """Nearest parents first. A vanished process or a slow ps ends the walk."""
+    """Nearest parents first. A vanished process or a slow ps ends the walk. On Linux the step count is the only
+    bound: a /proc read starts no process, and a time limit lost the Git process of the row on a busy host (B1738)."""
     pid = os.getppid()
-    deadline = time.monotonic() + 0.05
     linux = sys.platform.startswith('linux')
+    deadline = None if linux else time.monotonic() + PS_SECONDS
     clock = _boot_clock() if linux else None
     for _ in range(40):
-        remaining = deadline - time.monotonic()
-        if pid < 1 or remaining <= 0:
+        remaining = None if linux else deadline - time.monotonic()
+        if pid < 1 or remaining is not None and remaining <= 0:
             break
         try:
             if linux:
@@ -2554,7 +2557,7 @@ def _git_process(ancestors):
         except (OSError, ValueError, IndexError):
             started = None
     else:
-        started = _ps_git_started(git.pid, timeout=0.05)
+        started = _ps_git_started(git.pid, timeout=PS_SECONDS)
     return {} if started is None else {'git_pid': git.pid, 'git_started': started}
 
 
