@@ -303,7 +303,13 @@ def get(handler, choose):
             cached = _fresh(pid, time.time())
             runs = copy.deepcopy(cached['answer']) if cached else None
         if runs is None:
-            codex_level.PROCESSES.read()  # can scan /proc for seconds: never under _lock
+            try:
+                codex_level.PROCESSES.read()  # can scan /proc for seconds: never under _lock
+            except TimeoutError:
+                # The first scan after a restart can outlast the wait on a busy host. Say so: the browser keeps what it
+                # shows and asks again soon, where a 503 read as an error and an empty list as "no runs" (B1809).
+                handler.respond(200, {'pane': config['id'], 'running': 0, 'runs': [], 'scanning': True})
+                return
             with _lock:
                 # Take the newest table here. An older one could end a run that a newer one already showed.
                 runs = runs_for_pane(pid, codex_level.PROCESSES.procs, now=time.time())
