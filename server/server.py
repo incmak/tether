@@ -1767,6 +1767,11 @@ def _web_draft(pane, *, bounded=False, scope=None):
     return latest_text
 
 
+def _chat_draft(entry):
+    """The unsent text of the tab's current chat. A draft left in an earlier conversation must not hold back a watch alert."""
+    return _web_draft(entry['id'], bounded=True, scope=tab_tidy.draft_scope(entry))
+
+
 def undo_env():
     """What undo.py reads: the live tabs, their state and unsent text, for its checks and its warnings."""
     return undo.Env(run=subprocess.run, entries=current_sessions, status=shared_status,
@@ -7933,7 +7938,7 @@ if __name__ == '__main__':
         watches.Store(), entries=current_sessions, fresh=fresh_sessions,
         tmux_id=watch_tmux_id, status=shared_status, fresh_status=fresh_status, lock=SEND_LOCK,
         submit_locked=submit_locked, track=tracked_tether_delivery,
-        send_gap=review_links.SEND_GAP, draft=lambda entry: _web_draft(entry['id'], bounded=True),
+        send_gap=review_links.SEND_GAP, draft=_chat_draft,
         on_event=outcomes_api.on_watch_event(outcome_store),
         on_parked_wake=outcomes_api.on_parked_wake(
             store=outcome_store, entries=fresh_sessions, folder_of=tab_folder, tmux_id=watch_tmux_id,
