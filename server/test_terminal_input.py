@@ -1840,7 +1840,8 @@ class SubmitTimingTests(unittest.TestCase):
         # B1690: the box cannot tell an ignored Enter from a slow Claude. The footer also shows a stash that this send
         # did not make: Tether was killed after Ctrl+S, or the person pressed it.
         label = '  ⏸ manual mode on · ? for shortcuts            draft stashed'
-        for stash, footer in (('my own half-written question', ''), (None, label)):
+        wrapped = '  ⏸ manual mode\n   · draft\n     stashed'  # Under 20 columns (B1778).
+        for stash, footer in (('my own half-written question', ''), (None, label), (None, wrapped)):
             for received in (True, False):
                 with self.subTest(stash=stash, received=received):
                     self.reset_pane('claude')

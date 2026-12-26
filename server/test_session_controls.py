@@ -50,7 +50,9 @@ class ClaudeStashLabelTests(unittest.TestCase):
         self.assertEqual(len(files), 4)
         for file in files:
             with self.subTest(file=file.name), patch.object(terminal, 'capture', return_value=file.read_text()):
-                self.assertFalse(terminal.prompt_draft({'id': '%1', 'agent': 'claude'}).stash_gone)
+                draft = terminal.prompt_draft({'id': '%1', 'agent': 'claude'})
+                self.assertFalse(draft.stash_gone)
+                self.assertEqual(draft.stash_waits, file.name.startswith('wrapped'))  # B1778
 
     def test_only_the_captures_with_a_hidden_stash_report_one(self):
         # B1690: real 2.1.358 captures. Claude keeps the label under the box for as long as the stash waits.
@@ -63,7 +65,9 @@ class ClaudeStashLabelTests(unittest.TestCase):
                 if rules and terminal._claude_stash_waits(rows[rules[-1] + 1:]):
                     waiting.add(path.relative_to(fixtures).as_posix())
         folder = fixtures / 'claude_2.1.358_stash'  # every capture there holds a stash (B1690, B1731)
-        self.assertEqual(waiting, {path.relative_to(fixtures).as_posix() for path in folder.glob('*.ansi')})
+        # Under 20 columns the label wraps into "· draft" and "stashed" (B1778).
+        wrapped = {f'claude_2.1.358_stash_refused/wrapped-{width}.ansi' for width in (16, 19)}
+        self.assertEqual(waiting, {path.relative_to(fixtures).as_posix() for path in folder.glob('*.ansi')} | wrapped)
 
     def test_the_empty_box_carries_the_label_to_the_send(self):
         entry = {'id': '%1', 'agent': 'claude'}

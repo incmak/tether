@@ -8672,8 +8672,9 @@ STASH_ENTER_WAIT = 3
 
 def _claude_stash_waits(footer_rows):
     """True when Claude's footer says that a stashed draft waits (2.1.358, B1690). Claude brings it back after the next
-    submit, also a stash that the user made or that a restarted Tether left behind."""
-    return any(OSC.sub('', row).rstrip().endswith('draft stashed') for row in footer_rows)
+    submit, also a stash that the user made or that a restarted Tether left behind. Below 20 columns the label wraps
+    ("· draft", "stashed"), so a row that ends in "stashed" counts (B1778). A wrong yes only stops a second Enter."""
+    return any(OSC.sub('', row).rstrip().endswith('stashed') for row in footer_rows)
 
 
 def _claude_stash_gone(footer_rows):
