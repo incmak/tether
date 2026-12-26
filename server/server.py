@@ -1780,7 +1780,6 @@ def build_listing():
         escalations = set()
     try:
         options = helper_tabs.read_panes(subprocess.run)
-        helper_tabs.follow_all(subprocess.run, entries, ((pane, row.record) for pane, row in options.items()))
         helper_fields = helper_tabs.listing_fields(subprocess.run, entries, options=options)
     except Exception:  # a helper record read error must not hide the session list
         options, helper_fields = {}, {}

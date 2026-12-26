@@ -8,6 +8,7 @@ import re
 import secrets
 import shlex
 import shutil
+import subprocess
 import sys
 import time
 
@@ -25,8 +26,7 @@ MODES = {'default': '', 'plan': '⏸ plan mode on', 'acceptEdits': '⏵⏵ accep
 TURN_MAX_AGE = 1800
 LINEAGE_DEPTH = 32
 LINEAGE_HISTORY = 8
-FOLLOWS = 32  # earlier conversations one record names, over repeated /clear (B1424)
-CLEAR_GAP = 60  # seconds from /clear ending one conversation to it starting the next
+CLEAR_GAP = 60  # seconds from /clear ending one conversation to it starting the next (B1424)
 LINEAGE_FRESH = 5  # seconds: a hook's own wrapper processes start this close to the hook
 PROC = Path('/proc')
 RESOLVING_EVENTS = ('PostToolUse', 'PostToolUseFailure', 'PermissionDenied')
@@ -177,43 +177,65 @@ def update_lineage(state, now):
         state['lineage'] = (lineage + [{'at': now, 'chain': chain}])[-LINEAGE_HISTORY:]
 
 
-def link_cleared(folder, state, data, now):
-    """Record that /clear made this conversation from an earlier one (B1424).
+def claude_ancestor(proc=None):
+    """[pid, start ticks] of the nearest ancestor that runs Claude Code, or None.
+
+    process_lineage() cannot name it: it leaves out a Claude that started seconds ago."""
+    proc = PROC if proc is None else proc
+    try:
+        pid = os.getppid()
+        for _ in range(LINEAGE_DEPTH):
+            if pid <= 1:
+                break
+            parent, started = _proc_stat(pid, proc)
+            exe = Path(os.readlink(proc / str(pid) / 'exe'))
+            if exe.name == 'claude' or exe.parent.name == 'versions':
+                return [pid, started] if valid_process_identity(pid, started) else None
+            pid = parent
+    except (OSError, ValueError, IndexError, UnicodeDecodeError):
+        pass
+    return None
+
+
+def link_cleared(folder, session, data, now):
+    """After /clear, move this pane's helper records to the new conversation (B1424).
 
     One Claude process ends the old conversation with reason "clear", then starts the new one with source "clear".
-    The note between the two hooks is keyed by the pane and that process. A resume, a new process or another pane
-    gets no link. No link is the safe result: the tab's helpers keep refusing the new conversation."""
-    event = data['hook_event_name']
-    if data.get('agent_id') or not ((event == 'SessionEnd' and data.get('reason') == 'clear')
-                                     or (event == 'SessionStart' and data.get('source') == 'clear')):
+    The note between the two hooks is named by the pane and that process. A resume, a new process or another pane
+    moves nothing. Every failure moves nothing: the tab's helpers keep refusing the new conversation."""
+    event, pane = data['hook_event_name'], os.environ.get('TMUX_PANE', '')
+    if data.get('agent_id') or event not in ('SessionStart', 'SessionEnd') or not re.fullmatch(r'%[0-9]+', pane):
         return
-    pane, chain = os.environ.get('TMUX_PANE', ''), process_lineage()
-    if not re.fullmatch(r'%[0-9]+', pane) or not chain:
+    process = claude_ancestor()
+    if process is None:
         return
-    note = folder / 'cleared' / f'{pane}-{chain[0][0]}-{chain[0][1]}.json'
+    notes = folder / 'cleared'
+    note = notes / f'{pane}-{process[0]}-{process[1]}.json'
     try:
-        if event == 'SessionEnd':
-            note.parent.mkdir(exist_ok=True, mode=0o700)
-            with os.fdopen(os.open(note, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), 'w') as stream:
-                json.dump({'session': data['session_id'], 'follows': state.get('follows', []), 'at': now}, stream)
+        if event == 'SessionEnd' and data.get('reason') == 'clear':
+            notes.mkdir(mode=0o700, exist_ok=True)
+            for old in notes.iterdir():
+                if old.stat().st_mtime < time.time() - CLEAR_GAP:
+                    old.unlink(missing_ok=True)
+            temporary = note.with_suffix(f'.{os.getpid()}.tmp')
+            with os.fdopen(os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), 'w') as stream:
+                json.dump({'session': session, 'at': now}, stream)
+            temporary.replace(note)
             return
-        earlier = json.loads(note.read_text())
-        note.unlink()
-        if 0 <= now - earlier['at'] <= CLEAR_GAP and earlier['session'] != data['session_id']:
-            state['follows'] = [*earlier['follows'], earlier['session']][-FOLLOWS:]
-    except (OSError, ValueError, TypeError, KeyError):
-        pass
-
-
-def follows(thread, earlier):
-    """True when the hooks saw /clear make Claude conversation `thread` from `earlier`, directly or in steps."""
-    if not valid_session(thread):
-        return False
-    try:
-        state = read_state(thread)
-        return state.get('session_id') == thread and earlier in state.get('follows', [])
-    except (OSError, ValueError, TypeError, AttributeError):
-        return False
+        try:
+            if event != 'SessionStart' or data.get('source') != 'clear':
+                return
+            earlier = json.loads(note.read_text())
+        finally:
+            note.unlink(missing_ok=True)  # any other start or end makes a waiting note stale
+        old, at = earlier['session'], earlier['at']
+        if not valid_session(old) or old == session or not isinstance(at, float) or not 0 <= now - at <= CLEAR_GAP:
+            return
+        _ensure_server_path()
+        import helper_tabs
+        helper_tabs.rebind(pane, old, session, subprocess.run)
+    except Exception as exc:  # a hook stays quiet and fail-open; the records stay as they were
+        print(f'helper records not moved after /clear in {pane}: {exc!r}', file=sys.stderr)
 
 
 def short(value):
@@ -498,7 +520,7 @@ def capture(data, now=None, agent='claude'):
             state = {'session_id': session}
         state['agent'] = agent
         if agent == 'claude':
-            link_cleared(folder, state, data, now)
+            link_cleared(folder, session, data, now)
         update(state, data, now)
         update_lineage(state, now)
         temporary = folder / (session + '.' + str(os.getpid()) + '.tmp')

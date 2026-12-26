@@ -30,6 +30,7 @@ from terminal_input import DeliveryUnknown, DraftError, UnconfirmedDelivery
 
 OWNER = '0f8fad5b-d9cb-469f-a165-70867728950e'
 HELPER = '1f8fad5b-d9cb-469f-a165-70867728950e'
+NEW_OWNER = '3f8fad5b-d9cb-469f-a165-70867728950e'
 OTHER = '2f8fad5b-d9cb-469f-a165-70867728950e'
 REVIEW_SEND = server.review_send
 UNCONFIRMED_HELPER = "Tether cannot confirm that helper's conversation right now. Try again in a moment."
@@ -70,6 +71,10 @@ class Tmux:
         self.calls.append((args, kwargs))
         if args == [paths.TMUX, 'display-message', '-p', '#{pid}:#{start_time}']:  # auto_resume.server_id on a close
             return subprocess.CompletedProcess(args, 0, stdout='10:20\n')
+        if args[:3] == [paths.TMUX, 'list-panes', '-a']:
+            rows = ''.join('\t'.join((pane, '', '', raw, '$1', '', '', '', '')) + '\n'
+                           for pane, raw in self.options.items())
+            return subprocess.CompletedProcess(args, 0, stdout=rows)
         if args[:4] == [paths.TMUX, 'display-message', '-p', '-t'] and args[5] == '#{pane_pid}\t#{pane_current_command}':
             assert kwargs == dict(capture_output=True, text=True, timeout=5)
             command = self.commands.get(args[4])
@@ -185,37 +190,29 @@ class HelperTests(unittest.TestCase):
         return helpers.poll({'pane': '%13', 'session': '%12'}, self.entries[0] if caller else None,
                             self.entries, self.run, self.status, self.reply, self.timeline, now=lambda: now)
 
-    def cleared_owner(self, links):
-        self.entries[0] = dict(id='%12', agent='claude', thread=OTHER, registry='/fake/12.json', writable=True)
+    def test_rebind_moves_only_what_names_the_cleared_conversation_in_that_pane(self):
+        record = self.reset_record(home_pane='%12', home_thread=OWNER, root_pane='%12', root_thread=OWNER)
+        others = {'%14': dict(record, owner_pane='%99', home_pane='%99', root_pane='%99'),
+                  '%15': dict(record, owner_thread=OTHER, home_thread=OTHER, root_thread=OTHER),
+                  '%16': dict(record, owner_thread=OTHER, home_thread=OTHER)}
+        for pane, other in others.items():
+            self.run.options[pane] = json.dumps(other)
+        helpers.rebind('%12', OWNER, NEW_OWNER, self.run)
+        moved = dict(record, owner_thread=NEW_OWNER, home_thread=NEW_OWNER, root_thread=NEW_OWNER)
+        self.assertEqual(self.run.record(), moved)
+        self.assertEqual({pane: json.loads(self.run.options[pane]) for pane in others},
+                         dict(others, **{'%16': dict(others['%16'], root_thread=NEW_OWNER)}))
+
+    def test_owner_sends_and_waits_after_clear(self):
+        self.entries[0]['thread'] = NEW_OWNER
+        self.assertEqual(self.request('send')[0], 409)
+        helpers.rebind('%12', OWNER, NEW_OWNER, self.run)
+        self.assertEqual(self.request('send')[0], 200)
         self.reset_record()
-        return patch.object(helpers.claude_hooks, 'follows',
-                            side_effect=lambda thread, earlier: (thread, earlier) in links)
-
-    def test_owner_keeps_its_helper_after_clear(self):
-        with self.cleared_owner({(OTHER, OWNER)}):
-            self.assertEqual(self.request('send')[0], 200)
-        self.assertEqual(json.loads(self.run.options['%13'])['owner_thread'], OTHER)
-
-    def test_another_conversation_in_the_owner_pane_stays_refused(self):
-        with self.cleared_owner(set()):
-            status, body = self.request('send')
-        self.assertEqual(status, 409)
-        self.assertIn('This tab changed conversations', body['error'])
-        self.assertEqual(json.loads(self.run.options['%13'])['owner_thread'], OWNER)
-        self.send.assert_not_called()
-
-    def test_another_agent_in_the_owner_pane_stays_refused(self):
-        with self.cleared_owner({(OTHER, OWNER)}):
-            self.entries[0].update(agent='codex', codex_binding='open')
-            self.assertEqual(self.request('send')[0], 409)
-        self.send.assert_not_called()
-
-    def test_listing_pass_moves_owner_and_home_to_the_cleared_conversation(self):
-        with self.cleared_owner({(OTHER, OWNER)}):
-            record = self.reset_record(home_pane='%12', home_thread=OWNER)
-            helpers.follow_all(self.run, self.entries, [('%13', record), ('%12', None)])
-        saved = json.loads(self.run.options['%13'])
-        self.assertEqual((saved['owner_thread'], saved['home_thread']), (OTHER, OTHER))
+        helpers.rebind('%12', OWNER, NEW_OWNER, self.run)
+        self.assertEqual(self.request('wait')[0], 200)
+        self.entries[0]['thread'] = OTHER
+        self.assertEqual(self.request('send')[0], 409)
 
     def test_load_rejects_unowned_and_malformed_records_for_both_commands(self):
         for agent in ('claude', 'codex'):
