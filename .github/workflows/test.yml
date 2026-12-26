@@ -11,7 +11,8 @@ concurrency:
 jobs:
   server:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The suite takes about 18 min with 4 jobs on 4 cores; one process took more than the old 15 min limit.
+    timeout-minutes: 30
     env:
       TETHER_CHROME_STDERR: ${{ github.workspace }}/.release-work/ci-chrome-stderr
     steps:
@@ -35,8 +36,8 @@ jobs:
           fi
       # The Python tests load ui/src TypeScript, so install the UI packages first.
       - run: cd ui && pnpm install --frozen-lockfile
-      - run: cd server && python3 -m unittest discover -q
-      - run: cd scripts && python3 -m unittest discover -q
+      - run: python3 scripts/run_tests.py server --jobs 4
+      - run: python3 scripts/run_tests.py scripts --jobs 4
       - name: Upload server Chrome stderr
         if: failure() || cancelled()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

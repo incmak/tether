@@ -264,6 +264,25 @@ class ConnectionTests(unittest.TestCase):
         self.conn.reader.join(2)
         self.assertFalse(self.conn.reader.is_alive())
 
+    def test_a_stopped_connection_never_reads_a_later_pipe(self):  # B792
+        from_chrome_r, from_chrome_w = os.pipe()
+        to_chrome_r, to_chrome_w = os.pipe()
+        busy, release = threading.Event(), threading.Event()
+        conn = browser.Connection(from_chrome_r, to_chrome_w, lambda *_: (busy.set(), release.wait(5)))
+        os.write(from_chrome_w, b'{"method": "x"}\0')
+        self.assertTrue(busy.wait(5))  # the reader handles an event; it is not inside os.read
+        conn._shut()
+        later_r, later_w = os.pipe()  # the next browser: it must not get a number the old reader still reads
+        for fd in (to_chrome_r, later_r, later_w):
+            self.addCleanup(os.close, fd)
+        os.write(later_w, b'reply')
+        os.close(from_chrome_w)  # the old browser ends: a reader that still waits gets end of file
+        release.set()
+        conn.reader.join(5)
+        self.assertFalse(conn.reader.is_alive())
+        os.set_blocking(later_r, False)
+        self.assertEqual(os.read(later_r, 100), b'reply')
+
     def test_call_fails_promptly_when_its_session_detaches(self):
         received = threading.Event()
         finished = threading.Event()
