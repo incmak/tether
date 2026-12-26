@@ -378,6 +378,19 @@ async function main() {
         await shot(`${w}-live-${kind}`)
         delete fixture.chat.attention
       }
+      // The tab bar hides while the box has the focus. One press on a notice button must work before the bar can return (B1826).
+      if (!process.env.COARSE && w === 320) {
+        fixture.footer.notices = [`${LONG} ${ALT}`]
+        await open(w, h)
+        const box = page.locator('.composer textarea').first()
+        await box.click(); await box.fill('draft')
+        await page.locator('.phone-tabbar').waitFor({ state: 'hidden' })
+        const showAll = await page.getByRole('button', { name: 'Show all', exact: true }).boundingBox()
+        await page.mouse.move(showAll.x + showAll.width / 2, showAll.y + showAll.height / 2)
+        await page.mouse.down(); await page.waitForTimeout(80); await page.mouse.up()
+        check(`${w}: one press opens a notice and keeps the draft and focus`, await page.getByRole('button', { name: 'Show less', exact: true }).count() === 1 && await box.evaluate(el => el === document.activeElement && el.value === 'draft'))
+        fixture.footer.notices = []
+      }
     }
     if (['all', 'app'].includes(part) && !process.env.COARSE) {
     await renew(true)
