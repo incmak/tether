@@ -207,7 +207,10 @@ def fingerprints():
                                                    # B159's usage-limit menus: test_usage_limit_menu checks them.
                                                    'claude_2.1.358_usage_limit',
                                                    # B1334's /permissions menu: test_codex_key_binding checks it.
-                                                   'codex_0.177.3_permissions'))
+                                                   'codex_0.177.3_permissions',
+                                                   # B1566's linked worktree trust cards: test_claude_screen_parsers
+                                                   # checks them.
+                                                   'claude_2.1.358_trust'))
     for path in fixtures:
         # B1175's composer capture postdates the baseline. test_wrapped_draft checks its cursor.
         if path.relative_to(FIXTURES).as_posix() == 'claude_2.1.337_input_draft/task-stop.ansi':
@@ -241,6 +244,8 @@ def fingerprints():
                 uuid4=lambda: SimpleNamespace(hex='fixture'))))
             stack.enter_context(patch.object(prompt_actions, 'ledger', prompt_actions.Ledger(clock=clock)))
             entry = {'id': '%818', 'owner_pid': 1, 'process_start': 1, 'writable': True}
+            # B1566: the fake pane has no folder. test_claude_screen_parsers checks the trust card's folder.
+            stack.enter_context(patch.object(terminal_input, 'trust_folder_ok', lambda entry, card: True))
             observed = {
                 # B1214 names the dialog that numbered_prompt read. The baseline compares the rest with origin/main.
                 'choice': {agent: [choice_state.parse(frame, agent), _without_dialog(choice_state.numbered_prompt(frame, agent)),

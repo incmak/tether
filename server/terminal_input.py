@@ -1386,7 +1386,7 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     if short:
         begin = short['begin']  # the reason and the whole command: a wrapped row may start with "Command" or "$ "
     complete = True
-    trust_title = None
+    trust_title = trust_paths = None
     if claude:
         begin, complete = claude_approval_request(lines, start, tops, plan)
         width = max((_terminal_columns(line.rstrip()) for line in lines[max(0, begin - 1):start]
@@ -1399,7 +1399,8 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
         unnumbered = trust and not any(NUMBERED_ITEM.match(lines[choice[0]]) for choice in choices)
         older = trust_title.startswith('Accessing workspace:') or 'Quick safety check' in question
         if {question, trust_title} & set(CLAUDE_TRUST_CARDS) or unnumbered and not older:
-            complete = bool(tops) and claude_trust_request(body, trust_title, width)
+            trust_paths = claude_trust_request(body, trust_title, width) if tops else None
+            complete = bool(trust_paths)
     # The card shows the request, not the dialog frame: drop rule lines and the generic question (the card title says it).
     shown = [line for line in lines[begin:choices[0][0]] if not DIALOG_FRAME.match(line)]
     text = re.sub(r'\n{3,}', '\n\n', '\n'.join(shown)).strip()
@@ -1536,7 +1537,7 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
             # when both are set (push.quick_approval), so a button never asks for a row the server cannot find.
             'answers': {'approve': None if once is None else numbers[once],
                         'reject': None if reject is None else numbers[reject]},
-            '_trust': trust_card}
+            '_trust': trust_card, '_trust_paths': trust_paths}
 
 
 def antigravity_approval(screen):
@@ -1576,10 +1577,11 @@ def claude_card_title(rows):
 
 
 def claude_trust_request(rows, title, width):
-    """Whether the rows between the rule and the first choice are exactly the 2.1.353 trust card: the title, the path
-    (a repository card may add "Opened from PATH"), then the known warning. When a path wraps, Claude draws "│ " before
-    every path row, and the row above must have had no room for the next word. A card with any other row stays
-    read-only."""
+    """The paths on the 2.1.353 trust card when the rows between the rule and the first choice are exactly that card:
+    the title, the path (a repository card may add "Opened from PATH"), then the known warning. When a path wraps,
+    Claude draws "│ " before every path row, and the row above must have had no room for the next word. A card with any
+    other row gives None and stays read-only. Each path comes back without whitespace, because a wrap can stand for a
+    space or for nothing; trust_folder_ok compares it with the pane's folder."""
     blocks = [[]]
     for row in rows:
         if row.strip():
@@ -1588,11 +1590,11 @@ def claude_trust_request(rows, title, width):
             blocks.append([])
     blocks = [block for block in blocks if block]
     if not width or title not in CLAUDE_TRUST_CARDS or len(blocks) != 3 or joined_lines(blocks[0]) != title:
-        return False
+        return None
     gutter = blocks[1][0].startswith(' │ ')
     path = [row.rstrip() for row in blocks[1]]
     if any(row.startswith(' │ ') != gutter or not row.startswith(' ') for row in path):
-        return False
+        return None
     texts = [row[3 if gutter else 1:] for row in path]
     opened = 0
     for at in range(1, len(path)):
@@ -1601,8 +1603,49 @@ def claude_trust_request(rows, title, width):
         if place.startswith(('Opened from /', 'Opened from ~')) and 'repository' in title and not opened:
             opened = at
         elif not gutter or _terminal_columns(path[at - 1]) + 1 + _terminal_columns(texts[at].split()[0]) < width:
+            return None
+    if not texts[0].startswith(('/', '~')) or not CLAUDE_TRUST_BODY.fullmatch(joined_lines(blocks[2])):
+        return None
+    if not opened:
+        return [''.join(''.join(texts).split())]
+    after = ''.join(''.join(texts[opened:]).split()).removeprefix('Openedfrom')
+    return [''.join(''.join(texts[:opened]).split()), after]
+
+
+def trust_folder_ok(entry, card):
+    """Whether the paths on a trust card name the pane's folder. A row Tether does not know below a full-width path row
+    reads as more path (B1566), and only the folder itself tells them apart. Claude Code 2.1.358 shows the folder or
+    the repository that holds it. From a linked worktree outside it, it shows the main repository (a bare repository
+    for its worktrees) and "Opened from" the folder."""
+    shown = card.get('_trust_paths')
+    if not shown:
+        return True
+    cwd = entry.get('cwd') or ''
+    if not os.path.isabs(cwd):
+        return False
+    folder = Path(cwd)
+    holders = [folder, *folder.parents]
+    if len(shown) == 2:
+        if shown[1] != ''.join(str(folder).split()):
             return False
-    return texts[0].startswith(('/', '~')) and bool(CLAUDE_TRUST_BODY.fullmatch(joined_lines(blocks[2])))
+        holders.append(_main_repository(folder))
+    return shown[0] in {''.join(str(path).split()) for path in holders if path}
+
+
+def _main_repository(folder):
+    """The repository of the linked worktree that holds folder, else None. The folder is not trusted yet, so read Git's
+    link files with project_launch's bounded reader and accept only a worktree the repository links back to."""
+    from project_launch import _canon, _gitdir, _join, _read
+    dot_git = next((top / '.git' for top in (folder, *folder.parents) if os.path.lexists(top / '.git')), None)
+    if not dot_git or not (git_dir := _gitdir(dot_git)) or not (real := _canon(git_dir)):
+        return None
+    real = Path(real)
+    common = real.parent.parent
+    back, commondir = _read(real / 'gitdir'), _read(real / 'commondir')
+    if (real.parent.name != 'worktrees' or not back or not commondir or not (common / 'HEAD').is_file()
+            or _canon(_join(real, back)) != _canon(dot_git) or _canon(_join(real, commondir)) != str(common)):
+        return None
+    return common.parent if common.name == '.git' else common
 
 
 PLAN_MENU_OPTION = detection_rules.pattern('claude', 'PLAN_MENU_OPTION')
@@ -2273,7 +2316,7 @@ def _bind_approval(entry, card):
     if card is None:
         return None
     identifier = screen_revision(entry, 'approval', [text_id, instance])
-    keys = approval_keys(card)
+    keys = pane_approval_keys(entry, card)
     return dict(card, id=identifier, text_id=text_id, actionable='Enter' in keys and bool(identifier), _keys=keys)
 
 
@@ -2371,7 +2414,7 @@ def screen_key_prompt(entry, styled, run=subprocess.run, *, heads_up=False, pars
         keys = ('Escape', 'f') if side['done'] and side['fork'] else ('Escape',)
         return 'side', screen_binding(entry, 'side', side, keys)
     if request := parse(_claude_approval, screen):
-        keys = approval_keys(request)
+        keys = pane_approval_keys(entry, request)
         instance = approval_identity.observe(entry, request['id'], anchored=not request['_trust'])
         return 'approval', screen_binding(entry, 'approval-key', [instance, request['_selected']], keys)
     if permissions := parse(permissions_dialog.parse, screen, styled):
@@ -2476,6 +2519,11 @@ def choose_permissions_tab(entry, identifier, target, run=subprocess.run, sleep=
         at = (at + direction) % len(tabs)
         if current is None or current['tab'] != tabs[at]:
             raise ScreenPromptChanged(entry)
+
+
+def pane_approval_keys(entry, card):
+    """The keys this pane may send to the card: approval_keys, and none for a trust card about another folder."""
+    return approval_keys(card) if trust_folder_ok(entry, card) else []
 
 
 def approval_keys(card):
