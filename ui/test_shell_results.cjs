@@ -4,7 +4,7 @@ const { runInNewContext } = require('node:vm')
 const ts = require('typescript')
 const terminal = {}
 runInNewContext(ts.transpileModule(readFileSync('src/terminalText.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, { exports: terminal })
-const declarations = Object.entries({ 'delivery.ts': ['squash', 'sameCommand'], 'Chat.tsx': ['matches'] }).flatMap(([file, names]) => {
+const declarations = Object.entries({ 'delivery.ts': ['squash'], 'queueMatch.ts': ['sameCommand'], 'Chat.tsx': ['matches'] }).flatMap(([file, names]) => {
   const source = ts.createSourceFile(file, readFileSync(`src/${file}`, 'utf8'), ts.ScriptTarget.Latest, true, file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
   return source.statements.filter(node => ts.isVariableStatement(node) && node.declarationList.declarations.some(item => names.includes(item.name.getText(source))))
     .map(node => node.getText(source).replace(/^export /, ''))

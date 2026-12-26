@@ -9014,6 +9014,8 @@ def _confirm_transcript(entry, message, anchor, *, allow_queue=False, budget=5, 
     expected = (message.strip() if entry['agent'] == 'codex'
                 else message.replace('\t', '    ') if entry['agent'] == 'claude'
                 else message)
+    # Where /plan opens a sidebar, Claude records "/plan TEXT" as the prompt "Plan: TEXT" (live 2.1.358, B1558).
+    plan = re.fullmatch(r'/plan\s+(\S.*)', expected.strip(), re.DOTALL) if entry['agent'] == 'claude' else None
     identity, offset = anchor['file'], anchor['offset']
     boundary = offset == 0
     deadline = time.monotonic() + budget
@@ -9065,8 +9067,8 @@ def _confirm_transcript(entry, message, anchor, *, allow_queue=False, budget=5, 
                                 text = _claude_shell_input(record)  # Claude runs "!" drafts in its shell.
                             if text is not None:
                                 # Claude trims blanks at the end of a typed prompt (live 2.1.358, B1389).
-                                if text in (message, expected) or (entry['agent'] == 'claude'
-                                                                   and text == expected.rstrip()):
+                                if (text in (message, expected) or plan and text == f'Plan: {plan[1]}'
+                                        or entry['agent'] == 'claude' and text == expected.rstrip()):
                                     return 'queued' if queued else 'submitted'
                                 if entry['agent'] == 'claude' and (wrapper := _CLAUDE_PASTE_WRAPPER.fullmatch(text)):
                                     if wrapper[2] in (message, expected):
