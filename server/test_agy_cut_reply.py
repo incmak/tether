@@ -119,6 +119,36 @@ class CutReplyTests(unittest.TestCase):
         self.assertIn(NOTICE, reply)
         self.assertNotIn('<truncated', reply)
 
+    def test_the_chat_shows_the_whole_prompt_and_keeps_the_receipt_key_on_the_cut_row(self):
+        reply = rows(self.path)[-1]
+        prompt = 'First line.\n' + 'middle 🪐 line\n' * 400 + 'Last line.'
+        raw = f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nsynthetic\n</ADDITIONAL_METADATA>'.encode()
+        cut = antigravity._exported(raw)
+        self.assertIn('<truncated ', cut)
+        row = {'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'step_index': 80, 'created_at': reply['created_at'],
+               'content': cut, 'truncated_fields': ['content']}
+        whole = dict(row, content=raw.decode(), truncated_fields=[])
+        self.write(self.path, [row, reply])
+        self.write(self.whole, [whole, *rows(self.whole)])
+
+        def shown():
+            with patch.object(antigravity, 'native_input_key', return_value='receipt') as key:
+                message = server.snapshot(self.entry)['messages'][0]
+            self.assertEqual(key.call_args.args[0], row)
+            self.assertEqual((message['role'], message['id'], message['agy_input']), ('user', '80', 'receipt'))
+            return message['text']
+
+        self.assertEqual(shown(), prompt)
+        for case, records in (('another text', [dict(whole, content=whole['content'].replace('First', 'Other'))]),
+                              ('another step', [dict(whole, step_index=81)]),
+                              ('another time', [dict(whole, created_at='2026-01-01T00:00:00Z')])):
+            with self.subTest(case):
+                self.write(self.whole, records)
+                antigravity._full_content.cache_clear()
+                self.assertEqual(shown(), server.display_text(antigravity.user_request(cut)))
+        self.whole.unlink()
+        self.assertIn('<truncated ', shown())
+
     def test_wait_gives_the_whole_1_6_3_reply_and_says_when_it_is_cut(self):
         for name in ('transcript.jsonl', 'transcript_full.jsonl'):
             shutil.copy(FIXTURE.with_name('antigravity_1.6.3_long_reply') / name, self.folder / name)
