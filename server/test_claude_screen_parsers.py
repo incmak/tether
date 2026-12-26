@@ -3,7 +3,9 @@ import unittest_isolated  # noqa: F401
 
 from pathlib import Path
 import re
+import tempfile
 import unittest
+from unittest import mock
 
 import permissions_dialog
 import terminal_input as terminal
@@ -295,6 +297,48 @@ class ClaudeApprovalKeysTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(terminal.approval_keys(approval(text)), [])
                 self.assertEqual(terminal.screen_key_prompt(ENTRY, text), ('approval', {}))
+
+    def test_trust_card_keys_need_the_pane_folder(self):
+        # B1566: below a full-width path row an unknown row reads as more path, and only the folder tells them apart.
+        wide = frame('trust_long_folder_47.txt', 'claude_2.1.353_screens')
+        full = wide.replace(' │ t-wraps-here\n', '')  # the last path row now fills the pane
+        folder = ('/srv/tmp/screens-abcdefgh/a-long-folder-name-for-the-wrap/another-long-folder-name-tha')
+        here, other = dict(ENTRY, cwd=folder), dict(ENTRY, cwd='/srv/tmp/screens-abcdefgh/other')
+        added = full.replace('name-tha\n', 'name-tha\n │ Project settings come from /srv/other\n')
+        self.assertNotEqual(added, full)
+        for name, entry, screen, keyed in (('real card', here, full, True), ('extra row', here, added, False),
+                                           ('other folder', other, full, False), ('no folder', ENTRY, full, False),
+                                           ('subfolder of it', dict(ENTRY, cwd=folder + '/sub'), full, True)):
+            with self.subTest(name):
+                self.assertIn('Enter', terminal.approval_keys(approval(screen)))  # the screen alone looks fine
+                self.assertEqual(bool(terminal.screen_key_prompt(entry, screen)[1]), keyed)
+                self.assertEqual(terminal.bound_approval(entry, screen)['actionable'], keyed)
+
+    def test_358_worktree_trust_card(self):
+        root = '/var/tmp/b1566-nz3x8ji2'
+        long = 'a long folder name with spaces that has to wrap inside the worktree'
+        with mock.patch.object(terminal, '_main_repository', return_value=Path(root, 'repo')):
+            for name, folder in (('worktree', 'sub'), ('worktree_long', long)):
+                for width in (120, 60):
+                    with self.subTest(name=name, width=width):
+                        card = approval(frame(f'{name}_{width}.ansi', 'claude_2.1.358_trust'))
+                        here = dict(ENTRY, cwd=f'{root}/wt/{folder}')
+                        self.assertIn('Enter', terminal.pane_approval_keys(here, card))
+                        self.assertEqual(terminal.pane_approval_keys(dict(ENTRY, cwd=f'{root}/wt'), card), [])
+
+    def test_main_repository_of_a_linked_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            private = root / 'repo/.git/worktrees/wt'
+            private.mkdir(parents=True)
+            (private / 'commondir').write_text('../..\n')
+            (root / 'wt/sub').mkdir(parents=True)
+            (root / 'wt/.git').write_text(f'gitdir: {private}\n')
+            (root / 'mod').mkdir()
+            (root / 'mod/.git').write_text('gitdir: ../repo/.git/modules/mod\n')
+            self.assertEqual(terminal._main_repository(root / 'wt/sub'), root / 'repo')
+            self.assertIsNone(terminal._main_repository(root / 'repo'))
+            self.assertIsNone(terminal._main_repository(root / 'mod'))
 
     def test_353_trust_card_needs_its_rule_and_indent(self):
         folder = 'claude_2.1.353_screens'
