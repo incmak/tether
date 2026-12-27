@@ -370,6 +370,22 @@ class PullBackTests(unittest.TestCase):
                                      upper + separator + TAIL)
                     self.assertEqual(self.send_keys(run), ['S-Left', *keys, 'C-e', 'C-u'])
 
+    def test_a_shell_command_comes_back_with_its_marker(self):
+        # Codex draws the "!" as the marker (B1287). The row checks count columns, so a longer command stays in the box.
+        label = ' ' * 109 + '\x1b[38;5;9mShell mode\x1b[39m\n'
+        for rows in (['!echo hi'], ['!echo a', 'echo b']):
+            with self.subTest(rows=rows):
+                before, after, empty, _ = self.synthetic_pull(rows)
+                after = after.replace('› !', '\x1b[1m\x1b[38;5;9m!\x1b[0m ').replace('  tab to queue message\n', label)
+                run = self.run_tmux(before, after, after, empty)
+                if len(rows) == 1:
+                    self.assertEqual(codex_queue.pull_back(self.entry, rows[0], 1, run, Mock()), rows[0])
+                    self.assertEqual(self.send_keys(run), ['S-Left', 'C-e', 'C-u'])
+                else:
+                    with self.assertRaises(terminal_input.DraftKept):
+                        codex_queue.pull_back(self.entry, codex_queue.parse(before, 120)[0]['text'], 1, run, Mock())
+                    self.assertEqual(self.send_keys(run), ['S-Left'])
+
     def test_checks_each_key_and_restores_a_draft_with_mixed_breaks(self):
         rows = [NEAR_EDGE, TAIL, 'last line']
         before, after, empty, start = self.synthetic_pull(rows)

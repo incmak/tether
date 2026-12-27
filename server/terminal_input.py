@@ -3761,7 +3761,8 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     elif parse_screen(_has_input_hint, lines, entry['agent']):
         reason = 'prompt'
     elif (marker and not working and lines and not any(line.startswith(marker) for line in lines[-15:])
-          and not (entry['agent'] == 'claude' and claude_shell_row(lines, claude_prompt_row(lines)))):
+          and not (entry['agent'] == 'claude' and claude_shell_row(lines, claude_prompt_row(lines)))
+          and not (entry['agent'] == 'codex' and codex_shell_rows(lines))):
         reason = 'no-input-box'
     key = entry['id']
     seen = _attention_seen.get(key)
@@ -4400,6 +4401,7 @@ def _idle_status_rows(agent, screen, folders, repo, branch, width, *, codex_box=
         return not below or len(below) == 1 and CLAUDE_IDLE_MODE.fullmatch(below[0]) is not None
 
     # Codex only (Antigravity has no strict idle check: Sleep refuses it and the chat card offers Open terminal).
+    lines = codex_shell_rows(lines, width) or lines
     if codex_box is not None:
         start, end = codex_box
     else:
@@ -4718,6 +4720,39 @@ def codex_without_plan(row):
     return (row[:found.start()] if found.start() else '  ← for agents') + row[found.end():]
 
 
+# A draft that starts with "!" is a shell command: Codex 0.172.0 to 0.180.0 draw the marker as a bold red "!", take the
+# "!" out of the text, and put "Shell mode" on the right of the hint row (rust-v0.177.3 chat_composer.rs and
+# passive_hints.rs; fixtures codex_*_shell_mode/; B1287). The agents hint never shows then, so the left is blank or holds
+# the keys of a working turn. The whole row must match; a row with a Vim or an IDE label stays unverified.
+CODEX_SHELL_ROW = re.compile(r'!(?: |$)')
+CODEX_SHELL_HINT = re.compile(r'^(  (?:tab to queue(?: message)?(?: · esc (?:twice )?to interrupt)?'
+                              r'|esc (?:twice )?to interrupt))?'
+                              rf' +Shell mode(?: · ({_PLAN_LABEL}|{_GOAL_LABEL}))?'
+                              r'(?: · ⚠ (?:(\d+ warnings?) · f2 to view|(\d+)(?: · f2)?))?$')
+
+
+def codex_shell_rows(lines, width=None):
+    """The plain rows with the usual marker and the usual hint in place of the shell-mode ones, or None when the last
+    marker row is not a shell row that its label proves. The rows keep their numbers. The caller still checks the frame
+    and the footer. width: the measured pane width; the label row ends one column before the right edge."""
+    start = next((i for i in range(len(lines) - 1, -1, -1)
+                  if lines[i].startswith(PROMPT_MARKERS['codex']) or CODEX_SHELL_ROW.match(lines[i])), None)
+    last = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].strip()), None)
+    if start is None or not lines[start].startswith('!') or last == start:
+        return None
+    hint = lines[last].rstrip()
+    found = CODEX_SHELL_HINT.match(hint)
+    if not found or width is not None and len(hint) != width - 1:
+        return None
+    label, full, short = found.group(2, 3, 4)
+    warnings = f'⚠ {full} · f2 to view' if full else f'⚠ {short} · f2' if short else ''
+    right = ' · '.join(filter(None, (label, warnings)))
+    lines = list(lines)
+    lines[start] = '›' + lines[start][1:]
+    lines[last] = ('  tab to queue message' if found[1] else '  ← for agents') + (f'  {right}' if right else '')
+    return lines
+
+
 CODEX_WORKING = re.compile(r'^(?:[•◦]\s+)?Working(?:\s|…|$)'
                            r'|^(?:[•◦]\s+.*\b|\s*)esc to interrupt\b'
                            r'|^[•◦]\s+.*\(\d+(?:m \d+)?s\b', re.I)
@@ -4726,6 +4761,7 @@ CODEX_WORKING = re.compile(r'^(?:[•◦]\s+)?Working(?:\s|…|$)'
 def codex_screen_working(plain_screen):
     """Read the status area of the current composer after the latest turn boundary."""
     lines = plain_screen.splitlines()
+    lines = codex_shell_rows(lines) or lines
     start = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith('›')), len(lines))
     for line in reversed(lines[start + 1:]):
         if (CODEX_QUEUE_HINT.match(codex_without_plan(line)) or CODEX_STREAMING.match(line)
@@ -4899,8 +4935,9 @@ def _codex_follow_latest(entry, run, read):
 
 
 def codex_composer_row(lines, width=None):
-    """Return the row of Codex's last prompt marker ("›", or "»" in Ultra mode) if the footer verifies it.
-    width: the measured pane width, which a framed composer's rules must span (codex_frame)."""
+    """Return the row of Codex's last prompt marker ("›", "»" in Ultra mode, or "!" in shell mode) if the footer
+    verifies it. width: the measured pane width, which a framed composer's rules must span (codex_frame)."""
+    lines = codex_shell_rows(lines, width) or lines
     start = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith(PROMPT_MARKERS['codex'])), None)
     if start is None:  # a menu ("› 1. Yes") has its own footer, so codex_input_box refuses it
         return None
@@ -4913,9 +4950,11 @@ def codex_composer_row(lines, width=None):
 
 def codex_composer_start(styled, width):
     """The composer row that codex_composer_row verified with the frame bound to the measured pane width, or None."""
+    styled = _codex_shell_screen(styled, width) or styled
     lines = ANSI_SGR.sub('', _codex_narrow_goal(styled, width)).splitlines()
     start = codex_composer_row(lines, width)
-    if start is not None and width is None and codex_frame_state(lines, start):
+    if start is not None and (lines[start].startswith('!')  # The words of shell mode without its colours.
+                              or width is None and codex_frame_state(lines, start)):
         return None
     return start
 
@@ -5970,6 +6009,7 @@ class _DraftRows(list):
         self.stash_waits = self.stash_gone = False  # set for Claude by prompt_draft, from the footer under these rows
         # The first row starts with the "!" that Claude draws as its shell-mode marker: it takes no cell after the marker.
         self.claude_shell = claude_shell
+        self.codex_shell = None  # set for Codex by _captured_draft: whether its shell mode does (_codex_shell_screen)
 
 
 _CODEX_WARNINGS_ONLY = re.compile(r'^\s+⚠ \d+ (?:warnings? · f2 to view|· f2)$')
@@ -5999,6 +6039,28 @@ def _codex_startup_screen(styled):
         return None
     rows[last], found = _CODEX_STYLED_STARTUP.subn('\x1b[1m?\x1b[0m for shortcuts', rows[last])
     return '\n'.join(rows) if found == 1 else None
+
+
+_CODEX_STYLED_SHELL = re.compile(r'^(\x1b\[1m\x1b\[38;5;9m(?:\x1b\[48;(?:5;\d+|2;\d+;\d+;\d+)m)?)!(\x1b\[0m' + _SGR_COLOURS
+                                 + r')(?: |$)')
+_CODEX_STYLED_SHELL_LABEL = re.compile(r'\x1b\[38;5;9mShell mode(?:\x1b\[|$)')
+
+
+def _codex_shell_screen(styled, width):
+    """The same screen with the usual marker and hint in place of the shell-mode ones (codex_shell_rows), or None when
+    the marker and the label do not both have their red color too. The rows keep their numbers and the draft its text.
+    The caller still checks the frame and the footer the usual way, and must put the "!" back in front of the draft."""
+    rows = styled.split('\n')
+    lines = [ANSI_SGR.sub('', row) for row in rows]
+    usual = codex_shell_rows(lines, width)
+    if usual is None:
+        return None
+    start, last = (index for index, row in enumerate(lines) if usual[index] != row)
+    if not (marker := _CODEX_STYLED_SHELL.match(rows[start])) or not _CODEX_STYLED_SHELL_LABEL.search(rows[last]):
+        return None
+    rows[start] = f'{marker[1]}›{marker[2]} {rows[start][marker.end():]}'
+    rows[last] = re.sub(r'^  (←|tab)', '  \x1b[1m\\1\x1b[0m', usual[last])
+    return '\n'.join(rows)
 
 
 def _codex_startup_box(footer):
@@ -6038,7 +6100,7 @@ def codex_menu_text(message):
     last word "@file" or "$skill", else ''. The cursor is at the end after a paste, so no other word can open one.
     A first word with a second "/" is a path, which Codex reads as text (slash_input.rs)."""
     words = message.split()
-    if not words:
+    if not words or message.startswith('!'):  # Shell mode keeps every menu closed (B1287).
         return ''
     return 'command' if words[0].startswith('/') and '/' not in words[0][1:] else 'mention' if words[-1].startswith(('@', '$')) else ''
 
@@ -6485,6 +6547,8 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
                     busy_ok=False, _size_retry=True, exact=False, width=None, exact_codex_wrap=False,
                     known_box=False, idle_facts=None, pane_width=None, cursor=None, menu=False):
     agent = entry['agent']
+    codex_shell = _codex_shell_screen(styled, pane_width) if agent == 'codex' else None
+    styled = codex_shell or styled
     if agent == 'codex' and not read_only and idle_facts is None:
         styled = _codex_narrow_goal(styled, pane_width)
     screen = ANSI_SGR.sub('', styled)
@@ -6506,7 +6570,7 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
         raise _PickerOpen('Codex has a panel open. Close it in the tab, then send again.',
                           title=_draft_picker_title(agent, screen, styled, lines))
     # The "!" of a shell-mode draft is the marker; the rows below put it back so the draft reads as typed.
-    shell = agent == 'claude' and start is not None and lines[start].startswith('!')
+    shell = codex_shell is not None or agent == 'claude' and start is not None and lines[start].startswith('!')
     if start is None:
         # On a fresh Claude tab, the model picker has only indented markers and no chat history.
         if agent == 'claude' and model_picker.picker_open(agent, screen):
@@ -6568,7 +6632,7 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
                                                      menu, entry.get('codex_idle_status'))):
             raise _unverified_restart_prompt(entry)
         if raw_codex:
-            return codex_draft_rows(entry, styled, lines, start, raw=True, width=pane_width)
+            return codex_draft_rows(entry, styled, lines, start, raw=True, width=pane_width, shell=shell)
     scrolled = scroll_margin = False
     codex_box = None
     if read_only and agent == 'codex':
@@ -6646,7 +6710,9 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
     rows = _visual_draft_rows(styled, lines, start, end, complete=complete, width=width,
                               scrolled=scrolled, exact_codex_wrap=exact_codex_wrap,
                               scroll_margin=scroll_margin, agent=agent, shell=shell)
-    rows.blank_rows = agent == 'codex' and codex_blank_only(lines, start, end)
+    rows.blank_rows = agent == 'codex' and not shell and codex_blank_only(lines, start, end)
+    if agent == 'codex':
+        rows.codex_shell = codex_shell is not None
     rows.pane_width = pane_width
     if agent == 'claude':
         rows.stash_waits = _claude_stash_waits(lines[end + 1:])  # This capture's footer, also after a resize.
@@ -6672,7 +6738,7 @@ def _visual_draft_rows(styled, lines, start, end, *, complete, width, scrolled, 
     draft = _DraftRows(['!' * shell + first, *(row.removeprefix('  ') for row in continuation)],
                        complete=complete and aligned, width=width, height=len(lines),
                        scrolled=scrolled and aligned, exact_codex_wrap=exact_codex_wrap,
-                       claude_wrap=agent == 'claude', claude_shell=shell)
+                       claude_wrap=agent == 'claude', claude_shell=shell and agent == 'claude')
     complete = draft.complete
     if scroll_margin and not any(draft):
         raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
@@ -6694,18 +6760,20 @@ def codex_blank_only(lines, start, end):
     return not lines[start][1:].strip() or any(not lines[index].strip() for index in range(start + 1, end))
 
 
-def codex_draft_rows(entry, styled, lines, start, *, raw=False, width=None):
-    """Read a verified composer. Raw rows retain indentation, or are None if the view is clipped or malformed."""
+def codex_draft_rows(entry, styled, lines, start, *, raw=False, width=None, shell=False):
+    """Read a verified composer. Raw rows retain indentation, or are None if the view is clipped or malformed.
+    shell: the marker in lines stands for a shell-mode "!" (_codex_shell_screen)."""
+    shell = shell or lines[start].startswith('!')
     end = _codex_composer_end(lines, start, width)
-    draft = _prompt_draft_rows(entry, styled, lines, start, end)
+    draft = _prompt_draft_rows(entry, styled, lines, start, end, shell=shell)
     if not raw or not any(draft):
         return draft
     rows = lines[start:end]
-    if (rows[0][1:2] != ' ' or rows[0].endswith('↑')
+    if (rows[0][1:2] != ' ' and not (shell and len(rows[0]) == 1) or rows[0].endswith('↑')
             or any(not row.startswith('  ') for row in rows[1:])
             or any(row.endswith('↓') for row in rows)):
         return None
-    return [row[2:].rstrip() for row in rows]
+    return ['!' * shell + rows[0][2:].rstrip(), *(row[2:].rstrip() for row in rows[1:])]
 
 
 def _prompt_draft_rows(entry, styled, lines, start, end, *, read_only=False, shell=False):
@@ -8015,6 +8083,12 @@ def _collapsed_draft(draft, agent=None):
 
 
 def _codex_draft_matches(draft, message, *, scrolled=False):
+    shell = bool(getattr(draft, 'codex_shell', None))
+    if shell != message.startswith('!'):
+        return False  # Enter would run a message as a command, or send a command to the model as text.
+    if shell:  # The "!" is the marker, so it takes no cell of the first row.
+        message, first = message[1:], draft[0][1:]
+        draft = _DraftRows([first, *draft[1:]], complete=draft.complete, height=draft.height, width=draft.width)
     try:
         expected = codex_wrap.rows(message, draft.width)
     except Exception as exc:
@@ -8029,6 +8103,18 @@ def _codex_draft_matches(draft, message, *, scrolled=False):
     return [row.rstrip(' ') for row in draft] == [row.rstrip(' ') for row in expected]
 
 
+def _codex_shell_refusal(message):
+    """Why Codex would not run this "!" message as a shell command, or None (rust-v0.170.0 to rust-v0.180.0; B1287).
+    A "!" alone only shows help. A paste over 1000 characters becomes a label, and Codex sends that text to the model
+    (QueuedInputAction::Literal)."""
+    if not message[1:].strip():
+        return 'Codex runs nothing for "!" alone, so Tether typed nothing. Add a command after the "!".'
+    if len(message) > 1000:
+        return ('Codex sends a pasted command over 1000 characters to the model as text instead of running it, so Tether '
+                'typed nothing. Shorten the command or put it in a script.')
+    return None
+
+
 def _codex_unchecked_refusal(empty, message, parts):
     """Whether a send to a Codex version outside CODEX_EXACT_WRAP_VERSIONS is expected to fail its draft check, so
     Tether refuses before the paste and leaves the box empty (B1181). codex_wrap only predicts the rows here: a row it
@@ -8038,12 +8124,15 @@ def _codex_unchecked_refusal(empty, message, parts):
     if len(parts) > 1 or len(message) > 1000:
         return False  # Text with pictures is left for the user to review; a longer text collapses into one label.
     pane_width = getattr(empty, 'pane_width', None)
+    shell = message.startswith('!')
     try:
-        rows = codex_wrap.rows(message, pane_width - 3)
+        rows = codex_wrap.rows(message[shell:], pane_width - 3)
     except Exception:  # No width, or text the model cannot draw: only the check after the paste can tell.
         return False
-    return not _pending_draft(_DraftRows([row.rstrip(' ') for row in rows], complete=True, height=len(rows),
-                                         width=empty.width), message)
+    rows[0] = '!' * shell + rows[0]
+    shown = _DraftRows([row.rstrip(' ') for row in rows], complete=True, height=len(rows), width=empty.width)
+    shown.codex_shell = shell
+    return not _pending_draft(shown, message)
 
 
 def _codex_parts_shown(draft, parts, image):
@@ -8138,6 +8227,8 @@ def _pending_draft(draft, message):
         return _codex_draft_matches(draft, message)
     if getattr(draft, 'claude_wrap', False):
         return _claude_pending_draft(draft, message)
+    if getattr(draft, 'codex_shell', None) not in (None, message.startswith('!')):
+        return False  # As in _codex_draft_matches.
     width = getattr(draft, 'width', None)
     offset = 0
     for index, row in enumerate(draft):
@@ -9144,6 +9235,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         raise DraftError(AGY_UNCHECKABLE)
     if agent == 'antigravity' and not agy_prompt and message[:1].isspace():
         raise DraftError(AGY_LEADING_SPACE)
+    if agent == 'codex' and message.startswith('!') and (refusal := _codex_shell_refusal(message)):
+        raise DraftError(refusal)
     version = (_agent_version(entry) or '').removeprefix('v') if agent in ENTER_POLL else ''
     unchecked = version if agent == 'codex' and version not in CODEX_EXACT_WRAP_VERSIONS else None
     typed = message  # The text that the input box must show.
@@ -9154,7 +9247,9 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         parts = [typed]
         # Codex can consume a whole paste as an image. Give each upload its own paste and keep the prose separate.
         image = rf'(?<!\S)({_uploaded_image()})(?=\s|$)'
-        if unchecked is None or _uploaded_pictures(message):
+        if message.startswith('!'):
+            image = r'(?!)'  # An upload path in a shell command stays text: the whole paste is no path.
+        elif unchecked is None or _uploaded_pictures(message):
             parts = _codex_picture_parts(typed)
         elif len(separated := re.split(image, typed)) > 1:
             parts = [part for part in separated if part]
