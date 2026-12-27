@@ -9660,7 +9660,7 @@ class ReviewLinksTests(unittest.TestCase):
 
     def notices(self):
         return [call.args[1] for call in self.send.call_args_list if call.args[0] is self.worker
-                and call.args[1].startswith(review_links.UNCOMMITTED_HEAD)]
+                and call.args[1].startswith(review_links.NO_REQUEST_HEAD)]
 
     def test_done_turn_with_uncommitted_changes_tells_the_worker_once(self):
         """B1281: the worker hears why no request went out, and a commit in the notice's own turn asks as usual."""
@@ -9699,6 +9699,61 @@ class ReviewLinksTests(unittest.TestCase):
                     self.observe()
                 self.assertEqual((len(self.notices()), len(self.requests())), (2, 1))
                 self.turn_source = None
+
+    def test_unplaced_commit_tells_the_worker_once_and_a_named_hash_asks(self):
+        """B978: the gate could not tell which commit the turn made. The turn does not end in silence or in an alert
+        to the user, and the hash in the worker's reply starts the review."""
+        rows, bind = self.file.read_bytes(), self.bind
+
+        def held_turn(reply):
+            def held_bind(commit, *, dirty=False):
+                bind(commit, dirty=dirty)
+                self.scope = lambda entry: review_links.ScopeUnconfirmed('gate row', reason='unplaced')
+            with patch.object(self, 'bind', held_bind):
+                self.finished_turn(reply, self.NEXT)
+
+        for approved in (False, True):
+            with self.subTest(approved=approved):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.turn_source = None
+                if approved:
+                    self.finished_turn('Committed the work.\n\nNeeds you: no', self.HASH)
+                    self.finish_review(f'APPROVED {self.HASH}')
+                    self.send.reset_mock()
+                held_turn('Committed.\n\nNeeds you: no')
+                for _ in range(4):
+                    self.observe()
+                self.assertEqual(self.requests(), [])
+                notice, = self.notices()
+                self.assertIn('could not tell which commit', notice)
+                self.assertEqual(review_links._relay_source(notice), 'tether')
+                self.assertFalse([row for row in self.rows() if row.get('cap') and row.get('unreadable')])
+                self.assertNotIn('scope_retry_at', self.links()[0])
+
+                # A reply with no hash brings no second notice, and no request for another folder.
+                self.turn_source = lambda entry: 'tether'
+                held_turn('Nothing to review.\n\nNeeds you: no')
+                for _ in range(4):
+                    self.observe()
+                self.assertEqual((len(self.notices()), self.requests()), (1, []))
+
+                # The hash places the commit in the gate log. The next read selects its worktree.
+                found = {'commit': self.NEXT, 'folder': '/work/my tree', 'dirty': False,
+                         'git_dir': self.git_directory('/work/my tree'), 'repo': None}
+
+                def place(session, target):
+                    self.assertEqual((session, target), (server.helper_tabs._thread(self.worker), found))
+                    bind(self.NEXT)
+                with (patch.object(review_links, '_named_scope', return_value=found),
+                      patch.object(review_links.commit_gate, 'place_commit', side_effect=place) as place_commit):
+                    held_turn(f'It is {self.NEXT}.\n\nNeeds you: no')
+                    for _ in range(4):
+                        self.observe()
+                place_commit.assert_called_once()
+                request, = self.requests()
+                self.assertIn(f'Commit under review: {self.NEXT}', request)
+                self.assertEqual(len(self.notices()), 1)
 
     def test_no_uncommitted_notice_when_the_worker_waits_or_git_is_unreadable(self):
         rows = self.file.read_bytes()
@@ -9877,7 +9932,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.states['%14'] = 'Idle'
         self.add(reviewer='%14', reviewer_thread=other['thread'], reset=False)
         self.finished_turn('Done.\n\nNeeds you: no', self.HASH, dirty=True)
-        with patch.object(review_links, '_uncommitted_told', return_value=False):  # both read before either was told
+        with patch.object(review_links, '_worker_told', return_value=False):  # both read before either was told
             for _ in range(5):
                 self.observe()
         self.assertEqual(len(self.notices()), 1)
@@ -15655,7 +15710,7 @@ class ApprovalTurnFixture(unittest.TestCase):
     def sends_without_notices(self):
         """The messages other than the notice about uncommitted changes (B1281)."""
         return [call for call in self.send.call_args_list
-                if not call.args[1].startswith(review_links.UNCOMMITTED_HEAD)]
+                if not call.args[1].startswith(review_links.NO_REQUEST_HEAD)]
 
     def assert_follow_up_requested(self):
         self.assertEqual(len(self.sends_without_notices()), 3)

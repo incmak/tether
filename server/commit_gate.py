@@ -118,6 +118,12 @@ COMMIT_REFLOG_ACTION = re.compile(
 )
 
 
+# B978: the line that Git prints for a commit, for example "[main 1a2b3c4] Title".
+COMMIT_LINE = re.compile(r'(?m)^\[[^\]\n]*?\b([0-9a-f]{4,64})\] ')
+NOTHING_COMMITTED = re.compile(r'nothing (?:added )?to commit|no changes added to commit')
+NO_REFLOG = {'size': 0, 'ino': None, 'dev': None}
+
+
 class GateError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
@@ -1138,7 +1144,8 @@ def _read_session(session, now):
                 or (value.get('project') is not None and not isinstance(value['project'], str))
                 or type(value.get('deferred', False)) is not bool
                 or (value.get('deferred') and value.get('mode') not in NAMES)
-                or type(value.get('closing', False)) is not bool):
+                or type(value.get('closing', False)) is not bool
+                or not isinstance(value.get('scan', {}), dict)):
             raise ValueError('invalid commit gate pending call')
     return {'blocks': data['blocks'], 'pending': {key: value for key, value in pending.items()
                                                   if now - value['at'] < PENDING_SECONDS}}
@@ -1633,12 +1640,14 @@ def checkout_entries(path, root):
 def _head_reflog_position(folder):
     """Record where the call's reflog entries will start."""
     path = _git_path(folder, '--git-path', 'logs/HEAD')
-    if path is None:
-        return None
+    return None if path is None else _reflog_position(path)
+
+
+def _reflog_position(path):
     try:
         found = path.lstat()
     except FileNotFoundError:
-        return {'size': 0, 'ino': None, 'dev': None}
+        return dict(NO_REFLOG)
     except OSError:
         return None
     if stat_module.S_ISREG(found.st_mode):
@@ -1887,6 +1896,90 @@ def _batch_commits(folder, oids, *, deadline):
     return commits if commits.keys() == oids.keys() and time.monotonic() < deadline else None
 
 
+def _worktree_reflogs(folder):
+    """B978: the HEAD reflog position of each worktree of the repository of `folder`, by Git directory. It takes one
+    Git call for all of them. {} when Git finds no repository."""
+    common = _git_path(folder, '--git-common-dir') if isinstance(folder, str) and folder.startswith('/') else None
+    if common is None:
+        return {}
+    try:
+        linked = [path for path in (common / 'worktrees').iterdir() if path.is_dir()]
+    except OSError:
+        linked = []
+    return {str(path): _reflog_position(path / 'logs' / 'HEAD') for path in (common, *linked)}
+
+
+def _git_dir_folder(git_dir):
+    """The worktree folder of a Git directory, or None."""
+    git_dir = Path(git_dir)
+    try:
+        if git_dir.parent.name == 'worktrees':
+            # Git can store this path relative to the Git directory.
+            folder = (git_dir / (git_dir / 'gitdir').read_text().rstrip('\n')).parent
+        elif git_dir.name == '.git':
+            folder = git_dir.parent
+        else:
+            return None
+        tree = _tree(str(folder))
+        found = _git_path(tree, '--absolute-git-dir') if tree is not None else None
+        return tree if found is not None and os.path.samefile(found, git_dir) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _call_output(data):
+    """The text that a finished call printed, from PostToolUse or PostToolUseFailure."""
+    found = data.get('tool_response')
+    parts = [found.get('stdout'), found.get('stderr')] if isinstance(found, dict) else [found]
+    return '\n'.join(part for part in (*parts, data.get('error')) if isinstance(part, str))
+
+
+def _made_by_call(commit, command, output):
+    """B978: True when the call proves that it made this commit: Git printed its hash, or the command holds each line
+    of its message. A commit that another process made in the same window has neither."""
+    if any(commit.oid.startswith(line[1]) for line in COMMIT_LINE.finditer(output)):
+        return True
+    lines = [line.strip() for line in (commit.body or '').splitlines() if line.strip()]
+    if not lines:
+        return False
+    text = command + '\n' + re.sub(r'\\(["$`\\])', r'\1', command.replace("'\\''", "'"))
+    if len(lines) == 1 and re.search(rf'\s(?:-[a-z]*m|--message)[ =]?{re.escape(lines[0])}(?=[\s;|&)]|$)', text):
+        return True
+    return all(re.search(rf'(?:^|["\'\n])[ \t]*{re.escape(line)}[ \t]*(?:["\'\n]|$)', text) for line in lines)
+
+
+def _scan_worktrees(waiting, command, output):
+    """B978: find the commit of a call whose folder the gate did not know. Return (commit, folder, seen). The commit
+    is None when no commit since the call started is proven to be its own; `seen` says that some commit is new."""
+    before, found, seen = waiting['scan'], [], False
+    for git_dir in _worktree_reflogs(waiting['folder']):
+        path = Path(git_dir, 'logs', 'HEAD')
+        start = before.get(git_dir, NO_REFLOG)
+        entries = _head_reflog_entries(path, start)
+        if entries is None:  # another file: the worktree was replaced during the call
+            entries = _head_reflog_entries(path, NO_REFLOG) if path.exists() else []
+        if entries is None:
+            seen = True
+            continue
+        oids = dict.fromkeys(new for _, new, message in entries if COMMIT_REFLOG_ACTION.match(message))
+        if not oids:
+            continue
+        commits = _batch_commits(git_dir, oids, deadline=time.monotonic() + REVIEW_GIT_SECONDS)
+        if commits is None:
+            seen = True
+            continue
+        recent = [commits[oid] for oid in oids if commits[oid].committed >= int(waiting['at']) - 1]
+        seen = seen or bool(recent)
+        if made := [commit for commit in recent if _made_by_call(commit, command, output)]:
+            found.append((made[-1], git_dir))
+    if not found:
+        return None, None, seen
+    newest = max(commit.committed for commit, _ in found)
+    latest = [item for item in found if item[0].committed == newest]
+    folder = _git_dir_folder(latest[0][1]) if len(latest) == 1 else None
+    return (latest[0][0] if folder is not None else None), folder, True
+
+
 def _landed(folder, head):
     """Commits made since `head`, newest first. [] when none landed, None when Git cannot tell."""
     shown = _git(folder, 'log', '--first-parent', '-n', '20', '-z', '--date=raw', COMMIT_LOG_FORMAT,
@@ -2121,6 +2214,7 @@ def check(data, env=os.environ, now=None):
         elif verdict == 'pass' and tree is not None and _message_hook(folder):
             verdict, reason = 'unknown', 'hook'  # the hook can also remove the line
     action, blocks = {'pass': 'pass', 'unknown': 'unknown', 'missing': 'would_block'}[verdict], 0
+    scan = _worktree_reflogs(cwd) if head is None and session and tool and isinstance(cwd, str) else None
     if session:
         with _Lock():
             state = _read_session(session, now)
@@ -2144,6 +2238,12 @@ def check(data, env=os.environ, now=None):
                     state['pending'][tool]['reflog'] = reflog
                 if deferred:
                     state['pending'][tool].update(deferred=True, mode=mode)
+            elif action != 'block' and scan is not None:
+                # B978: the call can commit in any worktree, so it overlaps every other call.
+                for other in state['pending'].values():
+                    other['shared'] = True
+                state['pending'][tool] = {'folder': cwd, 'head': '', 'at': now, 'project': pid,
+                                          'shared': bool(state['pending']), 'scan': scan, 'unknown': folder is None}
             if json.dumps(state, sort_keys=True) != before:
                 _write_session(session, state, now)
     if deferred:
@@ -2316,9 +2416,15 @@ def landed(data, now=None):
             return
         waiting['closing'] = True
         _write_session(session, state, now)
-    commits = None
+    commits = folder = None
+    seen = False
+    command, output = data['tool_input']['command'], _call_output(data)
     try:
-        commits = _landed(waiting['folder'], waiting['head'])
+        if 'scan' in waiting:
+            commit, folder, seen = _scan_worktrees(waiting, command, output)
+            commits = [commit] if commit is not None else []
+        else:
+            commits = _landed(waiting['folder'], waiting['head'])
     finally:
         with _Lock():
             state = _read_session(session, now)
@@ -2329,26 +2435,76 @@ def landed(data, now=None):
                     _log_deferred_checks(commits, waiting, session, tool, now)
     if commits is None or waiting is None:
         return
+    binding = None
+    try:
+        binding = _review_binding(data, waiting, commits, folder, seen, output)
+    except Exception:
+        if commits:
+            binding = {'unplaced': True}  # Log the verdict even if the review binding could not be read.
+    if 'scan' in waiting and not binding:
+        return
     statuses = {commit.status for commit in commits}
     worst = next((kind for kind in ('missing', 'unknown', 'none', 'verified') if kind in statuses), 'no-commit')
     record = {'at': round(now, 3), 'event': 'landed', 'id': tool, 'session': session, 'project': waiting.get('project'),
               'landed': worst, 'count': len(commits)}
     if waiting.get('shared') or 'tree' not in waiting:
         record['shared'] = True
-    tree = waiting.get('tree')
-    if commits and isinstance(tree, str) and os.path.isabs(tree):
-        try:
-            # B688: name the worktree for a review only where the commit-msg hook writes no row, and only when the
-            # commits were read in that worktree: the command can turn the folder into a new worktree.
-            oid = commits[0].oid  # _landed walks the first parents from HEAD.
-            if GIT_OID.fullmatch(oid) and _tree(waiting['folder']) == tree and hook_writes_rows(tree) is False:
-                git_dir = _git_path(tree, '--absolute-git-dir')
-                identity = _git_dir_identity(git_dir) if git_dir is not None else None
-                if git_dir_key(identity) is not None:
-                    record.update(folder=tree, git_dir=identity, commit=oid)
-        except Exception:
-            pass  # Log the verdict even if the review binding could not be read.
-    _log(record)
+    _log(record | (binding or {}))
+
+
+def _review_binding(data, waiting, commits, folder, seen, output):
+    """The landed row's fields for a review, or None. They name the worktree only where the commit-msg hook writes no
+    row (B688). {'unplaced': True} says that a commit can have landed and that the gate cannot tell which one (B978):
+    the reviewer gets no request for it, and the worker is told."""
+    unplaced = {'unplaced': True}
+    nothing = NOTHING_COMMITTED.search(output) is not None
+    failed = data.get('hook_event_name') == 'PostToolUseFailure'
+    response = data.get('tool_response')
+    running = isinstance(response, dict) and bool(response.get('backgroundTaskId'))
+    if 'scan' in waiting:
+        if not commits:
+            if nothing or not (seen or running or waiting.get('unknown') and not failed):
+                return None
+            # The hooks of the call's own repository log its commits, and they name the worktree.
+            hooked = hook_writes_rows(waiting['folder'])
+            return None if hooked or _hook_logged(data['session_id'], waiting['at']) else unplaced
+        tree, commit = folder, commits[0]
+    else:
+        tree = waiting.get('tree')
+        if not isinstance(tree, str) or not os.path.isabs(tree):
+            return None
+        if not commits:
+            return unplaced if running and hook_writes_rows(tree) is False else None
+        made = any(_made_by_call(commit, data['tool_input']['command'], output) for commit in commits)
+        commit = commits[0]  # the newest: _landed walks the first parents from HEAD
+        current = _tree(waiting['folder'])
+        if not made and nothing:
+            return None  # Another process made these commits.
+        if not made and (failed or current != tree):
+            return unplaced if hook_writes_rows(tree) is False else None
+        tree = current  # The command can turn the folder into a new worktree.
+    hooked = hook_writes_rows(tree)
+    if hooked:
+        return None
+    if hooked is False and GIT_OID.fullmatch(commit.oid):
+        git_dir = _git_path(tree, '--absolute-git-dir')
+        identity = _git_dir_identity(git_dir) if git_dir is not None else None
+        if git_dir_key(identity) is not None:
+            return {'folder': tree, 'git_dir': identity, 'commit': commit.oid}
+    return None if _hook_logged(data['session_id'], waiting['at']) else unplaced
+
+
+def _hook_logged(session, since):
+    """True when a Git hook logged a commit of this conversation since then."""
+    return any(row.get('via') in ('commit-msg', 'post-commit') and row.get('session') == session
+               and row['at'] >= since - LOG_TIME_TOLERANCE for row in _rows() or ())
+
+
+def place_commit(session, target, now=None):
+    """B978: log the worktree of a commit that the worker named, after the gate could not place it."""
+    now = time.time() if now is None else now
+    _log({'at': round(now, 3), 'event': 'landed', 'via': 'named', 'session': session, 'landed': 'unknown', 'count': 1,
+          **{field: target[field] for field in ('folder', 'git_dir', 'commit')}})
 
 
 def hook(data, env=os.environ):

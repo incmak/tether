@@ -17,6 +17,10 @@ B1281: a done turn that leaves uncommitted changes sends no request, so the work
 for each commit ('uncommitted_sent'). A turn that left the work as it was gets none: 'turn_mark' is the state of the
 work folder, read while the worker is idle, before the turn can edit. Without that reading the notice goes out. The
 notice is an ordinary Tether prompt: if the worker commits in its turn, the end of that turn asks for the review.
+
+B978: when the commit gate cannot tell which commit a call made, the turn sends no request and the worker gets one
+notice, once for each gate row ('unplaced_sent'). A reply that names the full hash places the commit in the gate log,
+and the request follows.
 """
 from contextlib import contextmanager
 from copy import deepcopy
@@ -242,7 +246,7 @@ def _sanitize(row):
           'source', 'initial_turn', 'findings_open', 'after_findings'),
          lambda value: type(value) is bool),
         (('name', 'escalate', 'cap_reset', 'scope_attempt', 'scope_reset', 'scope_recovery_sent', 'grant_delivery_error',
-          'turn_mark'),
+          'turn_mark', 'unplaced', 'unplaced_sent'),
          lambda value: isinstance(value, str)),
         (('done_base', 'uncommitted', 'uncommitted_sent'), _is_full_hash),
         (('scope_retry_seen', 'working_since'), _is_time),
@@ -2361,8 +2365,8 @@ def _linked(link, snapshot, entries, *, delivery=None, blocking=None, notice=Non
                 field, value = notice
                 if stored.get(field) != value:
                     return False
-                if field == 'uncommitted' and (stored.get('held') or any(
-                        row.get('uncommitted_sent') == value for row in _peer_links(rows, link))):
+                if field in ('uncommitted', 'unplaced') and (stored.get('held') or any(
+                        row.get(f'{field}_sent') == value for row in _peer_links(rows, link))):
                     return False
                 if field == 'stall_notice' and (_stall_notice_waits(stored) or stored.get('stall_alert')
                                                  or stored.get('stall_notice_sent')
@@ -2965,11 +2969,31 @@ def _send_blocked_notice(link, cap, snapshot, entries, status, send, clear, deli
         link['reviewer_blocked_sent'] = True
 
 
-def _uncommitted_told(link, commit):
-    """Whether this worker already heard about uncommitted changes on this commit, from any of its reviewer links."""
+def _worker_told(link, field, value):
+    """Whether this worker already got this notice ('uncommitted' or 'unplaced'), from any of its reviewer links."""
     with _lock:
         rows = _read()
-    return any(row.get('uncommitted_sent') == commit for row in (link, *_peer_links(rows, link)))
+    return any(row.get(f'{field}_sent') == value for row in (link, *_peer_links(rows, link)))
+
+
+def _handle_unplaced(link, worker, scope, turn_reply, finished_at, attempt):
+    """B978: the gate could not tell which commit the turn made. A reply that names the commit places it in the gate
+    log, and the next tick reads it there. Otherwise this turn sends no request and the worker is told once."""
+    found = _named_scope(link, worker, scope, turn_reply, finished_at)
+    if found is not None and _is_git_dir(found.get('git_dir')):
+        try:
+            commit_gate.place_commit(helper_tabs._thread(worker), found)
+            return link
+        except OSError:
+            pass  # tell the worker
+    for key in SCOPE_RETRY_FIELDS:
+        link.pop(key, None)
+    link['seen_working'] = False
+    if finished_at is not None:
+        link['follow_up_checked_at'] = finished_at  # an approval follow-up must not read this turn again
+    if attempt is not None and not _worker_told(link, 'unplaced', attempt):
+        link['unplaced'] = attempt
+    return link
 
 
 def _turn_folder(link, worker):
@@ -2990,25 +3014,26 @@ def _mark_before_turn(link, worker, status, turn_mark):
     link['turn_mark'] = _call(turn_mark, _turn_folder(link, worker)) or ''  # '': unreadable, so not known
 
 
-def _send_uncommitted_notice(link, cap, snapshot, entries, status, send, clear, delivery, request_send):
-    """Tell the worker once that its done turn sent no review request, because of uncommitted changes (B1281)."""
-    commit = link['uncommitted']
+def _send_no_request_notice(field, link, cap, snapshot, entries, status, send, clear, delivery, request_send):
+    """Tell the worker once why its done turn sent no review request: uncommitted changes ('uncommitted', B1281) or a
+    commit that Tether could not place ('unplaced', B978)."""
+    value = link[field]
     if link.get('held') or _at_cap(cap) or cap.get('unreadable'):
         return
     worker = entries.get(link['worker'])
     if (worker is None or helper_tabs._thread(worker) != link.get('worker_thread')
             or not _reviewer_ready(link, entries)):
         return
-    if _uncommitted_told(link, commit):
-        link.pop('uncommitted')
+    if _worker_told(link, field, value):
+        link.pop(field)
         return
-    text = f"{UNCOMMITTED_HEAD}{link['reviewer']}{UNCOMMITTED_TAIL}"
+    text = f"{NO_REQUEST_HEAD}{link['reviewer']}{NO_REQUEST_TAILS[field]}"
     # No kind: the worker can commit in this turn, so it counts as work and its end can ask for the review.
     if _send_worker(link, cap, snapshot, worker, text, 'Idle', send, clear, entries, delivery,
-                    notice=('uncommitted', commit), intent=('uncommitted_sent', commit),
+                    notice=(field, value), intent=(f'{field}_sent', value),
                     guarded_send=request_send, ready_state=status):
-        link.pop('uncommitted')
-        link['uncommitted_sent'] = commit
+        link.pop(field)
+        link[f'{field}_sent'] = value
 
 
 def _prompt_kind(marker):
@@ -3180,13 +3205,21 @@ BLOCKED_FIELDS = ('reviewer_blocked', 'reviewer_blocked_sent')
 UNDELIVERED_PROMPT = re.compile(
     rf'{re.escape(UNDELIVERED_HEAD)}(?:Review request [0-9a-f]{{8}}|A review request) did not reach reviewer tab '
     rf'%[0-9]+: [^\r\n]* {re.escape(UNDELIVERED_TAIL)}')
-# Another tab can have made the changes, so the text does not say whose they are (B1281).
-UNCOMMITTED_HEAD = '[Tether review] No review request went to reviewer tab '
-UNCOMMITTED_TAIL = (': the work folder had uncommitted changes when your turn ended. If they are your finished work, '
+NO_REQUEST_HEAD = '[Tether review] No review request went to reviewer tab '
+NO_REQUEST_TAILS = {
+    # Another tab can have made the changes, so the text does not say whose they are (B1281).
+    'uncommitted': (': the work folder had uncommitted changes when your turn ended. If they are your finished work, '
                     'commit them and end your turn. Tether then asks for the review. If they are not yours or not '
                     'finished, leave them as they are and say so in your reply. '
-                    'Tether sends this once for each commit.')
-UNCOMMITTED_PROMPT = re.compile(rf'{re.escape(UNCOMMITTED_HEAD)}%[0-9]+{re.escape(UNCOMMITTED_TAIL)}')
+                    'Tether sends this once for each commit.'),
+    'unplaced': (': Tether could not tell which commit your last git commit command made. If a commit is ready for '
+                 'review, reply with its full 40-character hash and no other full hash. Its worktree must be clean and '
+                 'still at that commit. Tether then asks for the review. If there is nothing to review, say so in your '
+                 'reply. Tether can always tell when the command names the folder: git -C /full/path commit. '
+                 'Tether sends this once for each such command.'),
+}
+NO_REQUEST_PROMPT = re.compile(
+    rf"{re.escape(NO_REQUEST_HEAD)}%[0-9]+(?:{'|'.join(map(re.escape, NO_REQUEST_TAILS.values()))})")
 # Fixed texts only: never words from a screen or an error (B1539).
 CLOSED_REASON = 'reviewer tab was closed'
 IDLE_REASON = 'reviewer tab was idle'
@@ -3329,7 +3362,7 @@ def _relay_source(text):
         return 'review-notice'
     if (LOST_HEAD.match(text) and LOST_TAIL.search(text.rstrip())
             or LATE_HEAD.match(text) and text.rstrip().endswith(LATE_TAIL)
-            or UNCOMMITTED_PROMPT.fullmatch(text.rstrip())):
+            or NO_REQUEST_PROMPT.fullmatch(text.rstrip())):
         return 'tether'
     if _stall_message(text):
         return 'review-stall'
@@ -3816,6 +3849,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     if state == 'Working':
         if link.pop('uncommitted', None):
             link['turn_mark'] = ''  # not told yet, so the end of this turn tells, also when it changes nothing
+        link.pop('unplaced', None)  # the end of this turn reads the gate log again
     on_hold = link.get('held', False)
     resumed_work = not on_hold and link.get('held_work', False)
     deferred = link.get('deferred')
@@ -4448,6 +4482,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             target = _approval_follow_up(link, worker, scope, last_reply, feedback, source, started_at, finished_at,
                                          read_change=read_follow_up if retry_named_scope else None)
             if isinstance(target, ScopeUnconfirmed):
+                if target.reason == 'unplaced':
+                    return link if turn_unavailable else _handle_unplaced(link, worker, scope, turn_reply, finished_at,
+                                                                          target.attempt)
                 if retry_named_scope:
                     link['seen_working'] = False
                     return link
@@ -4537,6 +4574,10 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     entry = _review_entry(worker, link.get('follow_up_folder'), link.get('follow_up_git_dir'))
                 target = _call(scope, entry)
             unconfirmed = target if isinstance(target, ScopeUnconfirmed) else None
+            if unconfirmed is not None and unconfirmed.reason == 'unplaced' and recovery is None and not resend:
+                if not turn_trigger or turn_unavailable:
+                    return link  # Only the end of a turn can tell the worker.
+                return _handle_unplaced(link, worker, scope, turn_reply, finished_at, unconfirmed.attempt)
             named = False
             if unconfirmed is not None and recovery is None and turn_trigger and not probe_only and probe_folder is None:
                 found = _named_scope(link, worker, scope, turn_reply, finished_at)
@@ -4571,7 +4612,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     link['turn_mark'] = _call(turn_mark, _review_entry(worker, target.get('folder'),
                                                                        target.get('git_dir'))) or ''
                 if (target.get('dirty') is True and _is_full_hash(target.get('commit'))
-                        and not _uncommitted_told(link, target['commit'])
+                        and not _worker_told(link, 'uncommitted', target['commit'])
                         and (not before or before != link.get('turn_mark'))):
                     link['uncommitted'] = target['commit']  # B1281: the next tick tells the worker
                 return link
@@ -4807,7 +4848,7 @@ def _record_request(link, request):
                   'review_folder', 'review_git_dir',
                   'review_repo', 'review_commit', 'review_clean', 'empty_turn', 'after_findings', 'held_work',
                   'named_paused', 'working_since',
-                  'uncommitted', 'turn_mark', *BLOCKED_FIELDS, *SCOPE_RETRY_FIELDS):
+                  'uncommitted', 'unplaced', 'turn_mark', *BLOCKED_FIELDS, *SCOPE_RETRY_FIELDS):
         link.pop(field, None)
     link.update(request, seen_working=False, awaiting=True, reviewer_seen_working=False)
     link.pop('findings_open', None)  # B1267: this request carries the worker's answer to the findings
@@ -5131,10 +5172,11 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                     if current.get('reviewer_blocked') and updated.get('reviewer_blocked'):
                         _send_blocked_notice(updated, cap, snapshot, by_pane, fresh if fresh is not None else status,
                                              send, clear, delivery, request_send)
-                    if (pending := current.get('uncommitted')) and updated.get('uncommitted') == pending:
-                        _send_uncommitted_notice(updated, cap, snapshot, by_pane,
-                                                 fresh if fresh is not None else status,
-                                                 send, clear, delivery, request_send)
+                    for field in NO_REQUEST_TAILS:
+                        if (pending := current.get(field)) and updated.get(field) == pending:
+                            _send_no_request_notice(field, updated, cap, snapshot, by_pane,
+                                                    fresh if fresh is not None else status,
+                                                    send, clear, delivery, request_send)
                 if updated is not None and updated != current:
                     if not updated['seen_working']:
                         updated.pop('working_since', None)

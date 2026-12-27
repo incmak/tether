@@ -1065,10 +1065,14 @@ class Check(Base):
                 with self.subTest(verdict=verdict):
                     data, out = self.pre(command)
                     self.assertEqual(out, '')
-                    commit_gate.landed(data, now=1001)
                     row = self.rows()[-1]
                     self.assertEqual((row['event'], row['verdict'], row['reason']), ('check', verdict, reason))
-        self.assertFalse(commit_gate._session_path('s1').exists())
+                    # B978: the entry has no tree. It only looks for the call's commit in the worktrees.
+                    pending, = json.loads(commit_gate._session_path('s1').read_text())['pending'].values()
+                    self.assertNotIn('tree', pending)
+                    self.assertIn('scan', pending)
+                    commit_gate.landed(data, now=1001)
+                    self.assertNotIn('git_dir', self.rows()[-1])
 
     def test_command_git_config_can_select_a_different_hook(self):
         commit_gate.set_global('enforce')
@@ -1200,10 +1204,10 @@ class Check(Base):
                     commit_gate.landed(dict(data, hook_event_name='PostToolUse'), now=1001)
                 self.assertEqual(self.rows()[-1], {
                     'at': 1001, 'event': 'landed', 'id': data['tool_use_id'], 'session': 's1', 'project': PID,
-                    'landed': 'missing', 'count': 1,
+                    'landed': 'missing', 'count': 1, 'unplaced': True,  # B978: the worker is told
                 })
 
-    def test_no_result_when_the_folder_is_not_known(self):
+    def test_unknown_folder_logs_a_row_that_names_no_worktree(self):
         commit_gate.set_global('enforce')
         (self.repo / 'other').mkdir()
         for command in ('cd "$X" && git commit -m x', 'false || cd other; git commit -m Title'):
@@ -1211,9 +1215,11 @@ class Check(Base):
                 data, out = self.pre(command)
                 self.assertEqual(out, '')
                 commit_gate.landed(dict(data, hook_event_name='PostToolUse'), now=1001)
-                row = self.rows()[-1]
+                row, landed = self.rows()[-2:]
                 self.assertEqual((row['event'], row['verdict'], row['reason'], row['folder']),
                                  ('check', 'unknown', 'folder', None))
+                self.assertEqual((landed['landed'], landed['count'], landed['unplaced']), ('no-commit', 0, True))
+                self.assertNotIn('folder', landed)
 
     def test_cleanup_expires_only_zero_block_state(self):
         commit_gate.set_global('enforce')

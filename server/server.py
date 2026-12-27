@@ -588,11 +588,14 @@ def review_gate_records():
             tool = row.get('event') == 'landed'
             source = 'claude' if tool else row.get('source')
             session, folder, at = (row.get(field) for field in ('session', 'folder', 'at'))
+            unplaced = tool and row.get('unplaced') is True  # B978: it names no worktree
             if (source not in REVIEW_GATE_AGENTS or not isinstance(session, str) or not review_links.UUID.fullmatch(session)
-                    or not isinstance(folder, str) or not os.path.isabs(folder)
+                    or not unplaced and (not isinstance(folder, str) or not os.path.isabs(folder))
                     or type(at) not in (int, float) or type(at) is float and not math.isfinite(at) or at <= 0):
                 continue
-            if tool:
+            if unplaced:
+                pass
+            elif tool:
                 count, oid = row.get('count'), row.get('commit')
                 if (type(count) is not int or count < 1 or row.get('landed') not in ('verified', 'none', 'unknown', 'missing')
                         or '\0' in folder or not isinstance(oid, str) or not commit_gate.GIT_OID.fullmatch(oid)
@@ -771,6 +774,8 @@ def _review_target(entry):
             for record in rows:
                 if not record['at'] > threshold or gap and record['at'] < horizon:
                     break
+                if record.get('unplaced') is True:
+                    return review_links.ScopeUnconfirmed(record['cache_key'].hex(), reason='unplaced'), None
                 candidate = record['folder']
                 if record['kind'] == 'tool':
                     # commit_gate.landed() names the worktree only where the commit-msg hook wrote no row, so the

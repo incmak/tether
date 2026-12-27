@@ -598,9 +598,9 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         with patch.object(server.commit_gate, 'hook_writes_rows', return_value=None):
             row = self.tool_commit(f'git -C {shlex.quote(str(self.work))} commit --allow-empty -qm Unknown', 102)
         self.assertFalse({'folder', 'git_dir', 'commit'} & row.keys())
-        self.assertEqual(server.review_folder(self.entry), str(self.start))
+        self.assert_unconfirmed_target('unplaced')  # B978: not the start folder
 
-    def test_command_that_turns_its_folder_into_a_worktree_writes_no_binding(self):
+    def test_command_that_turns_its_folder_into_a_worktree_binds_the_new_worktree(self):
         # B688 review 1: PreToolUse saw the folder inside the main checkout; the commit landed in a new worktree.
         self.remove_commit_msg_hook()
         self.git('config', 'commit.gpgsign', 'false')
@@ -610,8 +610,112 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         inner.mkdir(parents=True)
         row = self.tool_commit(f'cd {shlex.quote(str(inner))} && git worktree add -q . -b feat && '
                                'git commit --allow-empty -qm Inner', 103)
-        self.assertFalse({'folder', 'git_dir', 'commit'} & row.keys())
-        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        # B978: the command holds the message, so the commit binds to the worktree that it landed in.
+        self.assertEqual(row['folder'], str(inner))
+        self.assertEqual(server.review_folder(self.entry), str(inner))
+
+    def unhooked(self):
+        self.remove_commit_msg_hook()
+        self.git('config', 'commit.gpgsign', 'false')
+        self.git('config', 'user.name', 'Test')
+        self.git('config', 'user.email', 'test@example.invalid')
+
+    def run_call(self, command, at, *, meanwhile=None, printed=True, **post):
+        """One Bash call of SESSION. `meanwhile` runs between its two hooks, as another process does."""
+        data = {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'session_id': SESSION, 'cwd': str(self.start),
+                'tool_use_id': f'tool-{at}', 'tool_input': {'command': command}}
+        with (patch.object(server.commit_gate, '_project', return_value=(None, True)),
+              own_time(server.commit_gate, time=lambda: at)):
+            self.assertEqual(server.commit_gate.hook(data), '')
+        if meanwhile:
+            meanwhile()
+        done = subprocess.run(['bash', '-c', command], cwd=self.start, capture_output=True, text=True)
+        output = done.stdout + done.stderr if printed else ''
+        event = ({'hook_event_name': 'PostToolUseFailure', 'error': f'Exit code {done.returncode}\n{output}'}
+                 if done.returncode else
+                 {'hook_event_name': 'PostToolUse', 'tool_response': {'stdout': output, 'stderr': '', **post}})
+        with own_time(server.commit_gate, time=lambda: at + 1):
+            self.assertEqual(server.commit_gate.hook({**data, **event}), '')
+        rows = [json.loads(line) for line in self.log.read_bytes().splitlines()]
+        return next((row for row in rows if row['event'] == 'landed' and row.get('id') == f'tool-{at}'), None)
+
+    def test_commit_in_a_folder_the_command_text_does_not_show_binds_its_worktree(self):
+        """B978: a subshell, a variable and a worktree that the same command adds. Quiet or not."""
+        self.unhooked()
+        work = shlex.quote(str(self.work))
+        shapes = (('(cd {} && git commit --allow-empty {} "Subshell")', self.work),
+                  ('W={}; cd "$W" && git commit --allow-empty {} "Variable"', self.work),
+                  ('git worktree add -q ../fresh{n} -b fresh{n} && cd ../fresh{n} && '
+                   'git commit --allow-empty {1} "Fresh"', self.start.parent / 'fresh{n}'))
+        at = 200
+        for number, option in enumerate(('-m', '-qm')):
+            for command, folder in shapes:
+                with self.subTest(command=command, option=option):
+                    at += 10
+                    folder = Path(str(folder).format(n=number))
+                    command = (command.format(work, option, n=number) if '{1}' in command
+                               else command.format(work, option))
+                    row = self.run_call(command, at)
+                    self.assertEqual((row['folder'], row['commit']),
+                                     (str(folder), self.git('rev-parse', 'HEAD', cwd=folder)))
+                    self.assertEqual(server.review_scope_of(self.entry)['folder'], str(folder))
+                    # Work in the start folder moves the target away again before the next shape.
+                    self.run_call('git commit --allow-empty -qm "Back"', at + 5)
+                    self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_commit_of_another_process_is_not_taken_as_this_call_s_commit(self):
+        """B978: the other commit lands between the two hooks of our call."""
+        self.unhooked()
+        self.git('commit', '-qm', 'Base', '--allow-empty', cwd=self.work)
+        work = shlex.quote(str(self.work))
+
+        def other():
+            self.git('commit', '-qm', 'Theirs', '--allow-empty', cwd=self.work)
+        for number, (command, unplaced) in enumerate((
+                # Git says that our call committed nothing.
+                (f'cd {work} && git commit -m "Ours"', None), (f'W={work}; cd "$W" && git commit -m "Ours"', None),
+                # Our call failed, and nothing says if its commit landed first.
+                (f'cd {work} && git commit -qm "Ours" --bad-option', True),
+                (f'W={work}; cd "$W" && git commit -qm "Ours" --bad-option', True),
+                # Our quiet call names no message, so neither commit is proven.
+                (f'W={work}; cd "$W" && git commit -q --allow-empty -F "$MESSAGE" || true', True))):
+            with self.subTest(command=command):
+                row = self.run_call(command, 200 + 10 * number, meanwhile=other) or {}
+                self.assertNotIn('folder', row)
+                self.assertEqual(row.get('unplaced'), unplaced)
+                target = server._review_target(self.entry)[0]
+                if unplaced:
+                    self.assertEqual(target.reason, 'unplaced')
+                else:
+                    self.assertEqual(target, str(self.start))
+        # When both land, ours decides.
+        fresh = self.start.parent / 'ours'
+        self.git('worktree', 'add', '-qb', 'ours', str(fresh))
+        row = self.run_call(f'W={shlex.quote(str(fresh))}; cd "$W" && git commit --allow-empty -qm "Ours"', 300,
+                            meanwhile=other)
+        self.assertEqual(row['folder'], str(fresh))
+
+    def test_call_that_can_have_committed_somewhere_else_is_unplaced(self):
+        self.unhooked()
+        elsewhere = self.start.parent / 'elsewhere'
+        self.git('init', '-q', str(elsewhere))
+        for config in (('user.name', 'Test'), ('user.email', 'test@example.invalid')):
+            self.git('config', *config, cwd=elsewhere)
+        row = self.run_call(f'W={shlex.quote(str(elsewhere))}; cd "$W" && git commit --allow-empty -qm "Ours"', 200)
+        self.assertIs(row['unplaced'], True)
+        self.assert_unconfirmed_target('unplaced')
+        # The worker names a commit: the log then holds its worktree.
+        found = {'commit': self.git('rev-parse', 'HEAD', cwd=self.work), 'folder': str(self.work),
+                 'git_dir': self.work_check['git_dir']}
+        server.commit_gate.place_commit(SESSION, found, now=210)
+        self.assertEqual(server.review_scope_of(self.entry)['folder'], str(self.work))
+        # A command that moved to the background can commit later.
+        row = self.run_call('git commit -qm "Later" || true', 220, printed=False, backgroundTaskId='b1')
+        self.assertIs(row['unplaced'], True)
+
+    def test_hooked_repository_writes_no_unplaced_row(self):
+        command = f'W={shlex.quote(str(self.work))}; cd "$W" && git commit -q --allow-empty -F /missing || true'
+        self.assertIsNone(self.run_call(command, 200))
 
     def test_newest_eligible_row_wins_across_both_hook_kinds(self):
         self.git('config', 'extensions.worktreeConfig', 'true')
