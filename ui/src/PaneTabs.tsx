@@ -253,13 +253,13 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       if (snapshot.strip === key && !tabIds.includes(snapshot.active)) closedTabPositions.delete(id)
     }
     // Reveal the shown tab, or its pill if its stack is closed. Move the strip only as far as needed.
-    const reveal = () => {
-      const target = box.querySelector<HTMLElement>('[aria-selected="true"]') ?? box.querySelector<HTMLElement>('.stack-pill[data-shows-chat]')
-      const cell = target?.closest<HTMLElement>('.workspace-tab-cell, .workspace-stack-pill') ?? target
-      if (cell) {
-        const left = cell.getBoundingClientRect().left - box.getBoundingClientRect().left + box.scrollLeft
-        box.scrollLeft = revealLeft(box.scrollLeft, box.clientWidth, box.scrollWidth, left, cell.offsetWidth)
-      }
+    const cellOf = (control: HTMLElement) => control.closest<HTMLElement>('.workspace-tab-cell, .workspace-stack-pill') ?? control
+    const shown = () => box.querySelector<HTMLElement>('[aria-selected="true"]') ?? box.querySelector<HTMLElement>('.stack-pill[data-shows-chat]')
+    const reveal = (control = shown()) => {
+      if (!control) return
+      const cell = cellOf(control)
+      const left = cell.getBoundingClientRect().left - box.getBoundingClientRect().left + box.scrollLeft
+      box.scrollLeft = revealLeft(box.scrollLeft, box.clientWidth, box.scrollWidth, left, cell.offsetWidth)
     }
     reveal()
     if (active) restoreTabFocus(box, pane.id)
@@ -270,7 +270,14 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       for (const close of box.querySelectorAll<HTMLElement>('.tab-close')) tabs.set(`×${close.dataset.closeFor}`, positionOf(close))
       positions.current = { strip: key, active: pane.id, scroll: box.scrollLeft, tabs, pill: tabs.get(pane.id) }
     }
-    const save = () => { scrollByStrip.set(key, box.scrollLeft); capture() }
+    const inView = (control: HTMLElement) => {
+      const view = box.getBoundingClientRect(), cell = cellOf(control).getBoundingClientRect()
+      return cell.left >= view.left - 1 && cell.right <= view.right + 1
+    }
+    // The tabs and pills that were fully in view after the last scroll or layout.
+    let seen = new Set<HTMLElement>()
+    const noteView = () => { seen = new Set([...box.querySelectorAll<HTMLElement>('[role="tab"], .stack-pill')].filter(inView)) }
+    const save = () => { scrollByStrip.set(key, box.scrollLeft); capture(); noteView() }
     const place = () => { if (swipeScroll.get(box) === undefined) movePill(box, null, 0) }
     place()
     const animations: Animation[] = []
@@ -299,19 +306,26 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       box.querySelector<HTMLElement>('[aria-selected="true"]')?.focus({ preventScroll: true })
     }
     scrollByStrip.set(key, box.scrollLeft)
+    noteView()
     // Resizing can temporarily give the strip its own row. Reveal after the header and strip settle.
     let width = box.clientWidth
-    let scrollWidth = box.scrollWidth
     let headerWidth = header?.getBoundingClientRect().width
     const observer = new ResizeObserver(() => {
       fitTools()
       updateCloseButtons()
       const nextHeaderWidth = header?.getBoundingClientRect().width
-      if ((box.clientWidth !== width || box.scrollWidth !== scrollWidth || nextHeaderWidth !== headerWidth) && swipeScroll.get(box) === undefined) {
-        width = box.clientWidth
-        scrollWidth = box.scrollWidth
-        headerWidth = nextHeaderWidth
-        reveal()
+      if (swipeScroll.get(box) === undefined) {
+        if (box.clientWidth !== width || nextHeaderWidth !== headerWidth) {
+          width = box.clientWidth
+          headerWidth = nextHeaderWidth
+          reveal()
+        } else {
+          // Only the tabs changed size. Keep the place that the user scrolled to, and do not let the focused or
+          // selected tab slip out of view.
+          const kept = [document.activeElement as HTMLElement | null, shown()].find(control => control && seen.has(control))
+          if (kept && !inView(kept)) reveal(kept)
+        }
+        noteView()
       }
       place()
     })
