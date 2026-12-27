@@ -144,6 +144,7 @@ APPROVAL_FIELDS = ('approved_commit', 'approved_at', 'approved_folder', 'approve
 _lock = threading.Lock()
 _last_sent = {}
 _last_quiet_probe = {}  # cap key -> (notice time, transcript version) that _step_quiet_lost already checked
+_last_turn_probe = {}  # link id -> (turn_at, transcript version) that _missed_turn already checked
 _last_defer_probe = {}
 _feedback_in_flight = {}
 # Fields that a saved resend intent can restore on the link.
@@ -243,13 +244,13 @@ def _sanitize(row):
          lambda value: (type(value) is int or type(value) is float and math.isfinite(value)) and value >= 0),
         (('unreadable', 'pending_reset', 'pending_adoption', 'seen_working', 'upgrade_alerted',
           'upgrade_alert_deferred', 'stale_unreadable', 'grant_pending', 'request_unchanged', 'held', 'held_work',
-          'source', 'initial_turn', 'findings_open', 'after_findings'),
+          'source', 'initial_turn', 'findings_open', 'after_findings', 'turn_polled'),
          lambda value: type(value) is bool),
         (('name', 'escalate', 'cap_reset', 'scope_attempt', 'scope_reset', 'scope_recovery_sent', 'grant_delivery_error',
           'turn_mark', 'unplaced', 'unplaced_sent'),
          lambda value: isinstance(value, str)),
         (('done_base', 'uncommitted', 'uncommitted_sent'), _is_full_hash),
-        (('scope_retry_seen', 'working_since'), _is_time),
+        (('scope_retry_seen', 'working_since', 'turn_at'), _is_time),
     ):
         for field in fields:
             if field in row and not check(row[field]):
@@ -930,8 +931,9 @@ def add(*, worker, reviewer, reviewer_thread, name, agent, seen_working=False, w
     """source: the reviewer is the work tab that opened the worker (New task with Review on, --review-it).
     done_base: the commit the worker starts from (B1267). Its first done turn asks only for a newer commit. A link to a
     tab that already worked (agent_tab_cli link, --reviews-me) has none on purpose: it asks for the current commit."""
-    link = dict(worker=worker, reviewer=reviewer, reviewer_thread=reviewer_thread,
-                name=name, agent=agent, created=time.time(), seen_working=seen_working, worker_thread=worker_thread)
+    now = time.time()
+    link = dict(worker=worker, reviewer=reviewer, reviewer_thread=reviewer_thread, name=name, agent=agent,
+                created=now, turn_at=now, seen_working=seen_working, worker_thread=worker_thread)
     if source:
         link['source'] = True
         if not seen_working:
@@ -3007,6 +3009,36 @@ def _turn_folder(link, worker):
     return _review_entry(worker, None)
 
 
+def _missed_turn(link, cap, worker, turn_source, turn_reads, key):
+    """B1896: whether the transcript shows a finished turn that no poll saw Working. The caller then takes this poll as
+    the one that saw it, so the next poll judges the turn by the normal rules. 'turn_at' is the finish of the last turn
+    accounted for. A link from before B1896 has none: its first read only sets it. An agent whose transcript has no
+    finish times (Antigravity) is not covered. A readable turn goes to 'turn_reads', so this poll reads it once."""
+    version = _transcript_version(worker) if turn_source is not None else None
+    known = link.get('turn_at')
+    probe = known, version
+    if (version is None or known is not None and version[3] <= known * 1e9
+            or _last_turn_probe.get(_link_id(link)) == probe):
+        return False
+    if turn_reads.get(key) is None:
+        read = turn_source(worker)
+        turn_reads[key] = read if isinstance(read, tuple) else (read, None, None)
+    finished = turn_reads[key][2]
+    if not _is_time(finished) or known is not None and finished <= known:
+        _last_turn_probe[_link_id(link)] = probe
+        return False
+    link['turn_at'] = finished
+    # 'initial_turn' already judges the first turn at an Idle poll.
+    if link.pop('turn_polled', False) or known is None or link.get('initial_turn'):
+        return False
+    feedback = cap.get('feedback_turn')
+    if feedback is not None and ['review-grant', feedback['sent_at']] in cap.get('review_prompts', ()):
+        return False  # A grant judges an idle worker's turn by its start: a turn from before the grant is not its work.
+    # A wake can follow before the next poll. The turn's finish then still belongs to this Working period.
+    link.setdefault('working_since', finished)
+    return True
+
+
 def _mark_before_turn(link, worker, status, turn_mark):
     """Read the folder once while the worker is idle, so that edits in the first seconds of a turn count (B1281)."""
     if (turn_mark is None or 'turn_mark' in link or link['seen_working'] or worker is None
@@ -3848,6 +3880,15 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         return link
     state = status(worker)['state']
     if state == 'Working':
+        link['turn_polled'] = True
+    turn_error = None
+    if state == 'Idle':
+        try:
+            if _missed_turn(link, cap, worker, turn_source, turn_reads, key):
+                state = 'Working'
+        except injected_prompts.ReceiptsUnreadable as error:
+            turn_error = error  # stops this step only if a rule below needs the turn
+    if state == 'Working':
         if link.pop('uncommitted', None):
             link['turn_mark'] = ''  # not told yet, so the end of this turn tells, also when it changes nothing
         link.pop('unplaced', None)  # the end of this turn reads the gate log again
@@ -3885,6 +3926,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     if read_turn and key not in turn_reads:
         turn_reads[key] = None
         try:
+            if turn_error is not None:
+                raise turn_error
             read = turn_source(worker) if turn_source is not None else (None if between_ticks else 'user')
         except injected_prompts.ReceiptsUnreadable:
             # A state probe can still run. Leave the cap's turn markers for the next readable tick.

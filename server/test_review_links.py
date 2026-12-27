@@ -153,6 +153,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.enterContext(patch.object(review_links, '_last_sent', {}))
         self.enterContext(patch.object(review_links, '_last_defer_probe', {}))
         self.enterContext(patch.object(review_links, '_last_quiet_probe', {}))
+        self.enterContext(patch.object(review_links, '_last_turn_probe', {}))
         self.enterContext(patch.object(review_links, '_feedback_in_flight', {}))
         # B368: the repository of each review folder. Fixture folders are not real checkouts.
         self.repos = {}
@@ -2080,7 +2081,7 @@ class ReviewLinksTests(unittest.TestCase):
     def test_store_fields_atomic_replace_and_bound(self):
         link, cap = self.rows()
         self.assertEqual(set(link), {'worker', 'reviewer', 'reviewer_thread', 'name', 'agent',
-                                     'created', 'seen_working', 'worker_thread'})
+                                     'created', 'seen_working', 'turn_at', 'worker_thread'})
         self.assertIn('cap_reset', cap)
         self.assertFalse(link['seen_working'])
         self.assertIsNone(link['worker_thread'])
@@ -9754,6 +9755,94 @@ class ReviewLinksTests(unittest.TestCase):
                 request, = self.requests()
                 self.assertIn(f'Commit under review: {self.NEXT}', request)
                 self.assertEqual(len(self.notices()), 1)
+
+    def unseen_turn(self, reply, commit, *, prompt='Work on it.', scope=None, passes=4):
+        """B1896: a whole turn between two polls. No poll sees the worker Working; only its transcript shows the turn."""
+        self.turn_source = server.review_turn_source
+        self.turn_reply = server.review_worker_reply
+        self.wake_open = server.review_wake_open
+        self.bind(commit)
+        if scope is not None:
+            self.scope = scope
+        stamp = datetime.now(timezone.utc).isoformat()
+        if self.worker['agent'] == 'claude':
+            records = [claude('user', prompt), claude_final(reply), CLAUDE_DONE]
+        else:
+            records = [{'type': 'event_msg', 'payload': {'type': 'task_started'}}, codex('user', prompt),
+                       codex('assistant', reply, phase='final_answer'),
+                       {'type': 'event_msg', 'payload': {'type': 'task_complete'}}]
+        write_records(Path(self.worker['transcript']), [dict(record, timestamp=stamp) for record in records], 'a')
+        self.reply.return_value = reply
+        for _ in range(passes):
+            self.observe(**{'%13': 'Idle'})
+
+    def test_commit_in_a_turn_between_two_polls_asks_once(self):
+        rows = self.file.read_bytes()
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                Path(self.worker['transcript']).write_text('')
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.worker['agent'] = agent
+                self.observe()
+                self.unseen_turn('Committed.\n\nNeeds you: no', self.HASH)
+                request, = self.requests()
+                self.assertIn(f'Commit under review: {self.HASH}', request)
+                # The findings' own turn can be as short.
+                self.finish_review(FINDINGS)
+                self.unseen_turn('Fixed.\n\nNeeds you: no', self.NEXT)
+                self.assertEqual(len(self.requests()), 2)
+                self.assertIn(f'Commit under review: {self.NEXT}', self.requests()[1])
+
+    def test_unplaced_commit_in_a_turn_between_two_polls_tells_the_worker_once(self):
+        self.worker['agent'] = 'claude'
+
+        def unplaced(entry):
+            return review_links.ScopeUnconfirmed('gate row', reason='unplaced')
+        self.observe()
+        self.unseen_turn('Committed.\n\nNeeds you: no', self.NEXT, scope=unplaced)
+        notice, = self.notices()
+        self.assertIn('could not tell which commit', notice)
+        # The reply to the notice can be as short. It names no commit.
+        self.unseen_turn('Nothing to review.\n\nNeeds you: no', self.NEXT, prompt=notice, scope=unplaced)
+        self.assertEqual((len(self.notices()), self.requests()), (1, []))
+
+    def test_turn_between_two_polls_without_new_work_asks_nothing(self):
+        self.worker['agent'] = 'claude'
+        self.observe()
+        self.unseen_turn('Committed.\n\nNeeds you: no', self.HASH)
+        self.finish_review(FINDINGS)
+        self.send.reset_mock()
+        self.unseen_turn('Which one?\n\nNeeds you: yes', self.NEXT)
+        self.assertEqual(self.requests(), [])
+        with patch.object(review_links, 'prompt_source', return_value='watch'):
+            self.unseen_turn('Nothing new.\n\nNeeds you: no', self.NEXT)
+        self.assertEqual(self.requests(), [])
+        self.unseen_turn('Done.\n\nNeeds you: no', self.NEXT)
+        self.assertEqual(len(self.requests()), 1)
+        self.finish_review(f'APPROVED {self.NEXT}')
+        self.unseen_turn('Pushed.\n\nNeeds you: no', self.NEXT)
+        self.assertEqual(len(self.requests()), 1)
+
+    def test_a_poll_that_saw_the_turn_or_an_old_link_is_not_judged_twice(self):
+        self.worker['agent'] = 'claude'
+        # A link from before B1896 has no baseline. The turn that its transcript ends with is not new.
+        rows = self.rows()
+        rows[0].pop('turn_at', None)
+        self.file.write_text(json.dumps(rows))
+        self.unseen_turn('Committed.\n\nNeeds you: no', self.HASH)
+        self.assertEqual(self.requests(), [])
+        self.observe(**{'%13': 'Working'})
+        self.unseen_turn('Which one?\n\nNeeds you: yes', self.NEXT)
+        self.assertEqual(self.requests(), [])
+        self.assertFalse(self.links()[0]['seen_working'])
+        # An idle worker with an unchanged transcript costs no read and no store write.
+        stored = self.file.stat().st_mtime_ns
+        self.turn_source = Mock(wraps=server.review_turn_source)
+        self.observe()
+        self.observe()
+        self.turn_source.assert_not_called()
+        self.assertEqual(self.file.stat().st_mtime_ns, stored)
 
     def test_unplaced_commit_from_a_hold_is_judged_once_after_resume(self):
         self.assertTrue(review_links.hold('%13', '%12'))
