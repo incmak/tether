@@ -890,6 +890,21 @@ esac''')
         self.commit('-m', 'checked', '-m', STAMP)
         self.assertEqual([row['verdict'] for row in self.rows()], ['pass'])
 
+    def test_install_gives_git_more_time_than_a_gate_call(self):
+        limits = []
+        run = subprocess.run
+
+        def slow_host(argv, **options):
+            if argv[0] == 'git':
+                limits.append(options['timeout'])
+                if options['timeout'] <= 0.5:  # what a busy host does to a gate call
+                    raise subprocess.TimeoutExpired(argv, options['timeout'])
+            return run(argv, **options)
+
+        with mock.patch.object(commit_gate.subprocess, 'run', slow_host):
+            self.assertIn('Installed', self.install())
+        self.assertEqual(len(limits), 3)
+
     def test_install_leaves_an_identical_wrapper_on_the_same_inode(self):
         self.install()
         before = self.hook.stat()

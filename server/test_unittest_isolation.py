@@ -75,6 +75,7 @@ class UnittestIsolationTest(unittest.TestCase):
     def test_an_unmocked_tmux_call_cannot_reach_the_user_tmux_server(self):
         # B1752: a test without its stub tmux ran window_size.py uninstall on the user's server.
         self.assertNotIn('TMUX', os.environ)
+        self.assertNotIn('TMUX_PANE', os.environ)
         sockets = Path(os.environ['TMUX_TMPDIR'])
         self.assertTrue(sockets.is_relative_to(Path(unittest_environment._store.name)))
 

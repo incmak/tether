@@ -91,6 +91,8 @@ DAYS = 7
 LOG_BYTES = 2_000_000  # the log moves to commit-gate.log.1 above this size
 LOCK_SECONDS = 0.3
 HOOK_LOCK_SECONDS = 5
+INSTALL_GIT_SECONDS = 10  # for all Git calls of one hook install
+REVIEW_GIT_SECONDS = 5  # for one identity read of a review scope, as review_scope.TIMEOUT for the reads beside it (B1800)
 CLI_SECONDS = 5  # Fail open if the commit-msg CLI is stuck.
 PS_SECONDS = 0.5  # macOS: for all ps calls of one parent walk, and for the one that reads Git's start
 PENDING_SECONDS = 3600  # a commit command that has not ended after this long gets no result
@@ -1187,9 +1189,9 @@ def _head(folder):
     return '' if inside is not None and inside.returncode == 0 else None
 
 
-def _tree(folder):
+def _tree(folder, deadline=None):
     """The worktree root, or None when git cannot tell."""
-    shown = _git(folder, 'rev-parse', '--show-toplevel', text=False)
+    shown = _git(folder, 'rev-parse', '--show-toplevel', text=False, deadline=deadline)
     if shown is None or shown.returncode != 0:
         return None
     root = os.fsdecode(shown.stdout).removesuffix('\n')
@@ -1200,7 +1202,8 @@ def live_checkout(folder):
     """(top-level folder, Git directory key) of the checkout Git resolves from folder, both from one Git call, or None
     when Git cannot tell. The key is None when that Git directory cannot be read after the call. A path with a newline,
     or a Git without --path-format (it prints the option back), gives None."""
-    shown = _git(folder, 'rev-parse', '--path-format=absolute', '--show-toplevel', '--absolute-git-dir', text=False)
+    shown = _git(folder, 'rev-parse', '--path-format=absolute', '--show-toplevel', '--absolute-git-dir', text=False,
+                 deadline=time.monotonic() + REVIEW_GIT_SECONDS)
     if shown is None or shown.returncode != 0:
         return None
     lines = os.fsdecode(shown.stdout).removesuffix('\n').split('\n')
@@ -1237,9 +1240,9 @@ def git_dir_key(identity):
     return path, dev, ino
 
 
-def live_git_dir_key(folder, *, deadline=None):
-    """Return the (path, dev, ino) of the Git directory Git resolves from folder, or None."""
-    path = _git_path(folder, '--absolute-git-dir', deadline=deadline)
+def live_git_dir_key(folder):
+    """Return the (path, dev, ino) of the Git directory Git resolves from folder, or None. Only reviews use it."""
+    path = _git_path(folder, '--absolute-git-dir', deadline=time.monotonic() + REVIEW_GIT_SECONDS)
     return git_dir_key(_git_dir_identity(path)) if path is not None else None
 
 
@@ -2793,11 +2796,13 @@ def install_hook(repo, uninstall=False, gate=None, python=None, *, deadline=10):
     """Install the hooks in Git's metadata or an external hooks directory."""
     if type(deadline) is not int or deadline <= 0:
         raise ValueError('Hook deadline must be a positive number of seconds.')
-    tree = _tree(repo)
+    # Nobody waits on a hook here, so a busy host gets more than the 0.5 s of a gate call (B1877).
+    git_deadline = time.monotonic() + INSTALL_GIT_SECONDS
+    tree = _tree(repo, git_deadline)
     if tree is None:
         raise GateError(400, 'Choose a Git work tree.')
-    hooks = _git_path(tree, '--git-path', 'hooks')
-    common = _git_path(tree, '--git-common-dir')
+    hooks = _git_path(tree, '--git-path', 'hooks', deadline=git_deadline)
+    common = _git_path(tree, '--git-common-dir', deadline=git_deadline)
     if hooks is None or common is None:
         raise GateError(400, 'Git could not find the hooks directory.')
     hooks = hooks.resolve()
