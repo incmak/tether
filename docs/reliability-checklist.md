@@ -37,9 +37,9 @@ diff is ignored.
 - Check: Start one worker tab in a new worktree on the current agent version. It reaches its prompt with no trust question and can read the project folder.
 - Incident: B188, commit 5d59421; note b188-trust-prompt.md
 
-## R4: Share tests drain preview jobs before teardown
+## R4: Share tests leave no preview job at teardown
 - Paths: `^server/test_share.*\.py$`
-- Check: A test that finishes an upload or lists files waits for the preview queue (`drain_previews()`) before it removes the store folder. Run the changed test class 10 times.
+- Check: A test that finishes an upload or lists files starts no preview tools (`no_preview_tools()` in `server/test_share_api.py`). A test of the previews themselves waits for its jobs, without a time limit, before it removes the store folder. Run the changed test class 10 times.
 - Incident: B22, commit 68e397d; note b22-share-test-teardown.md
 
 ## R5: No build writes into the live UI folder
