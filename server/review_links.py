@@ -9,6 +9,10 @@ B1267: a work turn asks the reviewer only when the worker reports the work done:
 findings ('findings_open'), with no uncommitted changes. Resends, scope recovery, deferral probes and resume keep their
 own triggers.
 
+B1280: a DEFERRED reply to a request that followed open findings gives them no verdict, so they stay open. The deferral
+wait still holds at the same work: most of these turns only say that the fix is not ready. A done reply that starts with
+DISPUTED ends the wait at the same clean commit. The deferral limit still counts each DEFERRED.
+
 B1281: a done turn that leaves uncommitted changes sends no request, so the worker gets one notice that says why, once
 for each commit ('uncommitted_sent'). A turn that left the work as it was gets none: 'turn_mark' is the state of the
 work folder, read while the worker is idle, before the turn can edit. Without that reading the notice goes out. The
@@ -105,6 +109,7 @@ SCOPE_UNCONFIRMED = ScopeUnconfirmed()  # an unconfirmed scope with no known att
 SCOPE_UNREADABLE = ScopeUnconfirmed()  # Git could not establish whether held work changed
 NAMED = re.compile(r'APPROVED[\s:,.(`*\u2013\u2014-]*(?:for\s+)?(?:commit\s+)?[`*]*([0-9a-f]{7,64})\b', re.I)
 DEFERRED = re.compile(r'DEFERRED\b')
+DISPUTED = re.compile(r'[\s*`]*DISPUTED\b')
 MENTIONED_COMMIT = re.compile(r'\bcommit\s+[`*]*([0-9a-f]{7,64})\b', re.I)
 FULL = re.compile(r'[0-9a-f]{40}|[0-9a-f]{64}')  # a short hash can match two commits; only a full one names a commit
 FULL_IN_REPLY = re.compile(r'\b[0-9a-f]{40}\b')
@@ -140,7 +145,7 @@ _feedback_in_flight = {}
 # Fields that a saved resend intent can restore on the link.
 REQUEST_FIELDS = ('request_id', 'request_unchanged', 'request_scope', 'review_commit', 'review_clean',
                   'review_folder', 'review_git_dir', 'review_repo', 'reviewer_before', 'reviewer_busy_send', 'work_mark',
-                  'empty_turn', 'last_review_request', 'scope_recovery_sent', 'stall_resent')
+                  'empty_turn', 'last_review_request', 'scope_recovery_sent', 'stall_resent', 'after_findings')
 
 
 def _has_worker(row):
@@ -234,7 +239,7 @@ def _sanitize(row):
          lambda value: (type(value) is int or type(value) is float and math.isfinite(value)) and value >= 0),
         (('unreadable', 'pending_reset', 'pending_adoption', 'seen_working', 'upgrade_alerted',
           'upgrade_alert_deferred', 'stale_unreadable', 'grant_pending', 'request_unchanged', 'held', 'held_work',
-          'source', 'initial_turn', 'findings_open'),
+          'source', 'initial_turn', 'findings_open', 'after_findings'),
          lambda value: type(value) is bool),
         (('name', 'escalate', 'cap_reset', 'scope_attempt', 'scope_reset', 'scope_recovery_sent', 'grant_delivery_error',
           'turn_mark'),
@@ -3129,6 +3134,8 @@ def _parent_options(worker):
             f'To hand it to Mak: python3 {cli} escalate --pane {worker}.')
 
 
+DISPUTE_RULE = ('Its findings are still open. To dispute them without a new commit, start your final reply with DISPUTED '
+                'and give your reasons: Tether then asks the reviewer again. ')
 DEFERRAL_END = 'Continue the work your instructions give. If nothing is left to do before that, stop and wait.'
 FEEDBACK = (
     (re.compile(r'^\[Tether review\] Feedback from the reviewer tab \(%[0-9]+\):\n\n'),
@@ -4250,7 +4257,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         again = ('when the commit or the files change' if wait == 'change' else 'after the next commit')
                         text = (f"[Tether review] The reviewer tab ({link['reviewer']}) deferred this review:\n\n"
                                 f'{_bounded_reply(reply, reviewer)}\n\nNo review round was counted. '
-                                f'Tether asks the reviewer again {again}. {DEFERRAL_END}')
+                                f'Tether asks the reviewer again {again}. '
+                                f"{DISPUTE_RULE if link.get('after_findings') else ''}{DEFERRAL_END}")
                         requested = link.get('request_scope')
                         if not _send_worker(link, cap, snapshot, worker, text, state, send, clear,
                                             entries, delivery, blocking=True):
@@ -4260,6 +4268,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         if requested is not None:
                             link['deferred'] = dict(requested, wait=wait)
                         link.pop('empty_turn', None)
+                    if link.pop('after_findings', None):
+                        link['findings_open'] = True  # B1280: a deferral gives the findings no verdict
                     link['awaiting'] = False
                 else:
                     if _at_cap(cap):
@@ -4542,7 +4552,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             if probe_folder and target is not None and (not target['commit'] or target.get('folder') != probe_folder):
                 target = None
             if (recovery is None and not resend and deferred
-                    and _same_scope(deferred, target, commit_only=deferred['wait'] == 'commit')):
+                    and _same_scope(deferred, target, commit_only=deferred['wait'] == 'commit')
+                    and not (done_turn and _disputes(link, worker, target, turn_reply, last_reply))):
                 for key in SCOPE_RETRY_FIELDS:
                     link.pop(key, None)
                 if not turn_unavailable:
@@ -4670,18 +4681,24 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                          and type(target.get('dirty')) is bool
                          and _same_scope(link.get('request_scope'), target))
             unchanged_note = 'No file and no commit changed since your last review request. ' if unchanged else ''
-            answer = unchanged and link.get('findings_open') is True
+            after_findings = link.get('findings_open') is True or bool(resend) and link.get('after_findings') is True
+            answer = unchanged and after_findings
             if worker_reply is not None and _call(level, worker) == 5:
                 prior = cap.get('auto_findings', {}).get(link.get('reviewer_thread'))
                 binding += review_progress.terms(prior.get('open', ()) if isinstance(prior, dict) else ())
             notes = (f'Tether resends this request: it could not read your reply to review id {resend}. '
                      'Review the work again and reply in full. ' if resend
                      else unchanged_note + (ANSWER_RULE if answer else DEFERRAL_RULE))
+            quoted = last_reply(worker)
+            # The reviewer judges the reasons in an answer to its findings, so it gets the whole answer.
+            quoted = _bounded_reply(quoted, worker) if after_findings else quoted[:1500]
             text = (f"[Tether review] The {agent} tab “{link['name']}” ({link['worker']}) finished a turn. "
                     f'{INTRO} Review id: {request_id}. {binding}{notes}'
-                    f"Its last reply:\n\n{last_reply(worker)[:1500]}\n\nTranscript: {worker.get('transcript', '')}")
+                    f"Its last reply:\n\n{quoted}\n\nTranscript: {worker.get('transcript', '')}")
             request = dict(request_id=request_id, request_unchanged=unchanged, work_mark=mark,
                            reviewer_before=_digest(last_reply(reviewer)))
+            if after_findings:
+                request['after_findings'] = True
             if empty:
                 request['empty_turn'] = True
             if reviewer_state == 'Working':
@@ -4771,6 +4788,14 @@ def _done_scope(link, target):
                                                 or target.get('commit') != link.get('done_base'))
 
 
+def _disputes(link, worker, target, turn_reply, last_reply):
+    """B1280: whether this done turn disputes findings that a deferral left open, at a clean commit."""
+    if link.get('findings_open') is not True or target is None or target.get('dirty') is not False:
+        return False
+    reply = _call(turn_reply if turn_reply is not None else last_reply, worker)
+    return isinstance(reply, str) and DISPUTED.match(reply) is not None
+
+
 def _record_request(link, request):
     _clear_stall(link)
     _clear_resend(link)
@@ -4780,7 +4805,8 @@ def _record_request(link, request):
                   'send_reply', 'stale_commit', 'stale_delivered', 'stale_unreadable', 'confirm_commit',
                   'follow_up_folder', 'follow_up_git_dir',
                   'review_folder', 'review_git_dir',
-                  'review_repo', 'review_commit', 'review_clean', 'empty_turn', 'held_work', 'named_paused', 'working_since',
+                  'review_repo', 'review_commit', 'review_clean', 'empty_turn', 'after_findings', 'held_work',
+                  'named_paused', 'working_since',
                   'uncommitted', 'turn_mark', *BLOCKED_FIELDS, *SCOPE_RETRY_FIELDS):
         link.pop(field, None)
     link.update(request, seen_working=False, awaiting=True, reviewer_seen_working=False)

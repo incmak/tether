@@ -10001,6 +10001,86 @@ class ReviewLinksTests(unittest.TestCase):
                 self.finished_turn('Approved. Nothing left.\n\nNeeds you: no', self.HASH)
                 self.assertEqual(len(self.requests()), 2)
 
+    def test_second_dispute_after_a_deferred_answer_asks_again_at_the_same_commit(self):
+        """B1280: DEFERRED gives the findings no verdict. They stay open, and a disputed reply asks again."""
+        rows = self.file.read_bytes()
+        dispute = 'DISPUTED: finding 1 is wrong, the finally block releases the lock.\n\nNeeds you: no'
+        for agent in ('claude', 'codex', 'antigravity'):
+            with self.subTest(agent=agent):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.worker['agent'] = agent
+                self.finished_turn('Committed the work.\n\nNeeds you: no', self.HASH)
+                self.finish_review('DEFERRED: not ready.')  # no findings yet, so there is nothing to dispute
+                self.assertNotIn('DISPUTED', self.send.call_args.args[1])
+                self.finished_turn(dispute, self.HASH)
+                self.assertEqual(len(self.requests()), 1)
+                self.finished_turn('Committed more.\n\nNeeds you: no', self.NEXT)
+                self.finish_review(FINDINGS)
+                self.finished_turn('Finding 1 is wrong.\n\nNeeds you: no', self.NEXT)
+                self.assertEqual(len(self.requests()), 3)
+                self.finish_review('DEFERRED: the fix is not ready.')
+                notice = self.send.call_args.args[1]
+                self.assertIn('start your final reply with DISPUTED', notice)
+                self.assertTrue(notice.endswith(DEFERRAL_END))
+                self.assertTrue(self.links()[0]['findings_open'])
+                self.finished_turn('The fix waits for a test run.\n\nNeeds you: no', self.NEXT)  # no dispute
+                self.finished_turn(dispute.replace('no', 'yes'), self.NEXT)  # waits for Mak
+                self.assertEqual(len(self.requests()), 3)
+                self.finished_turn(dispute, self.NEXT)
+                self.assertEqual(len(self.requests()), 4)
+                self.assertIn(review_links.ANSWER_RULE, self.requests()[3])
+                self.assertIn('DISPUTED: finding 1 is wrong', self.requests()[3])
+                self.finish_review(f'APPROVED {self.NEXT}')
+                link, = self.links()
+                self.assertEqual(link['approved_commit'], self.NEXT)
+                self.assertNotIn('findings_open', link)
+
+    def test_dispute_after_a_deferred_partial_fix_needs_a_clean_commit(self):
+        self.finished_turn('Committed the work.\n\nNeeds you: no', self.HASH)
+        self.finish_review(FINDINGS)
+        self.finished_turn('Committed half of the fix.\n\nNeeds you: no', self.NEXT)
+        self.finish_review('DEFERRED: half of the fix is missing.')
+        self.assertEqual(self.links()[0]['deferred']['wait'], 'commit')
+        dispute = '**DISPUTED**: the other half is not needed.\n\nNeeds you: no'
+        self.finished_turn(dispute, self.NEXT, dirty=True)
+        self.assertEqual(len(self.requests()), 2)
+        self.finished_turn(dispute, self.NEXT)
+        self.assertEqual(len(self.requests()), 3)
+        self.assertIn(f'Commit under review: {self.NEXT}', self.requests()[2])
+
+    def test_resent_answer_keeps_the_findings_open_after_a_deferral(self):
+        self.finished_turn('Committed the work.\n\nNeeds you: no', self.HASH)
+        self.finish_review(FINDINGS)
+        self.finished_turn('Finding 1 is wrong.\n\nNeeds you: no', self.HASH)
+        rows = self.rows()
+        link = next(row for row in rows if row.get('reviewer') == '%12')
+        review_links._queue_resend(link, link['request_id'], automatic=True)
+        link['awaiting'] = False
+        self.file.write_text(json.dumps(rows))
+        self.observe()
+        self.assertIn('Tether resends this request', self.requests()[-1])
+        self.finish_review('DEFERRED: not ready.')
+        self.assertTrue(self.links()[0]['findings_open'])
+
+    def test_disputes_that_are_always_deferred_reach_the_round_limit(self):
+        self.finished_turn('Committed the work.\n\nNeeds you: no', self.HASH)
+        self.finish_review(FINDINGS)
+        for count in range(review_links.MAX_ROUNDS + 1):
+            self.assertEqual(self.links()[0]['rounds'], 1)
+            self.finished_turn('DISPUTED: the finding is wrong.\n\nNeeds you: no', self.HASH)
+            self.assertEqual(len(self.requests()), count + 2)
+            self.finish_review('DEFERRED: no verdict.')
+        self.assertEqual(self.links()[0]['rounds'], 2)
+
+    def test_answer_to_findings_is_quoted_past_1500_characters(self):
+        self.finished_turn('w' * 2000 + '\n\nNeeds you: no', self.HASH)
+        self.assertNotIn('w' * 1501, self.requests()[0])
+        self.finish_review(FINDINGS)
+        self.finished_turn('w' * 13000 + '\n\nNeeds you: no', self.HASH)
+        self.assertIn('w' * 12000 + '\n\n[Cut at 12000 characters. Full reply: ' + self.worker['transcript'],
+                      self.requests()[1])
+
     def test_findings_fix_and_commit_send_one_request_per_reported_commit(self):
         rows = self.file.read_bytes()
         for agent in ('claude', 'codex'):
@@ -10031,7 +10111,8 @@ class ReviewLinksTests(unittest.TestCase):
         self.finish_review('DEFERRED: the work is still in progress.')
         self.send.assert_called_with(self.worker, '[Tether review] The reviewer tab (%12) deferred this review:\n\n'
                                      'DEFERRED: the work is still in progress.\n\nNo review round was counted. '
-                                     f'Tether asks the reviewer again after the next commit. {DEFERRAL_END}', 'Idle')
+                                     'Tether asks the reviewer again after the next commit. '
+                                     f'{review_links.DISPUTE_RULE}{DEFERRAL_END}', 'Idle')
         self.assertEqual(self.links()[0]['rounds'], 1)
         self.assertEqual(self.links()[0]['deferred']['wait'], 'commit')
         self.send.reset_mock()
@@ -10930,7 +11011,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertIn(EMPTY_REQUEST + review_links.ANSWER_RULE + 'Its last reply:', self.send.call_args.args[1])
         self.finish_review('DEFERRED\nThe last verdict stands.')  # The rule still lets a reviewer defer.
         self.assertIn('No review round was counted. Tether asks the reviewer again when the commit or the files '
-                      f'change. {DEFERRAL_END}', self.send.call_args.args[1])
+                      f'change. {review_links.DISPUTE_RULE}{DEFERRAL_END}', self.send.call_args.args[1])
         link, = self.links()
         self.assertEqual(link['rounds'], 1)
         self.assertNotIn('empty_rounds', link)
