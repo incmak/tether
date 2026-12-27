@@ -214,6 +214,8 @@ def fingerprints():
                                                    # B1382's agy 1.6.4 command choosers: test_agy_command_request checks
                                                    # them.
                                                    'antigravity_1.6.4_command',
+                                                   # B1288's agy 1.6.4 "!" drafts: test_agy_shell_mode checks them.
+                                                   'antigravity_1.6.4_shell_mode',
                                                    # B159's usage-limit menus: test_usage_limit_menu checks them.
                                                    'claude_2.1.358_usage_limit',
                                                    # B1334's /permissions menu: test_codex_key_binding checks it.
