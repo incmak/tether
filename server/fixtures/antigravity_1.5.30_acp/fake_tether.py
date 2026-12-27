@@ -65,6 +65,7 @@ def main():
                 command['socket'],
                 on_event=lambda ev, n=name: out({'client': n, 'event': ev}),
                 on_close=lambda reason, n=name: out({'client': n, 'closed': reason}),
+                default_timeout=None,  # a busy machine must not end a request; see "expire"
             )
             clients[name] = client
             out({'opened': name})
@@ -73,7 +74,6 @@ def main():
             req = dict(command['request'])
             rid = req.pop('id', None)
             op = req.pop('op')
-            timeout = command.get('timeout')
             raise_on_reply = command.get('raise_on_reply', False)
 
             def on_rep(reply, n=name, boom=raise_on_reply):
@@ -81,7 +81,11 @@ def main():
                 if boom:
                     raise RuntimeError('injected HostClient on_reply failure')
 
-            clients[name].send(op, rid=rid, on_reply=on_rep, timeout=timeout, **req)
+            clients[name].send(op, rid=rid, on_reply=on_rep, **req)
+        elif 'expire' in command:  # the deadline of one open request passes now
+            client = clients[command['expire']]
+            key = client._wire_key(command['id'])
+            client._on_timeout(key, client._open[key]['token'])
         elif 'close_client' in command:
             client = clients.pop(command['close_client'], None)
             if client is not None:
