@@ -491,9 +491,9 @@ class CanaryTests(unittest.TestCase):
         trial.chat = Mock(return_value=IDLE)
         trial.result['cases']['model-120'] = {}
         receipt = dict(applied=True, message='Model changed for this session only')
-        refusal = canary.ApiError(shared.API + 'model', 503, error='Tether cannot set Max reasoning yet (B1345).')
-        # Max is refused (B1345) though the list never offers it, and leaves the model and effort as they were (review r2 #1).
-        # The list can still name the old model just after a switch.
+        refusal = canary.ApiError(shared.API + 'model', 503, error='Tether cannot set Max reasoning here (B1345).')
+        # A Codex where Tether does not type the level: Max is refused (B1345) and leaves the model and effort as they
+        # were (review r2 #1). The list can still name the old model just after a switch.
         self.requests.side_effect = [option('Luna', 'low'), receipt, option('Luna', 'low'), option('Sol', 'medium'),
                                      refusal, option('Sol', 'medium'), receipt, option('Luna', 'low')]
         trial.model(120)
@@ -502,20 +502,30 @@ class CanaryTests(unittest.TestCase):
         self.assertTrue(all(body['active'] is False for body in writes))
         trial.chat.assert_called()
         self.assertEqual(trial.result['cases']['model-120']['advanced'], 'refused: B1345')
+        # From Codex 0.177.3 Tether types /model <slug> --reasoning=max: the list must then show the model at Max.
+        self.requests.reset_mock()
+        self.requests.side_effect = [option('Luna', 'low'), receipt, option('Sol', 'medium'),
+                                     receipt, option('Sol', 'medium'), option('Luna', 'max'), receipt, option('Luna', 'low')]
+        trial.model(120)
+        writes = [body for (route, body), _ in self.requests.call_args_list if route == shared.API + 'model']
+        self.assertEqual([(body['label'], body['effort']) for body in writes], [('Sol', 'medium'), ('Luna', 'max'), ('Luna', 'low')])
+        self.assertEqual(trial.result['cases']['model-120']['advanced'], 'applied: max')
 
-    def test_model_leg_fails_when_max_is_applied_or_moves_the_effort(self):
+    def test_model_leg_fails_when_max_is_not_confirmed_or_moves_the_effort(self):
         trial = self.trial()
         trial.chat = Mock(return_value=IDLE)
         trial.result['cases']['model-120'] = {}
         receipt = dict(applied=True, message='Model changed for this session only')
         other = canary.ApiError(shared.API + 'model', 503, error='Could not read the model list.')
-        refusal = canary.ApiError(shared.API + 'model', 503, error='Tether cannot set Max reasoning yet (B1345).')
-        for answer, after, reason in ((receipt, option('Luna', 'max'), 'must refuse until B1345'),
+        refusal = canary.ApiError(shared.API + 'model', 503, error='Tether cannot set Max reasoning here (B1345).')
+        for answer, after, reason in ((receipt, option('Sol', 'medium'), 'did not confirm the chosen model and effort'),
+                                      (dict(applied=True, message='Model changed'), option('Luna', 'max'),
+                                       'did not confirm a session-only change'),
                                       (other, option('Sol', 'medium'), 'Could not read the model list'),
                                       (refusal, option('Luna', 'medium'), 'changed the model or effort')):
             with self.subTest(reason=reason):
                 self.requests.reset_mock()
-                self.requests.side_effect = [option('Luna', 'low'), receipt, option('Sol', 'medium'), answer, after]
+                self.requests.side_effect = [option('Luna', 'low'), receipt, option('Sol', 'medium'), answer, *[after] * 30]
                 with self.assertRaisesRegex(canary.Refused, reason):
                     trial.model(120)
 

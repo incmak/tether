@@ -516,10 +516,7 @@ class Trial(shared.Trial):
         if not other:
             raise CanaryError('Only one model in the picker')
 
-        def switch(target, level):
-            self.wait_ready('Codex was not idle before switching model or effort')
-            reply = self.screen_post('model', require_accepted=False, model=target['id'],
-                                     label=target['label'], effort=level, active=False)
+        def confirm(target, level, reply):
             if reply.get('applied') is not True or not (reply.get('message') or '').endswith('for this session only'):
                 raise Refused('model did not confirm a session-only change')
             self.wait_ready('Codex did not return to idle after switching model or effort')
@@ -532,23 +529,31 @@ class Trial(shared.Trial):
                     raise Refused('model-options did not confirm the chosen model and effort')
                 self.wait(.5)
 
+        def switch(target, level):
+            self.wait_ready('Codex was not idle before switching model or effort')
+            confirm(target, level, self.screen_post('model', require_accepted=False, model=target['id'],
+                                                    label=target['label'], effort=level, active=False))
+
         switch(other, 'medium')
-        # Max sits on the Advanced Reasoning step, which names no model: Tether refuses it before any key
-        # (review r2 #1, B1345). The refusal must leave the model and effort as they were.
         self.wait_ready('Codex was not idle before asking for Max')
         try:
-            self.screen_post('model', require_accepted=False, model=original['id'],
-                             label=original['label'], effort='max', active=False)
+            reply = self.screen_post('model', require_accepted=False, model=original['id'],
+                                     label=original['label'], effort='max', active=False)
         except Refused as exc:
             if 'B1345' not in str(exc):
                 raise
+            # Where Tether does not type /model <slug> --reasoning=max (before Codex 0.177.3, or a profile tab), Max
+            # sits on the Advanced Reasoning step, which names no model: Tether refuses it before any key (review r2 #1).
+            # The refusal must leave the model and effort as they were.
+            self.wait_ready('Codex was not idle after the Max refusal')
+            current, _, actual = self.options()
+            if (current['label'], actual) != (other['label'], 'medium'):
+                raise Refused('The Max refusal changed the model or effort')
+            self.result['cases'][f'model-{width}']['advanced'] = 'refused: B1345'
         else:
-            raise Refused('model applied Max, which Tether must refuse until B1345')
-        self.wait_ready('Codex was not idle after the Max refusal')
-        current, _, actual = self.options()
-        if (current['label'], actual) != (other['label'], 'medium'):
-            raise Refused('The Max refusal changed the model or effort')
-        self.result['cases'][f'model-{width}']['advanced'] = 'refused: B1345'
+            # Tether typed the command and read Codex's receipt (B1345): the list must show the model at Max.
+            confirm(original, 'max', reply)
+            self.result['cases'][f'model-{width}']['advanced'] = 'applied: max'
         switch(original, effort)
 
     def menu(self):

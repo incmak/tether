@@ -792,30 +792,39 @@ def close(entry, run=subprocess.run, sleep=time.sleep):
         raise PickerError('Could not verify that the Antigravity model picker closed. Check the terminal view.')
 
 
-def open_picker(entry, run=subprocess.run, sleep=time.sleep):
-    """Open the model picker. A Codex tab in Plan mode is marked in entry['codex_plan_mode']."""
-    from terminal_input import (CODEX_PLAN_MODE, PROMPT_MARKERS, DraftError, _captured_draft, antigravity_command_screen_ready,
-                                codex_frame_state, codex_input_box, codex_verified_capture, codex_without_context,
-                                draft_present, empty_prompt,
-                                live_status, verify)
+def idle_for_model(entry, run, sleep):
+    from terminal_input import live_status, verify
     verify(entry, run)
     close(entry, run, sleep)  # a picker left open by an earlier attempt would look like an unsent draft
     state = live_status(entry, run)['state']
     if state != 'Idle':
         raise PickerError('The agent is %s. Change the model when it is idle.' % ('working' if state == 'Working' else 'waiting for you'))
+
+
+def codex_empty_box(entry, run):
+    """Check that the Codex input box is verified and empty, and return whether the tab is in Plan mode, from the footer
+    under that box. The capture that authorizes /model also decides that the composer is empty (B1323 review r3 #3).
+    Each write rests on a capture with its measured pane width, framed or not (review r2 #5)."""
+    from terminal_input import (CODEX_PLAN_MODE, DraftError, _captured_draft, codex_verified_capture,
+                                codex_without_context, draft_present)
+    styled, lines, start, width = codex_verified_capture(entry, run)
+    if start is None or not codex_measured(lines, width):
+        raise PickerError('Could not verify the Codex input box. Check the terminal view.')
+    if draft_present(_captured_draft(entry, run, styled, read_only=False, verified_box=True, pane_width=width)):
+        raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
+    return any(CODEX_PLAN_MODE.search(codex_without_context(line.rstrip())) for line in lines[start + 1:])
+
+
+def open_picker(entry, run=subprocess.run, sleep=time.sleep):
+    """Open the model picker. A Codex tab in Plan mode is marked in entry['codex_plan_mode']."""
+    from terminal_input import (PROMPT_MARKERS, antigravity_command_screen_ready, codex_frame_state, codex_input_box,
+                                codex_verified_capture, empty_prompt)
+    idle_for_model(entry, run, sleep)
     empty_prompt(entry, run)
     agent = entry['agent']
     markers = PROMPT_MARKERS[agent]
     if agent == 'codex':
-        # The capture that authorizes /model also decides that the composer is empty (B1323 review r3 #3).
-        # Each write rests on a capture with its measured pane width, framed or not (review r2 #5).
-        styled, lines, start, width = codex_verified_capture(entry, run)
-        if start is None or not codex_measured(lines, width):
-            raise PickerError('Could not verify the Codex input box. Check the terminal view.')
-        if draft_present(_captured_draft(entry, run, styled, read_only=False, verified_box=True, pane_width=width)):
-            raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
-        entry['codex_plan_mode'] = any(CODEX_PLAN_MODE.search(codex_without_context(line.rstrip()))
-                                      for line in lines[start + 1:])
+        entry['codex_plan_mode'] = codex_empty_box(entry, run)
 
     def command_ready(text, width=None):
         lines = text.splitlines()
@@ -1158,9 +1167,11 @@ def listed_options(entry, model=None, effort=None, folder=None, refresh=False):
         rows = codex_level.models()
         if not rows:
             raise PickerError('Tether could not read the Codex model list. Try again.')
-        # The id is the position in /model. Max and Ultra are left out because apply() refuses them (B1345).
+        # The id is the position in /model. Max and Ultra are left out where apply() refuses them (B1345).
+        typed = codex_typed(entry)
         models = [{'id': str(at), 'label': codex_drawn_name(entry, row['name']), 'slug': row['slug'],
-                   'efforts': [level for level in row['efforts'] if codex_efforts.known(level) and level not in codex_efforts.ADVANCED]}
+                   'efforts': [level for level in row['efforts'] if codex_efforts.known(level)
+                               and (typed or level not in codex_efforts.ADVANCED)]}
                   for at, row in enumerate(rows, 1)]
     for row in models:
         row['current'] = row.pop('slug', row['id']) == model
@@ -1269,27 +1280,54 @@ def codex_advanced_step(entry, screen, more, model_label, run, sleep):
 
 
 def codex_advanced_refusal(entry, effort=None, label=None, *, keep=False):
-    """Max and Ultra sit on the Advanced Reasoning step, which names no model, so Tether cannot check which model
-    gets them (review r2 #1). The refusal names the typed command that Codex 0.177.3 accepts
-    (/model <slug> --reasoning=<level>, tui/src/chatwidget/model_command.rs) until B1345 makes Tether use it. The slug
-    comes from the installed Codex's catalog by the model's exact name; with no match the command keeps a placeholder."""
-    import codex_level
+    """Max and Ultra sit on the Advanced Reasoning step, which names no model, so Tether never picks them there (review
+    r2 #1). It types /model <slug> --reasoning=<level> instead, on a tab where codex_typed() holds (B1345). Elsewhere
+    this refusal names that command when the Codex version takes it, with the slug from the installed catalog; with no
+    match the command keeps a placeholder."""
     level = codex_effort_id(effort) if effort else None
-    slug = next((model['slug'] for model in codex_level.models() if label in choice_state.codex_drawn_names(model['name'])), None)
-    command = f'/model {slug or "<model>"} --reasoning={level or "<max or ultra>"}'
+    row = codex_catalog_row(label) if label else None
+    command = f'/model {row["slug"] if row else "<model>"} --reasoning={level or "<max or ultra>"}'
     what = codex_efforts.LABELS[level] if level else 'Max or Ultra'
     version = entry.get('agent_version')
-    known = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)', version or '')
-    # Codex before 0.177.3 may not take the typed form: there the user picks the level in /model.
-    typed = known and tuple(map(int, known.groups())) >= (0, 177, 3)
-    start = (f'This change keeps {what} reasoning, and Tether cannot set it yet' if keep
-             else f'Tether cannot set {what} reasoning yet')
-    where = f'in Codex {version}' if version else 'in this Codex version'
+    typed = codex_takes_typed(version)
+    start = (f'This change keeps {what} reasoning, and Tether cannot set it here' if keep
+             else f'Tether cannot set {what} reasoning here')
+    where = f'Codex {version}' if version else 'this Codex version'
+    # Tether types the command only where it checked its arguments and receipt in the Codex source (0.177.3 on). A tab
+    # of another Codex, or with its own profile, may list other models than the installed catalog, so Tether cannot
+    # tell which slug the tab's model has.
+    why = ('this tab may list other models than the installed Codex, so Tether cannot check the model name' if typed
+           else 'its Advanced Reasoning step does not name the model, and Tether types the level only from Codex 0.177.3')
     how = (f'in the terminal view, type {command}, or run /model and choose it there' if typed
            else 'in the terminal view, run /model and choose it there')
     choose = 'Choose a level up to Extra high, or set it yourself' if keep else 'To set it yourself'
-    return PickerError(f'{start}: {where}, the Advanced Reasoning step does not name the model, so Tether cannot '
-                       f'check which model gets it (B1345). {choose}: {how}.')
+    return PickerError(f'{start}: in {where}, {why} (B1345). {choose}: {how}.')
+
+
+def codex_takes_typed(version):
+    """Whether Tether types /model <slug> --reasoning=<level> for this Codex. Older versions take a typed /model too,
+    but the arguments and the receipt were checked in the source of rust-v0.177.3 and rust-v0.180.0 only
+    (tui/src/chatwidget/model_command.rs, app/model_defaults.rs)."""
+    known = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)', version or '')
+    return bool(known) and tuple(map(int, known.groups())) >= (0, 177, 3)
+
+
+def codex_typed(entry):
+    """Whether Tether sets this tab's model by typing /model instead of driving the picker (B1345). The command names the
+    model by its slug, which only the installed Codex's catalog gives, so the tab must use that catalog."""
+    return (entry['agent'] == 'codex' and entry.get('agent_channel') != 'acp' and installed_codex(entry)
+            and codex_takes_typed(entry.get('agent_version')))
+
+
+def codex_catalog_row(label, model=None):
+    """The one place that maps a model name as /model draws it to the installed catalog's row, and so to its slug
+    (B1671): "GPT-6.2 Sol" (0.180.0) and "GPT-6.2-Sol" are both gpt-6.2-sol. model: the row's position in /model, which
+    must agree. None when no row, or more than one, has that name."""
+    import codex_level
+    rows = [(str(at), row) for at, row in enumerate(codex_level.models(), 1)
+            if label in choice_state.codex_drawn_names(row['name'])]
+    rows = [row for at, row in rows if model is None or at == model]
+    return rows[0] if len(rows) == 1 else None
 
 
 def with_codex_catalog(entry):
@@ -1662,6 +1700,83 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
     raise PickerError(message)
 
 
+CODEX_ERROR = re.compile(r'■ (\S.*)')
+
+
+def codex_errors(screen):
+    """The first row of each error that Codex drew in its history (history_cell::new_error_event, "■ message")."""
+    return [match[1].strip() for line in screen.splitlines() if (match := CODEX_ERROR.fullmatch(line.rstrip()))]
+
+
+def codex_type_choice(entry, model, effort, run, sleep, *, label=None, active=False):
+    """Set the model and effort by typing /model <slug> --reasoning=<level> (B1345), where codex_typed() holds. Unlike
+    the picker, the command names the model, so Max and Ultra are safe. active: keep the current model, so the command
+    names none and Codex sets the level on the model it really uses. The receipt must name the slug and the level.
+    Source: tui/src/chatwidget/model_command.rs and app/model_defaults.rs (session_model_confirmation), rust-v0.177.3
+    and rust-v0.180.0."""
+    from terminal_input import submit
+    row = codex_catalog_row(label, model) if label else None
+    if row is None:
+        raise PickerError(f'Codex {entry["agent_version"]} does not list {label or "this model"} where Tether expects it. '
+                          'Open the model list again.')
+    level = codex_effort_id(effort) if effort else None
+    if level and level not in row['efforts']:
+        raise PickerError(f'{label} does not offer {codex_efforts.LABELS[level]} reasoning. Choose another level.')
+    if active and not level:
+        raise ValueError('Choose an effort.')
+    command = ' '.join(('/model', *(() if active else (row['slug'],)), *((f'--reasoning={level}',) if level else ())))
+    idle_for_model(entry, run, sleep)
+    plan = codex_empty_box(entry, run)
+    before = picker_screen(entry, run, strict=True)
+    if not before:
+        raise PickerError('Could not verify the Codex input box. Check the terminal view.')
+    receipts, errors = Counter(confirmation_lines(before)), Counter(codex_errors(before))
+    submit(entry, command, run)
+    for screen in screen_reads(entry, run, sleep, COMMAND_TIMEOUT, skip_failed=True):
+        counts = Counter(codex_errors(screen))
+        if error := next((line for line in reversed(codex_errors(recent(screen))) if counts[line] > errors[line]), None):
+            raise PickerError(f'Codex did not change the model. It said: {error}')
+        counts = Counter(confirmation_lines(screen))
+        message = next((line for line in reversed(confirmation_lines(recent(screen))) if counts[line] > receipts[line]), None)
+        if not message:
+            continue
+        if not CONFIRMED_MODEL.fullmatch(message):
+            raise PickerError(f'The terminal said: {message}')
+        if not confirmation_matches('codex', message, row['slug'], effort=level):
+            if active and not confirmation_matches('codex', message, row['slug']):
+                raise PickerError(f'Codex uses another model than {label} and set the level there: {message}. '
+                                  'Check the terminal view.')
+            if confirmation_matches('codex', message, row['slug']):
+                raise PickerError('The terminal confirmed a different effort. Check the terminal view.')
+            raise PickerError('The terminal confirmed a different model. Check the terminal view.')
+        result = {'applied': True, 'message': message}
+        # In Plan mode Codex sets the level for Plan mode only, but Ultra for both modes (app/model_defaults.rs).
+        if plan and level != 'ultra':
+            result['note'] = CODEX_PLAN_NOTE
+        if tier := next((word for word in message.split() if word in codex_efforts.ADVANCED), None):
+            codex_effort_settle(entry, tier, run, sleep)
+        return result
+    raise PickerError('Could not confirm the model change. Check the terminal view.')
+
+
+CODEX_SETTLE_TRIES, CODEX_SETTLE_STEP = 50, 0.1
+
+
+def codex_effort_settle(entry, effort, run, sleep):
+    """Wait until the Codex footer shows the new Max or Ultra effort under a verified input box. After a change into
+    those tiers, Codex 0.177.3 replaces the status row for 2.5 s with a "M A X" or "U L T R A" animation
+    (tui/src/bottom_pane/effort_status_line.rs), and every write refuses that screen, so a second change at once would
+    fail. The change itself is done: when the footer does not settle in 5 s, return and let the next write refuse."""
+    import footer
+    from terminal_input import codex_verified_capture
+    for _ in range(CODEX_SETTLE_TRIES):
+        styled, _lines, start, _width = codex_verified_capture(entry, run)
+        if start is not None and footer.codex_screen(styled).get('effort') == effort:
+            return True
+        sleep(CODEX_SETTLE_STEP)
+    return False
+
+
 def apply(entry, model, effort=None, confirm=True, run=subprocess.run, sleep=time.sleep, *, label=None, active=False):
     """Choose a model (and effort) in the picker. With confirm=False the selection is moved and read, then cancelled."""
     if (label is not None and not isinstance(label, str)) or not isinstance(active, bool) or entry['agent'] == 'claude' and not label:
@@ -1678,6 +1793,8 @@ def apply(entry, model, effort=None, confirm=True, run=subprocess.run, sleep=tim
         version = entry.get('agent_version') or 'this version'
         raise PickerError(f'Tether does not know the "{effort}" effort. Codex {version} may have added it. '
                           'Choose it in the terminal view.')
+    if entry['agent'] == 'codex' and confirm and codex_typed(entry):
+        return codex_type_choice(entry, model, effort, run, sleep, label=label, active=active)
     if entry['agent'] == 'codex' and effort and codex_effort_id(effort) in codex_efforts.ADVANCED:
         raise codex_advanced_refusal(entry, effort, label)
     if entry['agent'] == 'codex':

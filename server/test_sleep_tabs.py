@@ -1681,6 +1681,8 @@ cwd = "worker"
                 elif source == 'codex_0.180.0_spaced_model':  # B1668: each capture has its own folder.
                     width = 60 if file.stem.endswith('-60') else 120
                     cwd = f"/tmp/x9999-codex-{'01773' if '-0177-' in file.stem else '01800'}-w{width}/sample-project-folder"
+                elif source == 'codex_0.177.3_typed_model':  # B1345: the test tab's folder, scrubbed.
+                    cwd, repo = '~/src/example', 'example'
                 elif source == 'codex_0.177.3_shell_mode':  # B1287: the test tab's folder.
                     cwd, repo = '~/work/sample/server', 'sample'
                 elif source == 'codex_0.172.0_shell_mode':
