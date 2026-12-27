@@ -106,6 +106,7 @@ class CanaryTests(unittest.TestCase):
         trial.empty = Mock()
         trial.transcript = str(work / 'rollout.jsonl')
         Path(trial.transcript).touch()
+        trial.entry = dict(id='%9', agent='codex', thread=thread, transcript=trial.transcript, codex_profile=None)
         with shared._state(profile=canary.CODEX) as state:
             state['running'] = dict(version=VERSION, result=result, directory=directory.name, work=str(work),
                                     codex_home=self.home_id, config_digest=canary._config_digest())
@@ -282,6 +283,9 @@ class CanaryTests(unittest.TestCase):
         self.assertEqual((trial.directory / f'composer-{width}.ansi').is_file(), refused)
         self.assertEqual((trial.thread, trial.transcript, trial.result['tested_version']),
                          (THREAD, str(transcript), VERSION))
+        # The Max leg asks model_picker.codex_typed about this entry (B1906).
+        self.assertEqual((trial.entry['agent'], trial.entry['thread'], trial.entry['transcript']),
+                         ('codex', THREAD, str(transcript)))
 
     def test_trust_60_starts_at_120_and_checks_width_inside_split(self):
         trial = self.trial()
@@ -489,6 +493,7 @@ class CanaryTests(unittest.TestCase):
     def test_model_legs_and_the_max_refusal(self):
         trial = self.trial()
         trial.chat = Mock(return_value=IDLE)
+        self.enterContext(patch.object(canary.model_picker, 'codex_typed', return_value=False))
         trial.result['cases']['model-120'] = {}
         receipt = dict(applied=True, message='Model changed for this session only')
         refusal = canary.ApiError(shared.API + 'model', 503, error='Tether cannot set Max reasoning here (B1345).')
@@ -510,6 +515,31 @@ class CanaryTests(unittest.TestCase):
         writes = [body for (route, body), _ in self.requests.call_args_list if route == shared.API + 'model']
         self.assertEqual([(body['label'], body['effort']) for body in writes], [('Sol', 'medium'), ('Luna', 'max'), ('Luna', 'low')])
         self.assertEqual(trial.result['cases']['model-120']['advanced'], 'applied: max')
+
+    def test_max_refusal_fails_where_tether_types_the_level(self):
+        # B1906: on a tab where Tether types /model <slug> --reasoning=max, a B1345 refusal is a regression, not a pass.
+        trial = self.trial()
+        trial.chat = Mock(return_value=IDLE)
+        trial.result['cases']['model-120'] = {}
+        receipt = dict(applied=True, message='Model changed for this session only')
+        refusal = canary.ApiError(shared.API + 'model', 503, error='Tether cannot set Max reasoning here (B1345).')
+        for typed, version, error in ((True, '0.177.3', (canary.Refused, 'where it types /model')),
+                                      (False, '0.180.0', (canary.CanaryError, 'could not tell')),
+                                      (False, VERSION, None)):
+            with self.subTest(typed=typed, version=version), \
+                    patch.object(canary.model_picker, 'codex_typed', return_value=typed) as asked:
+                trial.result['tested_version'] = version
+                self.requests.reset_mock()
+                self.requests.side_effect = [option('Luna', 'low'), receipt, option('Sol', 'medium'),
+                                             refusal, option('Sol', 'medium'), receipt, option('Luna', 'low')]
+                if error:
+                    with self.assertRaisesRegex(*error) as caught:
+                        trial.model(120)
+                    self.assertEqual(isinstance(caught.exception, canary.Refused), typed)
+                else:
+                    trial.model(120)
+                    self.assertEqual(trial.result['cases']['model-120']['advanced'], 'refused: B1345')
+                asked.assert_called_with(trial.entry)
 
     def test_model_leg_fails_when_max_is_not_confirmed_or_moves_the_effort(self):
         trial = self.trial()

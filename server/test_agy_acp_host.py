@@ -2070,6 +2070,7 @@ class EndToEndTest(unittest.TestCase):
     def test_resume_of_unknown_session_exits(self):
         self.start('--resume', 'missing', wait_ready=False)
         self.assertEqual(self.host.wait(), 2)
+        self.out.wait_eof()  # the reader can lag the exit on a busy machine
         self.assertIn('Session not found', self.out.text())
 
     def test_untrusted_folder_does_not_start_agy(self):
@@ -2077,6 +2078,7 @@ class EndToEndTest(unittest.TestCase):
         other.mkdir()
         self.start(cwd=other, wait_ready=False)
         self.assertEqual(self.host.wait(), 2)
+        self.out.wait_eof()  # the reader can lag the exit on a busy machine
         self.assertIn('does not trust', self.out.text())
         self.assertNotIn('started agy', self.out.text())
 
