@@ -1978,6 +1978,7 @@ class EndToEndTest(unittest.TestCase):
         self.start('--resume', 'resumed-1', known='resumed-1', env={'FAKE_AGY_RESUME_AS': 'other-session'},
                    wait_ready=False)
         self.assertEqual(self.host.wait(), 2)
+        self.out.wait_eof()  # the reader can lag the exit on a busy machine
         self.assertIn("agy opened session 'other-session', not resumed-1", self.out.text())
         self.assertEqual(ready.read_text(), '{"instance": "an earlier start"}')
 
@@ -1986,6 +1987,7 @@ class EndToEndTest(unittest.TestCase):
             with self.subTest(env=env):
                 self.start('--config', 'mode=plan', env=env, wait_ready=False)
                 self.assertEqual(self.host.wait(), 2)
+                self.out.wait_eof()  # the reader can lag the exit on a busy machine
                 self.assertIn('Could not set mode to plan', self.out.text())
                 self.assertEqual(self.ready_files(), [])
 
@@ -2015,6 +2017,7 @@ class EndToEndTest(unittest.TestCase):
         self.assertEqual(ended['reason'], 'the agent sent a line that is not JSON')
         self.assertEqual(self.host.wait(), 3)
         self.assertTrue(wait_gone(self.agy_pid, pidfd=self.agy_pidfd, start_ticks=self.agy_start))
+        self.out.wait_eof()  # the reader can lag the exit on a busy machine
         self.assertNotIn('junk:', self.out.text())
 
     def test_sigterm_stops_on_time_when_agy_stops_reading(self):
