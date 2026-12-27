@@ -639,6 +639,9 @@ def _write(rows, *, adopt=()):
             json.dump(retained, stream)
         _backup_legacy_store()
         os.replace(temporary, FILE)
+        if _last_turn_probe:
+            for key in _last_turn_probe.keys() - {_link_id(row) for row in retained if _is_link(row)}:
+                _last_turn_probe.pop(key, None)
         if _last_defer_probe:
             waiting = {_link_id(row) for row in retained if _is_link(row) and row.get('deferred')}
             for key in _last_defer_probe.keys() - waiting:
@@ -3012,8 +3015,12 @@ def _turn_folder(link, worker):
 def _missed_turn(link, cap, worker, turn_source, turn_reads, key):
     """B1896: whether the transcript shows a finished turn that no poll saw Working. The caller then takes this poll as
     the one that saw it, so the next poll judges the turn by the normal rules. 'turn_at' is the finish of the last turn
-    accounted for. A link from before B1896 has none: its first read only sets it. An agent whose transcript has no
-    finish times (Antigravity) is not covered. A readable turn goes to 'turn_reads', so this poll reads it once."""
+    accounted for, or the first Idle poll after a Working one: the normal rules judge what finished before it. A link
+    from before B1896 has none: its first read only sets it. An agent whose transcript has no finish times (Antigravity)
+    is not covered. A readable turn goes to 'turn_reads', so this poll reads it once."""
+    if link.pop('turn_polled', False):
+        link['turn_at'] = time.time()
+        return False
     version = _transcript_version(worker) if turn_source is not None else None
     known = link.get('turn_at')
     probe = known, version
@@ -3029,7 +3036,7 @@ def _missed_turn(link, cap, worker, turn_source, turn_reads, key):
         return False
     link['turn_at'] = finished
     # 'initial_turn' already judges the first turn at an Idle poll.
-    if link.pop('turn_polled', False) or known is None or link.get('initial_turn'):
+    if known is None or link.get('initial_turn'):
         return False
     feedback = cap.get('feedback_turn')
     if feedback is not None and ['review-grant', feedback['sent_at']] in cap.get('review_prompts', ()):

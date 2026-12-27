@@ -1149,6 +1149,9 @@ class ReviewLinksTests(unittest.TestCase):
                 self.send.assert_called_once_with(self.reviewer, ANY, 'Idle')
                 with patch.object(review_links, '_last_sent', {}), patch.object(review_links, '_feedback_in_flight', {}):
                     recovered, = (row for row in review_links._read() if row.get('reviewer') == '%12')
+                for row in (recovered, expected):  # B1896: the failed write also lost the poll's own turn baseline
+                    row.pop('turn_at')
+                    row.pop('turn_polled', None)
                 self.assertEqual(recovered, expected)
 
     def test_background_turn_keeps_resend_note_and_does_not_count_as_empty(self):
@@ -6305,7 +6308,8 @@ class ReviewLinksTests(unittest.TestCase):
         after = earlier_end + review_links.AGENT_PROMPT_TTL + 1
         self.clock.return_value = after + 2
         self.turn_source.return_value = ('user', after, after + 2)
-        self.observe(elapsed=0)
+        self.observe(elapsed=0)  # B1896: no poll saw this turn, so the next poll judges it
+        self.observe(elapsed=1)
         self.assertEqual(review_links.paused(), {})
 
     def test_upgrade_alert_for_an_unbound_cap_waits_only_for_the_current_conversation(self):
@@ -7643,6 +7647,7 @@ class ReviewLinksTests(unittest.TestCase):
                         dict(message('assistant', 'Reply.'), timestamp=datetime.fromtimestamp(at, timezone.utc).isoformat()),
                     ])
                     self.assertEqual(self.turn_source(parent), ('unknown', None, at))
+                    self.observe()  # B1896: no poll saw this turn, so the next poll judges it
                     self.observe()
                     self.assertEqual(bool(self.links()[1].get('review_prompts')), pending)
 
@@ -9843,6 +9848,26 @@ class ReviewLinksTests(unittest.TestCase):
         self.observe()
         self.turn_source.assert_not_called()
         self.assertEqual(self.file.stat().st_mtime_ns, stored)
+
+    def test_working_without_a_reply_does_not_hide_the_next_short_turn(self):
+        stored = self.rows()
+        stored[0]['done_base'] = self.HASH
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                Path(self.worker['transcript']).write_text('')
+                self.file.write_text(json.dumps(stored))
+                self.send.reset_mock()
+                self.worker['agent'] = agent
+                self.unseen_turn('Nothing new.\n\nNeeds you: no', self.HASH)
+                # For example /compact: Working, then Idle with no new reply in the transcript.
+                self.observe(**{'%13': 'Working'})
+                for _ in range(3):
+                    self.observe(**{'%13': 'Idle'})
+                self.assertEqual(self.requests(), [])
+                self.assertFalse(self.links()[0]['seen_working'])
+                self.unseen_turn('Committed.\n\nNeeds you: no', self.NEXT)
+                request, = self.requests()
+                self.assertIn(f'Commit under review: {self.NEXT}', request)
 
     def test_unplaced_commit_from_a_hold_is_judged_once_after_resume(self):
         self.assertTrue(review_links.hold('%13', '%12'))
