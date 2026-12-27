@@ -77,19 +77,25 @@ async function fixture(t, surface, selected) {
     await page.waitForFunction(({ selector, before }) => [...document.querySelectorAll(`${selector} [role="tab"]`)].map(tab => tab.dataset.pane).join() !== before, { selector: surface.strip, before })
     await settled()
   }
-  // The tabs that are fully on screen, with their place on screen.
-  const onScreen = () => strip.evaluate(box => {
+  // The tabs that are fully on screen, or with `partly` also those at an edge, with their place on screen.
+  const onScreen = (partly = false) => strip.evaluate((box, partly) => {
     const view = box.getBoundingClientRect()
     return Object.fromEntries([...box.querySelectorAll('[role="tab"]')].flatMap(tab => {
       const cell = (tab.closest('.workspace-tab-cell') ?? tab).getBoundingClientRect()
-      return cell.left >= view.left - 1 && cell.right <= view.right + 1 ? [[tab.dataset.pane, cell.left - view.left]] : []
+      const visible = partly ? cell.right > view.left + 1 && cell.left < view.right - 1 : cell.left >= view.left - 1 && cell.right <= view.right + 1
+      return visible ? [[tab.dataset.pane, cell.left - view.left]] : []
     }))
-  })
+  }, partly)
+  // Scroll until the tab starts `x` px from the left edge of the strip.
+  const putAt = async (id, x) => scrollTo(await strip.evaluate((box, { id, x }) => {
+    const tab = box.querySelector(`[role="tab"][data-pane="${id}"]`)
+    return (tab.closest('.workspace-tab-cell') ?? tab).getBoundingClientRect().left - box.getBoundingClientRect().left + box.scrollLeft - x
+  }, { id, x }))
   const scrollTo = async left => {
     await strip.evaluate((box, left) => { box.scrollLeft = left }, left)
     await settled()
   }
-  return { page, strip, read, settled, wheelToEnd, widen, relist, onScreen, scrollTo, ids }
+  return { page, strip, read, settled, wheelToEnd, widen, relist, onScreen, putAt }
 }
 
 const at = (sessions, id) => sessions.findIndex(item => item.id === id)
@@ -168,11 +174,8 @@ for (const surface of SURFACES) {
   }
   for (const [what, edit] of Object.entries(LIST_CHANGES)) {
     test(`${surface.name}: the tabs on screen stay when another tab ${what}`, async t => {
-      const { strip, read, relist, onScreen, scrollTo } = await fixture(t, surface)
-      await scrollTo(await strip.evaluate(box => {
-        const cell = box.querySelector('[data-pane="%4"]').closest('.workspace-tab-cell') ?? box.querySelector('[data-pane="%4"]')
-        return cell.getBoundingClientRect().left - box.getBoundingClientRect().left + box.scrollLeft - 4
-      }))
+      const { read, relist, onScreen, putAt } = await fixture(t, surface)
+      await putAt('%4', 4)
       const before = await onScreen()
       assert.equal((await read()).selected, false, 'the selected tab is scrolled out of view')
       assert.ok('%4' in before)
@@ -181,6 +184,30 @@ for (const surface of SURFACES) {
       assertStill(before, await onScreen())
     })
   }
+
+  test(`${surface.name}: the tabs on screen stay when a visible tab moves away`, async t => {
+    const { relist, onScreen, putAt } = await fixture(t, surface)
+    await putAt('%4', 8)
+    const before = await onScreen(true)
+    assert.ok('%3' in before && '%4' in before && '%5' in before)
+    await relist(moveTab('%4', surface.last))
+    const after = await onScreen(true)
+    // The gap closes, so one side has to shift. The other side stays.
+    const still = Object.keys(before).filter(id => id !== '%4' && Math.abs(after[id] - before[id]) <= 1)
+    assert.ok(still.length, `every tab moved on screen: ${JSON.stringify({ before, after })}`)
+  })
+
+  test(`${surface.name}: a tab that opens before a selected tab at the right edge keeps it in view`, async t => {
+    const { strip, read, relist, putAt } = await fixture(t, surface, '%5')
+    const room = await strip.evaluate(box => {
+      const tab = box.querySelector('[role="tab"][data-pane="%5"]')
+      return box.clientWidth - (tab.closest('.workspace-tab-cell') ?? tab).getBoundingClientRect().width - 1
+    })
+    await putAt('%5', Math.min(room, 450))
+    assert.equal((await read()).selected, true)
+    await relist(openTab('%400', '%5'))
+    assert.equal((await read()).selected, true)
+  })
 
   test(`${surface.name}: a tab that opens keeps the selected and the focused tab in view`, async t => {
     const { page, strip, read, relist, settled } = await fixture(t, surface, '%11')
@@ -205,5 +232,17 @@ for (const surface of SURFACES) {
     await relist(closeTab('%1'))
     assert.notEqual(await strip.locator('[aria-selected="true"]').getAttribute('data-pane'), '%1')
     assert.equal((await read()).selected, true)
+  })
+}
+
+for (const [what, edit] of Object.entries({ opens: openTab('%400', '%3'), closes: closeTab('%3') })) {
+  test(`320 px phone: the tabs on screen stay when no tab is fully in view and another tab ${what}`, async t => {
+    const { relist, onScreen, putAt } = await fixture(t, SURFACES[0])
+    await putAt('%4', -80)
+    assert.deepEqual(await onScreen(), {})
+    const before = await onScreen(true)
+    assert.deepEqual(Object.keys(before), ['%4', '%5'])
+    await relist(edit)
+    assertStill(before, await onScreen(true))
   })
 }

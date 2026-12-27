@@ -97,7 +97,8 @@ interface TabSnapshot { strip: string; active: string; scroll: number; tabs: Map
 // Chat remounts when its pane changes. Retain geometry so closing the active tab can still animate.
 const closedTabPositions = new Map<string, TabSnapshot>()
 // B1861: what a strip showed after its last scroll or layout. Keys outlive a control that moves to another stack.
-interface StripView { strip: string; pane: string; fit?: string; shown?: string; at: Map<string, number> }
+// `at` has the place of each control on screen, also of those cut at an edge. `full` has the controls fully in view.
+interface StripView { strip: string; pane: string; fit?: string; shown?: string; at: Map<string, number>; full: Set<string> }
 const controlKey = (control: HTMLElement) => control.dataset.pane ?? `stack:${control.dataset.groupDrop}`
 /** The scroll that leaves the most controls at the place on screen they had; of equals, the one nearest to `scroll`. */
 function steadyScroll(scroll: number, was: Map<string, number>, now: Map<string, number>): number {
@@ -282,14 +283,19 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       const left = contentLeft(control) - box.scrollLeft
       return left >= -1 && left + cellOf(control).offsetWidth <= box.clientWidth + 1
     }
+    const onScreen = (control: HTMLElement) => {
+      const left = contentLeft(control) - box.scrollLeft
+      return left + cellOf(control).offsetWidth > 1 && left < box.clientWidth - 1
+    }
     const noteView = () => {
       const now = shown()
       view.current = { strip: key, pane: pane.id, fit, shown: now ? controlKey(now) : undefined,
-        at: new Map(controls().filter(inView).map(control => [controlKey(control), contentLeft(control) - box.scrollLeft])) }
+        at: new Map(controls().filter(onScreen).map(control => [controlKey(control), contentLeft(control) - box.scrollLeft])),
+        full: new Set(controls().filter(inView).map(controlKey)) }
     }
     // Do not let the focused or selected tab slip out of view.
     const keepInView = (was: StripView | null) => {
-      const kept = [document.activeElement as HTMLElement | null, shown()].find(control => control && box.contains(control) && was?.at.has(controlKey(control)))
+      const kept = [document.activeElement as HTMLElement | null, shown()].find(control => control && box.contains(control) && was?.full.has(controlKey(control)))
       if (kept && !inView(kept)) reveal(kept)
     }
     const last = view.current
