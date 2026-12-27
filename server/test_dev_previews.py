@@ -1230,8 +1230,10 @@ class LimitTests(ProxyCase):
         client = socket.create_connection(('127.0.0.1', self.port), timeout=HANG)
         self.addCleanup(client.close)
         client.sendall(b'GET / HTTP/1.1\r\nHost: x\r\n')
-        while not self.guard.deadlines:  # the deadline starts when the proxy takes the connection
+        hang = time.monotonic() + HANG
+        while not self.guard.deadlines and time.monotonic() < hang:
             time.sleep(0.01)
+        self.assertTrue(self.guard.deadlines, 'the proxy set no deadline for the request head')
         try:
             for _ in range(3):
                 now += 0.25  # each read gets bytes in time; the head as a whole does not

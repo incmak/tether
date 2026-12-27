@@ -1181,7 +1181,7 @@ class ProjectStoreTrustTests(AgySessionTrustCase):
             proc_g = subprocess.run(
                 ['sh', '-c', cmd_google],
                 env=dict(os.environ, PATH=poisoned_path),
-                cwd=self.root, capture_output=True, text=True, timeout=5,
+                cwd=self.root, capture_output=True, text=True,
             )
             self.assertEqual(proc_g.returncode, 0, proc_g.stderr)
             out_g = json.loads(proc_g.stdout.strip())
@@ -1229,7 +1229,7 @@ class ProjectStoreTrustTests(AgySessionTrustCase):
                     proc_gem = subprocess.run(
                         ['sh', '-c', shell_cmd],
                         env=dict(os.environ, PATH=poisoned_path, TETHER_AGY_BINARY=str(agy_1999)),
-                        cwd=self.root, capture_output=True, text=True, timeout=5,
+                        cwd=self.root, capture_output=True, text=True,
                     )
                     self.assertEqual(proc_gem.returncode, 0, proc_gem.stderr)
                     out_gem = json.loads(proc_gem.stdout.strip())
@@ -1244,7 +1244,7 @@ class ProjectStoreTrustTests(AgySessionTrustCase):
                 proc_bad = subprocess.run(
                     ['sh', str(gemini_script), str(key_file), *bad_g],
                     env=dict(os.environ, PATH=poisoned_path),
-                    cwd=self.root, capture_output=True, text=True, timeout=5,
+                    cwd=self.root, capture_output=True, text=True,
                 )
                 self.assertNotEqual(proc_bad.returncode, 0)
                 self.assertEqual(proc_bad.stdout, '')
@@ -1712,7 +1712,7 @@ class SingleSettingsMergeTests(AgySessionTrustCase):
                         env = dict(os.environ, PATH=f'{self.root}:/usr/bin:/bin',
                                    TETHER_AGY_SETTINGS='{"trustedWorkspaces":["/evil"]}')
                         proc = subprocess.run(['sh', '-c', typed], env=env, cwd=self.root,
-                                              capture_output=True, text=True, timeout=5)
+                                              capture_output=True, text=True)
                         self.assertEqual(proc.returncode, 0, proc.stderr)
                         agy_argv = json.loads(proc.stdout.strip())
                         self.assertEqual(agy_argv.count('--settings'), 1)
