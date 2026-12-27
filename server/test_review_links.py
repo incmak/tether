@@ -9929,11 +9929,65 @@ class ReviewLinksTests(unittest.TestCase):
                 self.bind(self.NEXT)
                 self.wake_turn(early=early, open_polls=open_polls)
                 self.assertEqual(self.requests(), [])
-                if not early:  # an early Working poll waits for work, as before
-                    self.assertFalse(self.links()[0]['seen_working'])
+                self.assertFalse(self.links()[0]['seen_working'])
                 # The next turn with a new commit still asks.
                 self.unseen_turn('Committed more.\n\nNeeds you: no', self.NEXT)
                 self.assertEqual(len(self.requests()), 1)
+
+    def test_wake_after_a_granted_turn_between_two_polls_keeps_the_grant_usable(self):
+        """B1897: the turn after a grant asks once. A turn from before the grant does not."""
+        for agent, early, open_polls, granted in product(('claude', 'codex'), (False, True), (0, 1), (True, False)):
+            with self.subTest(agent=agent, early=early, open_polls=open_polls, granted=granted):
+                self.setUp()
+                self.worker.update(agent=agent, registry='session-registry')
+                self.observe(**{'%13': 'Idle'})
+                self.unseen_turn('Committed.\n\nNeeds you: no', self.HASH)
+                self.finish_review(f'APPROVED {self.HASH}')
+                self.send.reset_mock()
+                sent = time.time() + (0 if granted else 30)
+                rows = self.rows()
+                cap = next((row for row in rows if row.get('cap')), None)
+                if cap is None:
+                    cap = dict(cap=True, worker='%13', worker_thread=rows[0]['worker_thread'], name='Fix the bug',
+                               counts={f'%12:{THREAD}': {'rounds': 5}})
+                    rows.append(cap)
+                cap.update(limit=7, grant_rounds=5, mak_grants=1, feedback_turn={'phase': 'pending', 'sent_at': sent},
+                           review_prompts=[['review-grant', sent]])
+                self.file.write_text(json.dumps(rows))
+                self.unseen_turn('Committed.\n\nNeeds you: no', self.NEXT, passes=0)
+                self.wake_turn(early=early, open_polls=open_polls)
+                cap = next(row for row in self.rows() if row.get('cap'))
+                if granted:
+                    request, = self.requests()
+                    self.assertIn(f'Commit under review: {self.NEXT}', request)
+                    self.assertNotIn('feedback_turn', cap)
+                    self.assertNotIn('review_prompts', cap)
+                else:
+                    self.assertEqual(self.requests(), [])
+                    self.assertEqual(cap['review_prompts'], [['review-grant', sent]])
+
+    def test_wake_seen_working_while_the_worker_reviews_another_tab_keeps_its_commit_turn(self):
+        """B1897: such a Working poll sets no 'seen_working', so the normal rules do not judge the turn before the wake."""
+        for agent, commit in product(('claude', 'codex'), (self.NEXT, self.HASH)):
+            with self.subTest(agent=agent, commit=commit):
+                self.setUp()
+                self.worker.update(agent=agent, registry='session-registry')
+                self.observe(**{'%13': 'Idle'})
+                self.unseen_turn('Committed.\n\nNeeds you: no', self.HASH)
+                self.finish_review(f'APPROVED {self.HASH}')
+                self.send.reset_mock()
+                self.unseen_turn('Committed.\n\nNeeds you: no', commit, passes=0)
+                rows = self.rows()
+                other = dict(next(row for row in rows if not row.get('cap')), worker='%14', worker_thread='other-thread',
+                             reviewer='%13', reviewer_thread=WORKER_THREAD, awaiting=True, request_id='0123abcd')
+                self.file.write_text(json.dumps([*rows, other]))
+                self.observe(**{'%13': 'Working'})
+                link = next(row for row in self.rows() if row.get('worker') == '%13' and not row.get('cap'))
+                self.assertTrue(link['turn_polled'])
+                self.assertFalse(link['seen_working'])
+                self.file.write_text(json.dumps([row for row in self.rows() if row.get('worker') == '%13']))
+                self.wake_turn()
+                self.assertEqual(len(self.requests()), int(commit == self.NEXT))
 
     def test_a_poll_that_saw_the_turn_or_an_old_link_is_not_judged_twice(self):
         self.worker['agent'] = 'claude'

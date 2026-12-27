@@ -3054,17 +3054,23 @@ def _missed_turn(link, cap, worker, turn_source, turn_reads, key):
         link['turn_at'] = finished
     if finished is None or known is None:
         return False
+    started = None
     if source in injected_prompts.WAKE_KINDS:
-        source, _, finished = prior[0][:3] if prior else (None, None, None)
+        source, started, finished = prior[0][:3] if prior else (None, None, None)
         if (not _is_time(finished) or finished <= known
                 or source in ('unknown', 'unknown-background', injected_prompts.UNKNOWN_RECEIPT)
-                or polled and finished >= link.get('working_since', 0)):  # the normal rules judge it
+                # '_step' judges a turn that ended inside a Working period it counted as work.
+                or polled and link['seen_working']
+                and finished >= link.get('working_since', link.get('created', float('inf')))):
             return False
     elif polled or link.get('initial_turn'):
         return False  # The first turn is already judged at an Idle poll, unless a wake hides it.
     feedback = cap.get('feedback_turn')
-    if feedback is not None and ['review-grant', feedback['sent_at']] in cap.get('review_prompts', ()):
-        return False  # A grant judges an idle worker's turn by its start: a turn from before the grant is not its work.
+    if (feedback is not None and ['review-grant', feedback['sent_at']] in cap.get('review_prompts', ())
+            and not (_is_time(started) and started >= feedback['sent_at'])):
+        # A grant judges an idle worker's turn by its start: a turn from before the grant is not its work. '_step' does
+        # that itself, unless a wake hides the turn: 'started' is set only then.
+        return False
     # A wake can follow before the next poll. The turn's finish then still belongs to this Working period.
     link['working_since'] = min(link.get('working_since', finished), finished)
     return True
