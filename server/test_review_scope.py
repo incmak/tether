@@ -518,10 +518,43 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         with self.assertRaises(server.commit_gate.GateError):
             server.commit_gate.install_hook(str(self.start), uninstall=True)
 
-    def test_commit_without_a_commit_msg_row_binds_nothing(self):
-        self.hooked_git('commit', '-qm', 'No row', '--no-verify', '--allow-empty', cwd=self.work)
-        self.assertEqual([json.loads(line)['event'] for line in self.log.read_text().splitlines()], ['commit'])
-        self.assertEqual(server.review_gate_records()[0], {})
+    def test_commit_without_a_commit_msg_row_binds_through_its_landing_record(self):
+        """B1857: cherry-pick, a plain rebase and commit --no-verify run only the post-commit hook."""
+        self.git('checkout', '-qb', 'side')
+        self.git('commit', '-qm', 'Side', '--allow-empty')
+        self.git('checkout', '-q', 'main')
+        self.git('commit', '-qm', 'Main', '--allow-empty')
+        follow_up = {**self.entry, 'review_after': 100, 'review_folder': str(self.start)}
+        for args in (('commit', '-qm', 'No row', '--no-verify', '--allow-empty'),
+                     ('cherry-pick', '--allow-empty', 'side'), ('rebase', '-q', 'main')):
+            self.log.write_bytes(b'')
+            self.hooked_git(*args, cwd=self.work)
+            rows = [json.loads(line) for line in self.log.read_text().splitlines()]
+            self.assertEqual({row['event'] for row in rows}, {'commit'})
+            head = self.git('rev-parse', 'HEAD', cwd=self.work)
+            for agent in server.REVIEW_GATE_AGENTS:
+                self.log.write_text(''.join(json.dumps({**row, 'source': agent}) + '\n' for row in rows))
+                for entry in ({**self.entry, 'agent': agent}, {**follow_up, 'agent': agent}):
+                    with self.subTest(args=args, agent=agent, follow_up='review_after' in entry):
+                        self.assertEqual(server.review_folder(entry), str(self.work))
+                        self.assertEqual(server.review_scope_of(entry)['commit'], head)
+                        # Another conversation, and a commit before the last request, bind nothing.
+                        self.assertEqual(server.review_folder({**entry, 'thread': HELPER_SESSION}), str(self.start))
+                late = {**follow_up, 'agent': agent, 'review_after': rows[-1]['at'] + 1}
+                self.assertEqual(server.review_folder(late), str(self.start))
+
+    def test_landing_record_without_a_conversation_binds_nothing(self):
+        """B1857: a deploy merge in the main checkout, or a record from an older gate."""
+        self.hooked_git('commit', '-qm', 'Landed', '--no-verify', '--allow-empty', cwd=self.work)
+        self.hooked_git('merge', '-q', '--ff-only', 'work', cwd=self.start)
+        rows = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual([(row['folder'], row.get('session')) for row in rows],
+                         [(str(self.work), SESSION), (str(self.start), None)])
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        for fields in ({'session': None}, {'source': 'terminal'}, {'commit': 'x'}, {'tree': None}, {'git_dir': None}):
+            with self.subTest(fields=fields):
+                self.log.write_text(json.dumps({**rows[0], **fields}) + '\n')
+                self.assertEqual(server.review_gate_records()[0], {})
 
     def test_tool_commits_bind_review_to_the_worktree_root_and_back_to_start(self):
         self.remove_commit_msg_hook()

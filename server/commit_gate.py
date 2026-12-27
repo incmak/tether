@@ -21,6 +21,8 @@ reflog entry in that worktree and a commit that matches the row's tree, parents,
 The new commit must be HEAD now or be the old HEAD of a later entry.
 A post-commit and a post-merge hook log each commit that Git made: its worktree, tree and Git process. A row that
 matches such a record is a confirmed landing. It needs no reflog, which git gc can rewrite later (B1019).
+Cherry-pick, rebase and commit --no-verify skip commit-msg. The landing record of an agent's commit then names the
+conversation itself, but not after a merge, a pull or a fast-forward: a deploy does those in the main checkout (B1857).
 The hook checks ordinary amendments. Claude's PreToolUse check can defer to the hook.
 PostToolUse matches each hook row to one landed commit by worktree, tree, all parents, message HMAC and dates.
 A merge skip row can lack the author date. PostToolUse checks uncovered commits and skips new merges.
@@ -2753,8 +2755,23 @@ def post_commit(env=os.environ, cwd=None, now=None):
         return
     oids = shown.stdout.split()
     if len(oids) == 2 and all(GIT_OID.fullmatch(oid) for oid in oids):
-        _log({'at': now, 'event': 'commit', 'via': 'post-commit', 'folder': cwd, 'git_dir': identity,
-              'commit': oids[0], 'tree': oids[1], **git_process})
+        record = {'at': now, 'event': 'commit', 'via': 'post-commit', 'folder': cwd, 'git_dir': identity,
+                  'commit': oids[0], 'tree': oids[1], **git_process}
+        source, session = _source_session(ancestors, env)
+        if session is not None and _made_here(cwd, oids[0]):
+            record.update(source=source, session=session)
+        _log(record)
+
+
+def _made_here(folder, oid):
+    """B1857: True when the newest HEAD reflog entry says that a commit, cherry-pick, revert or rebase made `oid`.
+    post-merge runs the same command as post-commit, so only the entry tells a merge or a fast-forward from these."""
+    shown = _git(folder, 'reflog', '-1', '--no-show-signature', '--format=%H %gs', 'HEAD', text=False)
+    if shown is None or shown.returncode:
+        return False
+    made, _, action = shown.stdout.partition(b' ')
+    return (made == oid.encode() and not action.startswith((b'merge ', b'pull'))
+            and COMMIT_REFLOG_ACTION.match(action) is not None)
 
 
 def landing_key(row):

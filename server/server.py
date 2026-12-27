@@ -579,11 +579,12 @@ def review_gate_records():
                 continue
             if not isinstance(row, dict):
                 continue
-            if row.get('event') == 'commit' and row.get('via') == 'post-commit':
+            posted = row.get('event') == 'commit' and row.get('via') == 'post-commit'
+            if posted:
                 oid, landing = row.get('commit'), commit_gate.landing_key(row)
-                if landing and isinstance(oid, str) and commit_gate.GIT_OID.fullmatch(oid):
-                    landings[landing] = oid
-                continue
+                if not landing or not isinstance(oid, str) or not commit_gate.GIT_OID.fullmatch(oid):
+                    continue
+                landings[landing] = oid  # B1857: a row that names a conversation is also a binding row below.
             tool = row.get('event') == 'landed'
             source = 'claude' if tool else row.get('source')
             session, folder, at = (row.get(field) for field in ('session', 'folder', 'at'))
@@ -597,7 +598,7 @@ def review_gate_records():
                         or '\0' in folder or not isinstance(oid, str) or not commit_gate.GIT_OID.fullmatch(oid)
                         or commit_gate.git_dir_key(row.get('git_dir')) is None):
                     continue
-            else:
+            elif not posted:
                 head = row.get('head')
                 if (row.get('via') != 'commit-msg' or row.get('verdict') == 'block'
                         or head is not None and not isinstance(head, str)):
