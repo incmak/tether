@@ -10,7 +10,7 @@ The agent stays in tmux when you leave your desk.
 - Answer approval and folder-trust prompts with their real options.
 - Switch between agent sessions and shell tabs.
 - Attach photos and files, select models, and view usage reports.
-- Use `!command` for shell commands in the session's folder.
+- Use `!command` for shell commands in the session's folder (Claude Code and Codex).
 - Keep one backlog across all sessions that you, Claude Code and Codex can all add to.
 - Use dictation and push notifications where supported.
 

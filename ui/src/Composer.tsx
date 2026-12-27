@@ -1,4 +1,5 @@
 import { terminalText } from './terminalText'
+import { hasShellMode } from './shellCommand'
 import { shortFolder } from './paneState'
 import { keyLabel } from './keys'
 import { history, loadHistory, remember } from './history'
@@ -142,7 +143,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
   const [uploading, setUploading] = useState('')
   const suggest = useRef<SuggestHandle>(null)
   // A line that starts with "!" runs as a shell command in the agent's terminal on the server. The box shows it as a terminal prompt.
-  const shellMode = pane.agent !== 'shell' && draft.startsWith('!')
+  const shellMode = hasShellMode(pane.agent) && draft.startsWith('!')
   const terminalInput = shellMode || pane.agent === 'shell'
   const canAttach = pane.agent !== 'shell' && pane.writable && !shellMode
   // Long pastes wait as badges above the box. Tap one to read it in place.
@@ -498,7 +499,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
       const raw = event.clipboardData.getData('text/plain'), pasted = terminalText(raw), box = event.currentTarget
       if (canAttach && !box.readOnly && longPaste(pasted)) { event.preventDefault(); setPastes(current => [...current, pasteOf(pasted, !draft.slice(0, box.selectionStart).trim())]) }
       else if (!box.readOnly && pasted !== raw) { event.preventDefault(); const start = box.selectionStart, end = box.selectionEnd; setDraft(draft.slice(0, start) + pasted + draft.slice(end)); requestAnimationFrame(() => { box.setSelectionRange(start + pasted.length, start + pasted.length) }) } }} ref={textarea} aria-label={pane.agent === 'shell' ? 'Run a command' : shellMode ? 'Shell command' : `Message ${chatTitle(pane)}`} aria-describedby={shellMode ? hintId : undefined} spellCheck={!terminalInput} autoCapitalize={terminalInput ? 'none' : undefined} autoCorrect={terminalInput ? 'off' : undefined} placeholder={hint ?? (pane.agent === 'shell' ? 'Run a command' : `Message ${chatTitle(pane)}`)} rows={1} value={draft} readOnly={listening || transcribing || sending} disabled={disabled} onChange={event => setDraft(event.target.value)} /></div>
-    <div className="composer-controls"><div>{!attachFirst && attachTools}{!uploading && !listening && !transcribing && options}<span className="composer-status" aria-live="polite">{uploading || (dictation.preparing ? 'Starting the mic…' : listening ? `${source === 'server' ? 'Server voice' : 'Browser voice'} · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : transcribing ? 'Converting (server)…' : pane.agent === 'shell' ? 'Terminal input' : shellMode ? 'Shell mode' : '')}</span>{!draft && !files.length && !pastes.length && pane.agent !== 'shell' && !listening && !transcribing && !uploading && <span className="composer-keys" aria-hidden="true"><span><kbd>↵</kbd> send</span><span><kbd>⇧↵</kbd> new line</span><span><kbd>/</kbd> commands</span><span><kbd>!</kbd> shell</span></span>}</div><div>
+    <div className="composer-controls"><div>{!attachFirst && attachTools}{!uploading && !listening && !transcribing && options}<span className="composer-status" aria-live="polite">{uploading || (dictation.preparing ? 'Starting the mic…' : listening ? `${source === 'server' ? 'Server voice' : 'Browser voice'} · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : transcribing ? 'Converting (server)…' : pane.agent === 'shell' ? 'Terminal input' : shellMode ? 'Shell mode' : '')}</span>{!draft && !files.length && !pastes.length && pane.agent !== 'shell' && !listening && !transcribing && !uploading && <span className="composer-keys" aria-hidden="true"><span><kbd>↵</kbd> send</span><span><kbd>⇧↵</kbd> new line</span><span><kbd>/</kbd> commands</span>{hasShellMode(pane.agent) && <span><kbd>!</kbd> shell</span>}</span>}</div><div>
       {micOk && canRecord && (transcribing
         ? <button type="button" className="icon-button mic active" aria-label="Stop converting and keep the live text" onClick={() => dictation.cancelConverting()}><X size={19} /></button>
         : <button type="button" className={`icon-button mic ${listening ? 'active' : ''}`} aria-label={listening ? 'Stop recording' : 'Start voice input'} aria-pressed={listening} aria-keyshortcuts="Alt+V" title={`${listening ? 'Stop recording' : 'Voice input'} (${keyLabel('⌥V')})`} disabled={disabled || sending} onClick={() => void toggleMic()}>{listening ? <Square size={18} /> : <Mic size={20} />}</button>)}
