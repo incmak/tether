@@ -12,7 +12,7 @@ The person sets the mode in Settings. Nothing else changes it.
   paths.COMMIT_GATE_LOG                     one JSON line per check and per landed commit. No message text.
   paths.CACHE/commit-gate/<session>.json    denial count and pending commits.
 
-The installed Git commit-msg hook checks the final message file for Claude, Codex and terminal commits.
+The installed Git commit-msg hook checks the final message file for Claude, Codex, Antigravity and terminal commits.
 It logs one verdict and skips merges, replays that invoke the hook, and fixup, squash and amend! commits.
 The hook records the index tree, HEAD, the HEAD reflog position, the per-worktree Git directory and the Git
 process identity before Git makes the commit. Review binding skips proven aborts and waits on pending or uncertain
@@ -2426,6 +2426,8 @@ def _hook_git_alive(row, *, deadline):
     linux = sys.platform.startswith('linux')
     if type(pid) is not int or pid <= 0:
         return None
+    if 'pid_ns' in row and row['pid_ns'] != _pid_namespace():
+        return None  # B1313: a pid from a sandbox names another process here, or none.
     if linux:
         if type(expected) is not int or expected < 0:
             return None  # Rows from before B369 round 5 stored a wall-clock time: unknown.
@@ -2524,6 +2526,11 @@ def _source_session(ancestors, env):
         elif env.get('CLAUDE_CODE_SESSION_ID') or env.get('CLAUDECODE') == '1':
             source = 'claude'
         else:
+            # B1313: the agy sandbox hides the agent process, so only its variables name the conversation. A subagent
+            # has its own conversation; the root is the one that the tab shows.
+            for name in ('ANTIGRAVITY_ROOT_CONVERSATION_ID', 'ANTIGRAVITY_CONVERSATION_ID'):
+                if SESSION.fullmatch(env.get(name, '')):
+                    return 'antigravity', env[name]
             return 'terminal', None
         pid = None
     session = env.get('CLAUDE_CODE_SESSION_ID' if source == 'claude' else 'CODEX_THREAD_ID', '')
@@ -2544,6 +2551,14 @@ def _message_verdict(lines):
     if subject.startswith(FIXUP_PREFIXES):
         return 'skip', 'fixup'
     return ('would_block', 'no-line') if stamp.message_status('\n'.join(lines)) == 'missing' else ('pass', '')
+
+
+def _pid_namespace():
+    """The number of this process's PID namespace, or None. An agent sandbox can have its own (B1313)."""
+    try:
+        return os.stat('/proc/self/ns/pid').st_ino if sys.platform.startswith('linux') else None
+    except OSError:
+        return None
 
 
 def _git_process(ancestors):
@@ -2670,6 +2685,8 @@ def commit_msg(path, env=os.environ, cwd=None, now=None):
         if git_process is not None and git_process.started is not None:
             record['started'] = math.floor(git_process.started) - 1  # Allow for clock tick rounding.
         record.update(_git_process(ancestors))
+        if (namespace := _pid_namespace()) is not None:
+            record['pid_ns'] = namespace
         if env.get('GIT_COMMITTER_DATE'):
             ident = _git(cwd, 'var', 'GIT_COMMITTER_IDENT', env=env)
             date = (re.search(r' (\d+ [+-]\d{4})\Z', ident.stdout.rstrip('\n'))

@@ -2871,6 +2871,29 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
     def test_in_flight_commit_that_exits_without_landing_uses_older_row(self):
         self.check_in_flight_commit(land=False)
 
+    def test_antigravity_commit_in_another_worktree_is_the_review_folder(self):
+        """B1313: the tab stays in the main checkout while its agent commits in a worktree."""
+        entry = {**self.entry, 'agent': 'antigravity'}
+        follow_up = {**entry, 'review_after': 100, 'review_folder': str(self.start)}
+        for source, session, expected in (('antigravity', SESSION, self.work), ('antigravity', HELPER_SESSION, self.start),
+                                          ('claude', SESSION, self.start)):
+            self.log.write_bytes(self.line(source=source, session=session))
+            for request in (entry, follow_up):
+                with self.subTest(source=source, session=session, follow_up='review_after' in request):
+                    self.assertEqual(server.review_folder(request), str(expected))
+        self.log.write_bytes(self.line(source='antigravity'))
+        self.assertEqual(server.review_scope_of(entry)['commit'], self.git('rev-parse', 'HEAD', cwd=self.work))
+
+    def test_antigravity_commit_that_the_sandbox_hides_holds_the_request(self):
+        """B1313: a Git pid from the sandbox does not exist here, which is no proof that the commit was aborted."""
+        entry = {**self.entry, 'agent': 'antigravity'}
+        attempt = self.gate_fields(self.work, 'Still running')
+        self.log.write_bytes(self.line(source='antigravity', **attempt))
+        self.assertEqual(server.review_folder(entry), str(self.start))
+        self.log.write_bytes(self.line(source='antigravity', pid_ns=-1, **attempt))
+        self.assertIsNone(server.review_folder(entry))
+        self.assertIsInstance(server._review_target(entry)[0], review_links.ScopeUnconfirmed)
+
     def test_landing_cache_does_not_confirm_a_same_time_row_with_another_message(self):
         self.log.write_bytes(self.line())
         row, = server.review_gate_records()[0]['claude', SESSION]

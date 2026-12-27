@@ -137,7 +137,7 @@ class CommitMsgHook(unittest.TestCase):
         for folder in (self.repo, self.home, self.config, self.socket):
             folder.mkdir()
         self.env = {key: value for key, value in os.environ.items()
-                    if not key.startswith('GIT_') and key not in {
+                    if not key.startswith(('GIT_', 'ANTIGRAVITY_')) and key not in {
                         'TMUX', 'TMUX_PANE', 'CLAUDE_CODE_SESSION_ID', 'CLAUDECODE', 'CODEX_THREAD_ID',
                         'CODEX_SESSION_ID', 'CLAUDE_PID', 'MOBILE_TMUX_TMUX', 'TETHER_PYTHON',
                     }}
@@ -248,6 +248,7 @@ sys.exit(main(sys.argv[2:]))
         started = check.pop('started')
         self.assertGreater(check.pop('git_pid'), 0)
         self.assertTrue(check.pop('git_started'))
+        self.assertEqual(check.pop('pid_ns', None), commit_gate._pid_namespace())
         author_date, committed = self.git('log', '-1', '--date=raw', '--format=%ad%n%ct').stdout.splitlines()
         self.assertIs(type(started), int)
         self.assertLessEqual(started, int(committed))
@@ -577,6 +578,16 @@ sys.exit(main(sys.argv[2:]))
                 kwargs = {'side_effect': result} if isinstance(result, BaseException) else {'return_value': result}
                 with self.subTest(mac=repr(result)), mock.patch.object(commit_gate.subprocess, 'run', **kwargs):
                     self.assertIs(commit_gate._hook_git_alive(mac_row, deadline=deadline), expected)
+
+    def test_hook_git_alive_is_unknown_for_a_pid_from_another_namespace(self):
+        """B1313: a sandboxed Git that still runs must not look like an exited Git."""
+        row = {'git_pid': 32, 'git_started': 100}
+        with (mock.patch.object(commit_gate.sys, 'platform', 'linux'),
+              mock.patch.object(commit_gate, '_pid_namespace', return_value=7),
+              mock.patch.object(commit_gate, '_linux_start_ticks', side_effect=FileNotFoundError())):
+            for fields, expected in (({}, False), ({'pid_ns': 7}, False), ({'pid_ns': 8}, None), ({'pid_ns': None}, None)):
+                with self.subTest(fields=fields):
+                    self.assertIs(commit_gate._hook_git_alive({**row, **fields}, deadline=time.monotonic() + 5), expected)
 
     def test_record_landed_uses_all_reflog_entries_for_the_same_commit(self):
         date = '2000-01-01T00:00:00+00:00'
@@ -2177,6 +2188,23 @@ time.sleep(20)
         self.commit('-m', 'no stamp', command=self.agent('claude'))
         self.assertEqual([(row['source'], row['session']) for row in self.rows()],
                          [('codex', SESSION)] * 3 + [('claude', 'other-session')])
+
+    def test_antigravity_source_is_the_root_conversation(self):
+        """B1313: the agy sandbox hides the agent process, and a subagent has its own conversation."""
+        self.install()
+        root, child = SESSION, 'other-session'
+        for env, expected in (
+                ({'ANTIGRAVITY_ROOT_CONVERSATION_ID': root, 'ANTIGRAVITY_CONVERSATION_ID': child}, ('antigravity', root)),
+                ({'ANTIGRAVITY_CONVERSATION_ID': root}, ('antigravity', root)),
+                ({'ANTIGRAVITY_ROOT_CONVERSATION_ID': '../x', 'ANTIGRAVITY_CONVERSATION_ID': root}, ('antigravity', root)),
+                ({'ANTIGRAVITY_ROOT_CONVERSATION_ID': '', 'ANTIGRAVITY_CONVERSATION_ID': '../x'}, ('terminal', None)),
+                # An agent that Antigravity started owns its commits.
+                ({'ANTIGRAVITY_ROOT_CONVERSATION_ID': root, 'CLAUDE_CODE_SESSION_ID': child}, ('claude', child)),
+                ({'ANTIGRAVITY_ROOT_CONVERSATION_ID': root, 'CODEX_THREAD_ID': child}, ('codex', child))):
+            with self.subTest(env=env), mock.patch.dict(self.env, env):
+                self.commit('-m', 'no stamp')
+                row = self.rows()[-1]
+                self.assertEqual((row['source'], row['session']), expected)
 
     def test_agent_without_valid_id_uses_its_ancestor_pid(self):
         self.install()

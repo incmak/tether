@@ -485,6 +485,7 @@ REVIEW_GATE_LANDED_MAX = 4096
 REVIEW_GATE_LANDED_BYTES = REVIEW_GATE_LANDED_MAX * 80 + 2  # 64 hex digits, the value, and JSON punctuation per entry
 REVIEW_GATE_LANDED_LOCK = threading.Lock()
 REVIEW_GATE_SECONDS = 1.5
+REVIEW_GATE_AGENTS = ('claude', 'codex', 'antigravity')  # the sources whose gate rows name a conversation
 
 
 def _review_gate_metadata(path):
@@ -586,7 +587,7 @@ def review_gate_records():
             tool = row.get('event') == 'landed'
             source = 'claude' if tool else row.get('source')
             session, folder, at = (row.get(field) for field in ('session', 'folder', 'at'))
-            if (source not in ('claude', 'codex') or not isinstance(session, str) or not review_links.UUID.fullmatch(session)
+            if (source not in REVIEW_GATE_AGENTS or not isinstance(session, str) or not review_links.UUID.fullmatch(session)
                     or not isinstance(folder, str) or not os.path.isabs(folder)
                     or type(at) not in (int, float) or type(at) is float and not math.isfinite(at) or at <= 0):
                 continue
@@ -754,7 +755,7 @@ def _review_target(entry):
     thread = helper_tabs._thread(entry)
     started = entry.get('process_start')
     use_gate = after is not None if follow_up else started
-    if source in ('claude', 'codex') and thread and not entry.get('codex_unresolved') and use_gate:
+    if source in REVIEW_GATE_AGENTS and thread and not entry.get('codex_unresolved') and use_gate:
         threshold = after
         if not follow_up:
             try:
