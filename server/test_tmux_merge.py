@@ -1149,15 +1149,17 @@ class TmuxMergeTests(unittest.TestCase):
 
         def run(argv, **kwargs):
             if argv[1] == 'new-session':
-                kwargs['timeout'] = 0.5  # The hook waits on a signal, independent of the client deadline.
-                try:
-                    return self.run_tmux(argv, **kwargs)
-                except subprocess.TimeoutExpired as exc:
-                    self.assertRegex(exc.stdout, rb'^\$[0-9]+\t%[0-9]+\n$')
-                    _, placeholder = exc.stdout.decode().strip().split('\t')
-                    marker = self.tmux('display-message', '-p', '-t', placeholder, '#{@tether_breakout}')
-                    self.assertEqual((marker.returncode, marker.stdout), (0, '\n'))
-                    raise
+                # The hook holds the client after it prints the new ids. Read them, then end the client as a timeout does.
+                with subprocess.Popen([argv[0], '-N', '-S', self.private.socket, '-f', '/dev/null', *argv[1:]],
+                                      env=self.private.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as client:
+                    output = client.stdout.readline()
+                    self.assertIsNone(client.poll())
+                    client.kill()
+                self.assertRegex(output, rb'^\$[0-9]+\t%[0-9]+\n$')
+                _, placeholder = output.decode().strip().split('\t')
+                marker = self.tmux('display-message', '-p', '-t', placeholder, '#{@tether_breakout}')
+                self.assertEqual((marker.returncode, marker.stdout), (0, '\n'))
+                raise subprocess.TimeoutExpired(argv, kwargs['timeout'], output=output)
             return self.run_tmux(argv, **kwargs)
 
         with self.assertRaisesRegex(RuntimeError, r'^Could not start a session\. A session “Review” may be left open\.$'):

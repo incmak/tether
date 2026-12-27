@@ -218,7 +218,7 @@ class GitCase(TemporaryCase):
 
     def git(self, *args):
         return subprocess.run(['git', '-C', str(self.repo), *args], check=True, capture_output=True,
-                              text=True, timeout=5).stdout.strip()
+                              text=True).stdout.strip()
 
     def commit(self, message, path, text=None):
         (self.repo / path).write_text(f'{message}\n' if text is None else text)

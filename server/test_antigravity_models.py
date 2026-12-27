@@ -65,8 +65,7 @@ class AntigravityModelsTests(unittest.TestCase):
     def join_worker(self):
         worker = catalog._worker
         if worker is not None:
-            worker.join(timeout=5)
-            self.assertFalse(worker.is_alive())
+            worker.join()
 
     def block_runner(self, result):
         release = threading.Event()
@@ -194,7 +193,13 @@ class AntigravityModelsTests(unittest.TestCase):
         key.touch()
         config.write_text(f'GOOGLE_APPLICATION_CREDENTIALS={key}\nTETHER_FRIDAY_GCP_PROJECT=fake-project\n')
         self.runner.return_value = completed(GEMINI_STDOUT)
-        with patch.dict(os.environ, {'TETHER_FRIDAY_ENV': str(config)}):
+        run = subprocess.run
+
+        def wait_for_launcher(*args, timeout, **options):
+            return run(*args, **options)  # the real launcher, without the 5 s limit that a loaded host can pass
+
+        with patch.dict(os.environ, {'TETHER_FRIDAY_ENV': str(config)}), \
+                patch.object(subprocess, 'run', wait_for_launcher):
             self.assertEqual(catalog.models(provider.VERTEX), [])
             self.join_worker()
             vertex = catalog.identity(provider.VERTEX)

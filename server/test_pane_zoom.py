@@ -365,10 +365,7 @@ pane_view.zoom_leave(view)
 
     def test_discover_hides_placeholder_keeps_position_and_pane_options(self):
         import agents
-        def run(arguments, **kwargs):
-            if arguments[0] == pane_view.paths.TMUX:
-                return self.tmux(*arguments[1:])
-            return subprocess.run(arguments, **kwargs)
+        run = self.private.run
         before = agents.discover({}, run)
         self.tmux('set-option', '-p', '-t', self.pane, '@chat_name', 'My chat').check_returncode()
         self.tmux('set-option', '-p', '-t', self.pane, '@chat_icon', 'terminal').check_returncode()
@@ -396,9 +393,7 @@ pane_view.zoom_leave(view)
         import agents
         before = self.home_layout()
         self.killed_view()
-        def run(arguments, **kwargs):
-            return self.tmux(*arguments[1:]) if arguments[0] == pane_view.paths.TMUX else subprocess.run(arguments, **kwargs)
-        entries = agents.discover({}, run)
+        entries = agents.discover({}, self.private.run)
         self.assertEqual(self.home_layout(), before)
         self.assertEqual(len(entries), 3)
 

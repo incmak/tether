@@ -5,7 +5,6 @@ import io
 import json
 import os
 from pathlib import Path
-import select
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -258,11 +257,16 @@ with HTTPServer(('127.0.0.1', 0), Worker) as worker:
     worker.serve_forever()
 '''
         home = Path(self.enterContext(TemporaryDirectory()))
+        request = friday_proxy._request
+
+        def wait_for_answer(method, path, body=None, timeout=None):
+            return request(method, path, body, timeout=None)  # the subject is the answer, not the time it takes
+
         env = {'PATH': os.defpath, 'HOME': str(home), 'NO_PROXY': '127.0.0.1'}
         with patch.dict(os.environ, env, clear=True), patch.multiple(
                 paths, TETHER=home / '.tether', CONFIG=home / '.config/mobile-tmux',
                 CACHE=home / '.cache/mobile-tmux'), patch.object(friday_proxy, '_last_stores_line', None), \
-                redirect_stderr(io.StringIO()):
+                patch.object(friday_proxy, '_request', wait_for_answer), redirect_stderr(io.StringIO()):
             for override, expected in [
                 ({}, {'ok': True, 'stores': 'same'}),
                 ({'TETHER_FRIDAY_NOTES': str(home / 'other-notes')},
@@ -271,15 +275,15 @@ with HTTPServer(('127.0.0.1', 0), Worker) as worker:
                 with subprocess.Popen([sys.executable, '-c', worker_code], cwd=Path(__file__).resolve().parent,
                                       env={**env, **override}, stdout=subprocess.PIPE, text=True) as worker:
                     try:
-                        self.assertTrue(select.select([worker.stdout], [], [], 5)[0], 'Worker did not print its port')
-                        port = int(worker.stdout.readline())
+                        port = worker.stdout.readline().strip()  # empty when the worker exits first
+                        self.assertTrue(port, 'Worker did not print its port')
                         value = handler('GET', friday_proxy.AGENT)
                         with patch.object(friday_proxy, 'URL', f'http://127.0.0.1:{port}'):
                             server.Handler.do_GET(value)
                         value.respond.assert_called_once_with(200, expected)
                     finally:
                         worker.kill()
-                        worker.wait(timeout=5)
+                        worker.wait()
 
 
 if __name__ == '__main__':

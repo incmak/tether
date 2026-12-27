@@ -15308,17 +15308,23 @@ class ServerWatcherTests(unittest.TestCase):
     def test_fingerprint_rejects_failed_streamed_commands(self):
         with tempfile.TemporaryDirectory() as root:
             folder, _ = self.make_repository(root)
-            popen = subprocess.Popen
-            hash_command = review_scope._hash_command
-            for case, script, exit_code, timed_out in (
-                ('start failure', None, None, False),
-                ('stderr', 'import sys; sys.stderr.buffer.write(b"x" * (1024 * 1024)); print("partial")', 0, False),
-                ('nonzero exit', 'print("partial"); raise SystemExit(7)', 7, False),
-                ('busy pipes', 'import os\nwhile True: os.write(1, b"x" * 65536)', -signal.SIGKILL, True),
+            popen, run = subprocess.Popen, subprocess.run
+
+            def wait_for_git(*args, timeout, **kwargs):
+                return run(*args, **kwargs)
+
+            # The clock stands still, so load cannot use up the budget of a real git command. Only the fake diff
+            # moves it: `clock` lists the times read after the diff starts, and the last one stays.
+            limit = review_scope.TIMEOUT
+            for case, script, exit_code, clock in (
+                ('start failure', None, None, (0,)),
+                ('stderr', 'import sys; sys.stderr.buffer.write(b"x" * (1024 * 1024)); print("partial")', 0, (0,)),
+                ('nonzero exit', 'print("partial"); raise SystemExit(7)', 7, (0,)),
+                ('busy pipes', 'import os\nwhile True: os.write(1, b"x" * 65536)', -signal.SIGKILL, (0, limit)),
                 ('closed pipes', 'import os; os.close(1); os.close(2); fd, writer = os.pipe(); os.read(fd, 1)',
-                 -signal.SIGKILL, True),
+                 -signal.SIGKILL, (limit - .01,)),
             ):
-                child = None
+                child, times = None, list(clock)
 
                 def start(argv, **kwargs):
                     nonlocal child
@@ -15326,16 +15332,17 @@ class ServerWatcherTests(unittest.TestCase):
                         return popen(argv, **kwargs)
                     if script is None:
                         raise OSError('could not start git')
-                    # Let a broken timeout fail the test instead of leaving an endless fake command.
-                    child = popen([sys.executable, '-c', 'import signal; signal.alarm(5)\n' + script], **kwargs)
+                    child = popen([sys.executable, '-c', script], **kwargs)
                     return child
 
-                def run_hash(*args):
-                    with patch.object(review_scope, 'TIMEOUT', 0.2 if timed_out else review_scope.TIMEOUT):
-                        return hash_command(*args)
+                def monotonic():
+                    if child is None:
+                        return 0
+                    return times.pop(0) if len(times) > 1 else times[0]
 
                 with self.subTest(case=case), patch.object(subprocess, 'Popen', start), \
-                        patch.object(review_scope, '_hash_command', run_hash):
+                        patch.object(subprocess, 'run', wait_for_git), \
+                        patch.object(review_scope, 'time', Mock(monotonic=monotonic)):
                     self.assertIsNone(review_scope.fingerprint(folder))
                     if script is not None:
                         self.assertIsNotNone(child)
