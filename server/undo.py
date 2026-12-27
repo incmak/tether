@@ -22,7 +22,6 @@ import sys
 import threading
 import time
 from collections import namedtuple
-from contextlib import nullcontext
 from dataclasses import replace
 
 import auto_resume
@@ -2342,11 +2341,45 @@ def view(entry, env=None, check=True, *, found=None):
     return shown
 
 
-def history(env, check=True, *, close_lock=None):
-    # The send lock excludes a first close, and the run lock excludes a Redo while we read its journal.
-    with close_lock or nullcontext(), _RUN_LOCK:
+def _settled_entries(env):
+    """The caller holds the send lock, which excludes a first close. The run lock excludes a Redo."""
+    with _RUN_LOCK:
         env.forget()
-        found, _ = _resolve_pending_closes(undo_store.entries(), env)
+        return _resolve_pending_closes(undo_store.entries(), env)[0]
+
+
+def _entries_during_write():
+    """The history while a send or a close holds the send lock. Settle nothing: a close that still runs would look
+    failed. Leave that close out until its writer saves the outcome. A close whose writer ended without one stays."""
+    no_redo = _RUN_LOCK.acquire(blocking=False)
+    try:
+        found = undo_store.entries()
+    finally:
+        if no_redo:
+            _RUN_LOCK.release()
+    found = [entry for entry in found if entry.get('close_checkpoint') != 'staged']
+    if not no_redo:
+        for entry in found:
+            redo = entry.get('redo_close')
+            if redo and redo['pending']:
+                if redo['actions']:
+                    redo['pending'] = None
+                else:
+                    del entry['redo_close']
+    return found
+
+
+def history(env, check=True, *, close_lock=None):
+    """check=False (the Undo buttons) never waits for close_lock, which a long send can hold (B1710)."""
+    if close_lock is None:
+        found = _settled_entries(env)
+    elif close_lock.acquire(blocking=check):
+        try:
+            found = _settled_entries(env)
+        finally:
+            close_lock.release()
+    else:
+        found = _entries_during_write()
     next_undo, next_redo = next_target('undo', found), next_target('redo', found)
     label = lambda entry_id: entry_id and undo_store.find(found, entry_id)['label']  # noqa: E731
     return {'entries': [view(entry, env, check, found=found) for entry in reversed(found)],

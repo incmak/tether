@@ -23,6 +23,7 @@ import paths
 import prefs_sync
 import projects
 import review_links
+import send_timing
 import sleep_state
 import undo
 import undo_api
@@ -47,6 +48,23 @@ class Private(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
             self.addCleanup(patch.stop)
+
+
+class NoWaitLock(send_timing.SendLock):
+    """A SEND_LOCK that raises when a read would wait for its holder, so no test needs a time limit to see it."""
+
+    def _acquire(self, caller, blocking, timeout):
+        if blocking and self.locked():
+            raise AssertionError('The read waits for SEND_LOCK')
+        return super()._acquire(caller, blocking, timeout)
+
+
+def brief_read(lock, run=mock.Mock(side_effect=AssertionError('The read ran tmux'))):
+    respond = mock.Mock()
+    undo_api.get(SimpleNamespace(path=undo_api.PATH + '?brief=1', respond=respond), undo.Env(run=run), lock)
+    (status, body), = (call.args for call in respond.call_args_list)
+    assert status == 200, body
+    return body
 
 
 class StoreTests(Private):
@@ -318,6 +336,65 @@ class CloseRedoTests(Private):
                     self.assertEqual(undo_store.entries(), before)
                     self.assertEqual(undo.run('redo', None, env)['id'], earlier)
                     self.assertEqual(prefs_sync.load()['prefs']['order'], ['b', 'a'])
+
+    def test_brief_read_during_a_first_close_answers_and_leaves_the_close_alone(self):
+        tab = {'pane': '%2', 'name': 'Fixture', 'server': '1:2', 'session': 'Work'}
+        saved = {'session_id': '$2', 'name': 'Work', 'tabs': [tab]}
+        for session in (False, True):
+            with self.subTest(session=session):
+                undo_store.edit(list.clear)
+                earlier = undo_store.record('prefs.order', 'Earlier step', key='order', sub=None, old=[], new=[])
+                lock, reads = NoWaitLock(), []
+
+                def close():
+                    before = undo_store.entries()
+                    self.assertEqual(before[-1]['close_checkpoint'], 'staged')
+                    reads.append(brief_read(lock))
+                    self.assertEqual(undo_store.entries(), before)
+
+                with (lock, mock.patch.object(undo, 'note_released'), mock.patch.object(undo.helper_close, 'release_reviews'),
+                      mock.patch.object(undo.helper_close, 'release_agy_hooks')):
+                    if session:
+                        closed = undo.close_session('$2', mock.Mock(), saved, ['%2'], close)
+                    else:
+                        closed = undo.close_tab('%2', mock.Mock(), tab, 'Fixture', close=close)
+                    self.assertEqual(brief_read(lock)['next_undo'], closed)
+                self.assertEqual([(read['next_undo'], len(read['entries'])) for read in reads], [(earlier['id'], 1)])
+
+    def test_brief_read_during_a_redo_close_answers_and_leaves_the_close_alone(self):
+        for done in ([], [{'kind': 'tab.close', 'tab': {'pane': '%1'}}]):
+            with self.subTest(done=len(done)):
+                undo_store.edit(list.clear)
+                earlier = undo_store.record('prefs.order', 'Earlier step', key='order', sub=None, old=[], new=[])
+                step = undo_store.record('tab.close', 'Closed fixture', tab={'pane': '%2'})
+                pending = {'target': '%3', 'server': '1:2', 'session': False,
+                           'actions': [*done, {'kind': 'tab.close', 'tab': {'pane': '%3'}, 'pending': True}]}
+                undo_store.edit(lambda found: found[-1].update(state='undone', redo=True, undone_at=time.time(),
+                                                               redo_close={'actions': done, 'pending': pending}))
+                before, lock = undo_store.entries(), NoWaitLock()
+                with lock:
+                    with undo._RUN_LOCK:  # as undo.run holds it for the whole Redo
+                        read = brief_read(lock)
+                    self.assertEqual(read['next_undo'], (step if done else earlier)['id'])
+                    self.assertEqual(read['next_redo'], step['id'])
+                    # The Redo ended without an answer from tmux, and a send holds the lock now.
+                    read = brief_read(lock)
+                    self.assertEqual((read['next_undo'], read['next_redo']), (step['id'], None))
+                self.assertEqual(undo_store.entries(), before)
+
+    def test_brief_read_settles_a_close_with_an_unknown_outcome_only_when_the_lock_is_free(self):
+        earlier = undo_store.record('prefs.order', 'Earlier step', key='order', sub=None, old=[], new=[])
+        tab = {'pane': '%2', 'name': 'Fixture', 'server': '1:2'}
+        unknown = undo_store.checkpoint(None, 'Closed tab', [{'kind': 'tab.close', 'tab': tab, 'pending': True}],
+                                        server='1:2', status='unknown')
+        before, lock = undo_store.entries(), NoWaitLock()
+        with lock:
+            self.assertEqual(brief_read(lock)['next_undo'], unknown)
+        self.assertEqual(undo_store.entries(), before)
+        with mock.patch.object(undo, 'kill_outcome', return_value=False):
+            self.assertEqual(brief_read(lock)['next_undo'], earlier['id'])
+        self.assertEqual(undo_store.entries(), [earlier])
+        self.assertFalse(lock.locked())
 
     def test_a_failed_checkpoint_does_not_evict_history_at_the_limit(self):
         with mock.patch.object(undo_store, 'LIMIT', 1):
