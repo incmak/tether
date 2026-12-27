@@ -1371,6 +1371,8 @@ def _keep_paused(cap, link, reviewer, last_reply, reply=None):
             _raise_stall(link, secrets.token_hex(4), reply)
             return
     if reply and reply.strip():
+        if DEFERRED.match(reply.strip()):
+            return  # as in _read_late: a deferral has no findings, and the link stays
         _add_late(cap, link, request or secrets.token_hex(4), paused=True, reply=_bounded_reply(reply.strip(), reviewer),
                   replied_at=time.time(), source=_reply_source(reviewer))
     elif request and reply is None:

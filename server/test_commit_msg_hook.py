@@ -2197,6 +2197,65 @@ time.sleep(100000)
                 row = self.rows()[-1]
                 self.assertEqual((row['source'], row['session']), expected)
 
+    def landing_record(self, *args, command=('git',)):
+        """The one post-commit or post-merge record that a Git command writes."""
+        before = self.log.read_text().splitlines() if self.log.exists() else []
+        self.git(*args, command=command)
+        rows = [json.loads(line) for line in self.log.read_text().splitlines()[len(before):]]
+        row, = [row for row in rows if row['event'] == 'commit']
+        self.assertEqual(row['commit'], self.git('rev-parse', 'HEAD').stdout.strip())
+        self.assertEqual([row for row in rows if row['event'] == 'check'], [])  # no commit-msg row
+        return row.get('source'), row.get('session')
+
+    def test_landing_record_names_the_conversation_of_a_commit_without_a_commit_msg_row(self):
+        """B1857: cherry-pick, revert, rebase and commit --no-verify run only post-commit."""
+        self.commit('-m', 'base')
+        self.git('checkout', '-qb', 'side')
+        self.write_file('side')
+        self.commit('-m', 'side')
+        self.git('checkout', '-q', 'main')
+        self.commit('-m', 'main')
+        self.install()
+        codex = self.agent('codex')
+        for env, command, expected in (
+                ({'CODEX_THREAD_ID': SESSION}, codex, ('codex', SESSION)),
+                ({'ANTIGRAVITY_ROOT_CONVERSATION_ID': SESSION}, ('git',), ('antigravity', SESSION)),
+                ({'CLAUDE_CODE_SESSION_ID': SESSION}, ('git',), ('claude', SESSION)),
+                ({}, ('git',), (None, None))):
+            with self.subTest(expected=expected), mock.patch.dict(self.env, env):
+                name = expected[0] or 'terminal'
+                for branch, start in ((f'{name}-pick', 'main'), (f'{name}-rebase', 'side')):
+                    self.git('checkout', '-qb', branch, start)
+                    if start == 'main':
+                        self.assertEqual(self.landing_record('cherry-pick', 'side', command=command), expected)
+                        self.assertEqual(self.landing_record('commit', '--no-verify', '--allow-empty', '-m', 'x',
+                                                             command=command), expected)
+                        self.assertEqual(self.landing_record('commit', '--no-verify', '--amend', '--allow-empty', '-m', 'y',
+                                                             command=command), expected)
+                    else:
+                        self.assertEqual(self.landing_record('rebase', 'main', command=command), expected)
+
+    def test_landing_record_of_a_merge_or_unknown_action_names_no_conversation(self):
+        """B1857: post-merge runs the same command. A deploy merge in the main checkout must not bind a review to it."""
+        self.commit('-m', 'base')
+        self.git('checkout', '-qb', 'side')
+        self.commit('-m', 'side')
+        self.git('checkout', '-q', 'main')
+        self.install()
+        self.env['CODEX_THREAD_ID'] = SESSION
+        nobody = (None, None)
+        self.assertEqual(self.landing_record('merge', '--ff-only', 'side'), nobody)
+        self.git('checkout', '-qb', 'other', 'HEAD^')
+        self.assertEqual(self.landing_record('merge', '--no-ff', '--no-verify', '-m', 'merge', 'side'), nobody)
+        self.git('checkout', '-qb', 'pulled', 'HEAD^')
+        self.assertEqual(self.landing_record('pull', '-q', '--ff-only', str(self.repo), 'side'), nobody)
+        with mock.patch.dict(self.env, {'GIT_REFLOG_ACTION': 'custom'}):
+            self.assertEqual(self.landing_record('commit', '--no-verify', '--allow-empty', '-m', 'x'), nobody)
+        self.git('config', 'core.logAllRefUpdates', 'false')
+        self.git('checkout', '-q', '--detach')
+        (self.repo / '.git' / 'logs' / 'HEAD').unlink()
+        self.assertEqual(self.landing_record('commit', '--no-verify', '--allow-empty', '-m', 'y'), nobody)
+
     def test_agent_without_valid_id_uses_its_ancestor_pid(self):
         self.install()
         self.env['CODEX_THREAD_ID'] = '../invalid'

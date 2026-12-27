@@ -279,6 +279,8 @@ own `commit-msg` hook, the installer gives you a line to add before the hook exi
 `--uninstall` to remove the Tether hooks. Both forms let the commit through if the gate takes more than 10 seconds.
 The installer also adds `post-commit` and `post-merge` hooks. They record each landed commit, so a review can
 still find it after `git gc` rewrites the reflog.
+For an agent's cherry-pick, rebase or `commit --no-verify`, which skip `commit-msg`, that record also names the
+conversation, so the review request names the right commit and worktree. A merge or a fast-forward does not name it.
 For the line in your own hook, the helper uses `python3` unless you set `TETHER_PYTHON`.
 
 ## Review gate

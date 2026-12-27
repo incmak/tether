@@ -9289,6 +9289,38 @@ class ReviewLinksTests(unittest.TestCase):
                         self.assertIsNotNone(stalled)
                         self.assertEqual(self.late_reviews(), [])
 
+    def test_deferral_in_a_paused_review_is_not_kept_as_findings(self):
+        """B1844: "Send latest reply" and an open request drop a deferral in the same way."""
+        deferral = '  DEFERRED: waiting for the commit.'
+        for case, forwarded in product(self.PAUSES, (True, False)):
+            with self.subTest(case=case, forwarded=forwarded):
+                self.send.reset_mock()
+                link, counts = self.pause_open_review(case)
+                if forwarded:
+                    rows = self.rows()
+                    row = next(row for row in rows if row.get('reviewer'))
+                    row.pop('request_id')
+                    row['send_reply'] = review_links._digest(deferral)
+                    self.file.write_text(json.dumps(rows))
+                    self.reply.return_value = deferral
+                else:
+                    self.anchored_reply = deferral
+                for _ in range(3):
+                    self.observe(**{'%12': 'Idle', '%13': 'Idle'})
+                with self.later(review_links.LATE_LOST + 1):
+                    self.observe()
+                    self.observe()
+                self.assertEqual(self.late_reviews(), [])
+                self.assertEqual(self.worker_texts(), [])
+                self.assertNotIn('Late review verdict', [call.args[0] for call in self.alert.call_args_list])
+                kept, = self.links()
+                self.assertEqual(kept['reviewer'], link['reviewer'])
+                self.assertFalse(kept['awaiting'])
+                self.assertIsNone(kept.get('stalled'))
+                self.assertEqual(next(row for row in self.rows() if row.get('cap')).get('counts', {}), counts)
+                self.assert_no_approval()
+                self.anchored_reply = None
+
     def test_late_reviews_of_two_writers_are_both_kept(self):
         first, second = ({'reviewer': pane, 'request': request, 'at': 1.0}
                          for pane, request in (('%12', '0123abcd'), ('%21', 'abcd0123')))
