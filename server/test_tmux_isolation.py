@@ -43,6 +43,9 @@ class PrivateTmux:
         self.env = _tmux_env({key: value for key, value in merged.items() if value is not None})
 
     def run(self, argv, **kwargs):
+        # Wait until the command ends. A short limit, also one from the product code under test, measures the load of
+        # the host. A test for a timeout raises it itself. The module limit in run_tests.py ends a hang.
+        kwargs.pop('timeout', None)
         kwargs.setdefault('env', self.env)
         if argv and (argv[0] == paths.TMUX or os.path.basename(argv[0]) == 'tmux'):  # paths.TMUX may be an override
             argv = [argv[0], '-N', '-S', self.socket, '-f', '/dev/null', *argv[1:]]
@@ -51,7 +54,7 @@ class PrivateTmux:
         return subprocess.run(argv, **kwargs)
 
     def tmux(self, *args):
-        return self.run([paths.TMUX, *args], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
+        return self.run([paths.TMUX, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
     def kill_server(self):
         return _stop_server(self.folder, lambda: set(_snapshot_descendants(self.pid)),

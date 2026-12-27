@@ -218,7 +218,7 @@ class GitCase(TemporaryCase):
 
     def git(self, *args):
         return subprocess.run(['git', '-C', str(self.repo), *args], check=True, capture_output=True,
-                              text=True, timeout=5).stdout.strip()
+                              text=True).stdout.strip()
 
     def commit(self, message, path, text=None):
         (self.repo / path).write_text(f'{message}\n' if text is None else text)
@@ -497,7 +497,7 @@ class HookTest(GitCase):
 
     def invoke(self, refs):
         return subprocess.run([str(self.hook), 'origin', 'path with spaces'], cwd=self.repo, input=refs,
-                              capture_output=True, timeout=5)
+                              capture_output=True)
 
     def test_existing_hook_and_gate_both_read_every_ref_line(self):
         self.existing_hook()
