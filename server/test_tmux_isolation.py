@@ -3,6 +3,7 @@ import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import ast
 import contextlib
 import ctypes
+import errno
 from collections import defaultdict
 from io import StringIO
 import json
@@ -226,7 +227,11 @@ def _tagged(folder):
         procinfo._darwin_snapshot(fresh=True)  # A cached table can miss a respawn.
     for pid in procinfo.pids():
         try:
-            if pid == own_pid or not tagged(pid) or procinfo.uid(pid) != uid:
+            # macOS refuses another user's environment with EINVAL and has every uid in its table: check the uid first.
+            # Linux needs one stat call for each uid, and most processes have no tag: check the tag first.
+            if pid == own_pid or procinfo.DARWIN and procinfo.uid(pid) != uid:
+                continue
+            if not tagged(pid) or procinfo.uid(pid) != uid:
                 continue
             # Check the tag again after the start time, so a reused pid cannot pair the old tag with its own start.
             ticks = procinfo.start_ticks(pid)
@@ -838,6 +843,20 @@ while True:
                 mock.patch.object(procinfo, 'start_ticks', side_effect=str), \
                 mock.patch(f'{__name__}._raw_environ', side_effect=environ):
             self.assertEqual(sorted(_tagged('/private')), [(10, '10'), (11, '11')])
+
+    def test_darwin_tag_scan_never_reads_the_environment_of_another_user(self):
+        def environ(pid):
+            if pid == 1:
+                raise OSError(errno.EINVAL, 'hidden')
+            return [b'A=1', b'TMUX_TMPDIR=/private']
+
+        with mock.patch.object(procinfo, 'DARWIN', True), mock.patch.object(procinfo, '_darwin_snapshot'), \
+                mock.patch.object(procinfo, 'pids', return_value=[1, 10]), \
+                mock.patch.object(procinfo, 'uid', side_effect=lambda pid: 0 if pid == 1 else 501), \
+                mock.patch.object(os, 'getuid', return_value=501), \
+                mock.patch.object(procinfo, 'start_ticks', side_effect=str), \
+                mock.patch.object(procinfo, 'environ', side_effect=environ):
+            self.assertEqual(_tagged('/private'), [(10, '10')])
 
     def test_tag_scan_skips_a_pid_reused_after_the_first_check(self):
         with mock.patch.object(procinfo, 'pids', return_value=[10]), \
