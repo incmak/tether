@@ -472,7 +472,11 @@ class CloseJournal:
         self.closed = []
 
     def save(self, actions, *, staging=False):
-        status = ('staged' if staging else 'unknown') if self.pending and not self.closed else None
+        # A tab without Undo can close first. The step stays provisional until it holds a change that happened.
+        provisional = self.pending and (not self.closed or all(
+            action['kind'] == 'task-tree.close' and not action['kept']
+            and all(member.get('pending') for member in action['closed']) for action in actions))
+        status = ('staged' if staging else 'unknown') if provisional else None
         self.identifier = undo_store.checkpoint(self.identifier, self.label, actions, server=self.server, status=status)
 
     def kill(self, target, run, close, actions, recover, *, session=False, checkpoint=None):
@@ -1490,9 +1494,13 @@ def _redo_kill(target, server, env, close, recover, checkpoint, previous, pendin
     journal = CloseJournal(None, server)
     staged = False
 
+    def save(**running):
+        checkpoint(previous, pending={'target': target, 'server': server, 'session': session, 'action': pending,
+                                      **running})
+
     def stage():
         nonlocal staged
-        checkpoint(previous, pending={'target': target, 'server': server, 'session': session, 'action': pending})
+        save(staged=True)
         staged = True
 
     try:
@@ -1501,6 +1509,10 @@ def _redo_kill(target, server, env, close, recover, checkpoint, previous, pendin
         if not staged:
             raise
         if journal.pending:
+            try:
+                save()
+            except CLOSE_ERRORS:
+                pass  # The staged step is already on disk. The next read under the send lock settles it.
             raise _RedoCloseInterrupted(str(exc)) from exc
         if not journal.closed:
             checkpoint(previous)
@@ -2263,8 +2275,9 @@ def _resolve_pending_closes(found, env, *, only=None):
             projection, refusal = _resolve_close_actions(pending['actions'], pending['server'], env.run)
             if refusal:
                 redo = dict(redo, pending=None) if redo['actions'] else None
-            elif projection != pending['actions']:
+            else:
                 redo = dict(redo, pending=dict(pending, actions=projection))
+                redo['pending'].pop('staged', None)  # It outlived its writer.
         elif entry['state'] == 'done':
             actions, refusal = _resolve_close_actions(actions, entry.get('server'), env.run)
         else:
@@ -2350,22 +2363,15 @@ def _settled_entries(env):
 
 def _entries_during_write():
     """The history while a send or a close holds the send lock. Settle nothing: a close that still runs would look
-    failed. Leave that close out until its writer saves the outcome. A close whose writer ended without one stays."""
-    no_redo = _RUN_LOCK.acquire(blocking=False)
-    try:
-        found = undo_store.entries()
-    finally:
-        if no_redo:
-            _RUN_LOCK.release()
-    found = [entry for entry in found if entry.get('close_checkpoint') != 'staged']
-    if not no_redo:
-        for entry in found:
-            redo = entry.get('redo_close')
-            if redo and redo['pending']:
-                if redo['actions']:
-                    redo['pending'] = None
-                else:
-                    del entry['redo_close']
+    failed. Leave a staged close out until its writer saves the outcome. A close whose writer ended without one stays."""
+    found = [entry for entry in undo_store.entries() if entry.get('close_checkpoint') != 'staged']
+    for entry in found:
+        redo = entry.get('redo_close')
+        if redo and redo['pending'] and redo['pending'].get('staged'):
+            if redo['actions']:
+                redo['pending'] = None
+            else:
+                del entry['redo_close']
     return found
 
 

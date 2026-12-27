@@ -361,25 +361,30 @@ class CloseRedoTests(Private):
                     self.assertEqual(brief_read(lock)['next_undo'], closed)
                 self.assertEqual([(read['next_undo'], len(read['entries'])) for read in reads], [(earlier['id'], 1)])
 
-    def test_brief_read_during_a_redo_close_answers_and_leaves_the_close_alone(self):
+    def test_brief_read_leaves_out_only_a_redo_close_that_still_runs(self):
         for done in ([], [{'kind': 'tab.close', 'tab': {'pane': '%1'}}]):
             with self.subTest(done=len(done)):
                 undo_store.edit(list.clear)
                 earlier = undo_store.record('prefs.order', 'Earlier step', key='order', sub=None, old=[], new=[])
                 step = undo_store.record('tab.close', 'Closed fixture', tab={'pane': '%2'})
-                pending = {'target': '%3', 'server': '1:2', 'session': False,
+                pending = {'target': '%3', 'server': '1:2', 'session': False, 'staged': True,
                            'actions': [*done, {'kind': 'tab.close', 'tab': {'pane': '%3'}, 'pending': True}]}
                 undo_store.edit(lambda found: found[-1].update(state='undone', redo=True, undone_at=time.time(),
                                                                redo_close={'actions': done, 'pending': pending}))
                 before, lock = undo_store.entries(), NoWaitLock()
                 with lock:
-                    with undo._RUN_LOCK:  # as undo.run holds it for the whole Redo
-                        read = brief_read(lock)
-                    self.assertEqual(read['next_undo'], (step if done else earlier)['id'])
-                    self.assertEqual(read['next_redo'], step['id'])
-                    # The Redo ended without an answer from tmux, and a send holds the lock now.
                     read = brief_read(lock)
-                    self.assertEqual((read['next_undo'], read['next_redo']), (step['id'], None))
+                self.assertEqual(read['next_undo'], (step if done else earlier)['id'])
+                self.assertEqual(read['next_redo'], step['id'])
+                self.assertEqual(undo_store.entries(), before)
+                # The writer died. The first read with a free lock cannot prove the outcome.
+                with mock.patch.object(undo, 'kill_outcome', return_value=None):
+                    brief_read(lock)
+                before = undo_store.entries()
+                # Another reader or another step holds the run lock now: it says nothing about this Redo.
+                with lock, undo._RUN_LOCK:
+                    read = brief_read(lock)
+                self.assertEqual((read['next_undo'], read['next_redo']), (step['id'], None))
                 self.assertEqual(undo_store.entries(), before)
 
     def test_brief_read_settles_a_close_with_an_unknown_outcome_only_when_the_lock_is_free(self):
@@ -438,12 +443,15 @@ class CloseRedoTests(Private):
                                                                 return_value=['%3'] if is_session else '%3'))
                 stack.enter_context(mock.patch.object(undo.auto_resume, 'forget_pane'))
                 stack.enter_context(mock.patch.object(undo.helper_close, 'release_reviews'))
-                checkpoint = []
+                checkpoint, lock = [], NoWaitLock()
                 gone = False
 
                 def close(*_):
                     nonlocal gone
                     checkpoint.append(undo_store.find(undo_store.entries(), entry['id']))
+                    with lock:
+                        read = brief_read(lock)
+                    self.assertEqual((read['next_undo'], read['next_redo']), (None, entry['id']))
                     gone = outcome
                     if outcome is False:
                         raise subprocess.CalledProcessError(1, 'tmux')
@@ -457,6 +465,9 @@ class CloseRedoTests(Private):
                     with self.assertRaises(undo.Refused):
                         undo.run('redo', entry['id'], env)
                     self.assertIn(who, backlog.read()['text'])
+                    with lock:
+                        read = brief_read(lock)
+                    self.assertEqual((read['next_undo'], read['next_redo']), (entry['id'], None))
                     self.assertEqual(undo.history(env, check=False)['next_undo'], entry['id'])
                     gone = True
                     self.assertEqual(undo.run('undo', entry['id'], env)['state'], 'undone')
