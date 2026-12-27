@@ -9787,6 +9787,58 @@ class ReviewLinksTests(unittest.TestCase):
                 self.observe(**{'%13': 'Idle'})
                 self.assertFalse(next(row for row in self.rows() if row.get('cap')).get('counts'))
 
+    def test_antigravity_notice_turn_between_two_polls_with_real_records(self):
+        """Antigravity records have only created_at, in whole seconds, and the real reader decides (review round 2)."""
+        rows, path = self.file.read_bytes(), Path(self.worker['transcript'])
+        self.worker['agent'] = 'antigravity'
+
+        def stamp(at):
+            return datetime.fromtimestamp(int(at), timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+        def turn(step, text, reply, at):
+            return [dict(step_index=step, source='USER_EXPLICIT', type='USER_INPUT', status='DONE', created_at=stamp(at),
+                         content=f'<USER_REQUEST>{text}</USER_REQUEST>'),
+                    dict(step_index=step + 1, source='MODEL', type='PLANNER_RESPONSE', status='DONE',
+                         created_at=stamp(at + 2), content=reply)]
+
+        def cap():
+            return next(row for row in self.rows() if row.get('cap'))
+
+        for commits in (True, False):
+            with self.subTest(commits=commits):
+                path.unlink(missing_ok=True)
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.turn_source = None
+                self.finished_turn('I fixed it.\n\nNeeds you: no', self.HASH, dirty=True)
+                self.observe()
+                notice, = self.notices()
+                sent_at = cap()['feedback_turn']['sent_at']
+                self.turn_source = server.review_turn_source
+                # An earlier Tether prompt is still the latest turn: the notice has not run yet.
+                write_records(path, turn(1, notice, 'Done.\n\nNeeds you: no', sent_at - 60))
+                self.observe()
+                self.assertEqual(cap()['feedback_turn']['phase'], 'pending')
+                write_records(path, turn(3, notice, 'Done.\n\nNeeds you: no', sent_at), 'a')
+                self.assertEqual(server.review_turn_source(self.worker), ('tether', int(sent_at) + 1, None))
+                self.bind(self.NEXT if commits else self.HASH, dirty=not commits)
+                self.reply.return_value = 'Done.\n\nNeeds you: no'
+                for _ in range(3):
+                    self.observe()
+                self.assertNotIn('feedback_turn', cap())
+                self.assertEqual((len(self.requests()), len(self.notices())), (int(commits), 1))
+                if commits:
+                    continue
+                saved = self.rows()
+                row = next(row for row in saved if row.get('cap'))
+                row['counts'] = {review_links._reviewer_key(self.links()[0]): {'rounds': 2}}
+                self.file.write_text(json.dumps(saved))
+                self.observe(**{'%13': 'Working'})
+                write_records(path, turn(5, 'Fix the other bug.', 'Which one?\n\nNeeds you: yes', sent_at + 30), 'a')
+                self.assertEqual(server.review_turn_source(self.worker), ('user', None, None))
+                self.observe(**{'%13': 'Idle'})
+                self.assertFalse(cap().get('counts'))
+
     def test_uncommitted_notice_rechecks_the_other_reviewers_under_the_store_lock(self):
         other = dict(id='%14', agent='claude', thread=str(uuid4()), writable=True)
         self.entries.append(other)
