@@ -2683,6 +2683,58 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
                     self.assertIsNone(found)
                     self.assertNotIn(entry['id'], cache)
 
+    @contextmanager
+    def git_call_takes(self, seconds, *, only=None):
+        """Each subprocess.run Git call takes this long by a simulated clock: past its limit it times out, else it runs."""
+        run = subprocess.run
+        stopped = []
+
+        def slow(command, *args, **kwargs):
+            limit = kwargs.get('timeout')
+            if command[0] == 'git' and limit is not None and limit < seconds and (only is None or only in command):
+                stopped.append(command)
+                raise subprocess.TimeoutExpired(command, limit)
+            return run(command, *args, **kwargs)
+
+        with patch.object(subprocess, 'run', side_effect=slow):
+            yield stopped
+
+    def test_slow_identity_read_keeps_the_scope(self):
+        # B1800: a busy host can hold one Git call over 0.5 s. The scope reads accept that, so the identity reads must too.
+        folder = str(self.work)
+        identity = server.commit_gate.live_git_dir_key(folder)
+        self.assertIsNotNone(identity)
+        git_dir = dict(zip(('path', 'dev', 'ino'), identity))
+        bound = {**self.entry, 'review_folder': folder, 'review_git_dir': git_dir}
+        for name, entry in (('known', bound), ('unknown', {**self.entry, 'review_folder': folder})):
+            with (self.subTest(identity=name), patch.object(server, 'REVIEW_SCOPES', {}),
+                  self.git_call_takes(2) as stopped):
+                found = server.review_scope_of(entry)
+                self.assertEqual(stopped, [])
+                self.assertIsNotNone(found)
+                self.assertEqual(found['git_dir'], git_dir)
+                self.assertEqual(server.review_commit(entry), found['commit'])
+                self.assertEqual(server.review_location(entry), (folder, git_dir))
+
+    def test_slow_checkout_read_binds_the_nested_repository(self):
+        outer, nested, row_key = self.nested_gate_row('slow-checkout')
+        key = server.commit_gate.live_git_dir_key(str(nested))
+        self.assertNotEqual(key, row_key)
+        row = {'folder': str(outer), 'git_dir': dict(zip(('path', 'dev', 'ino'), row_key))}
+        with self.git_call_takes(2) as stopped:
+            self.assertEqual(server._fallback_git_dir(str(nested / 'subdir'), row), key)
+        self.assertEqual(stopped, [])
+
+    def test_identity_read_past_its_limit_still_refuses(self):
+        folder = str(self.work)
+        identity = server.commit_gate.live_git_dir_key(folder)
+        entry = {**self.entry, 'review_folder': folder,
+                 'review_git_dir': dict(zip(('path', 'dev', 'ino'), identity))}
+        with patch.object(server, 'REVIEW_SCOPES', {}), self.git_call_takes(60, only='--absolute-git-dir') as stopped:
+            self.assertIsNone(server.review_scope_of(entry))
+            self.assertIsNone(server.review_commit(entry))
+        self.assertEqual(len(stopped), 2)
+
     def test_unknown_identity_with_none_known_keeps_path_scope(self):
         folder = str(self.work)
         entry = {**self.entry, 'cwd': folder}

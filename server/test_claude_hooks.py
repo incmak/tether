@@ -667,7 +667,7 @@ class HookTests(unittest.TestCase):
         script = str(Path(claude_hooks.__file__))
         for payload in ['invalid JSON', 'null', '[]', '{"session_id":"../escape","hook_event_name":"Stop"}',
                         json.dumps({'session_id': 'abc123', 'hook_event_name': 'UserPromptSubmit'})]:
-            run = subprocess.run([sys.executable, script], input=payload, text=True, capture_output=True, timeout=2)
+            run = subprocess.run([sys.executable, script], input=payload, text=True, capture_output=True)
             self.assertEqual((run.returncode, run.stdout, run.stderr), (0, '', ''))
         target = self.cache / 'hooks/abc123.json'
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
@@ -677,7 +677,7 @@ class HookTests(unittest.TestCase):
         blocked.write_text('not a directory')
         with patch.dict(os.environ, MOBILE_TMUX_CACHE=str(blocked)):
             run = subprocess.run([sys.executable, script], input=json.dumps({'session_id': 'abc123', 'hook_event_name': 'Stop'}),
-                                 text=True, capture_output=True, timeout=2)
+                                 text=True, capture_output=True)
         self.assertEqual((run.returncode, run.stdout, run.stderr), (0, '', ''))
         target.write_text('broken')
         self.assertEqual(self.read(), self.screen)
@@ -689,7 +689,7 @@ class HookTests(unittest.TestCase):
                     env = dict(os.environ, TETHER_CDP_URL='ws://127.0.0.1:1/cdp/x' if enabled else '')
                     payload = {'session_id': 'abc123', 'hook_event_name': event}
                     run = subprocess.run([sys.executable, claude_hooks.__file__], input=json.dumps(payload),
-                                         text=True, capture_output=True, env=env, timeout=2)
+                                         text=True, capture_output=True, env=env)
                     self.assertEqual((run.returncode, run.stderr), (0, ''))
                     if event == 'SessionStart' and enabled:
                         self.assertEqual(len(run.stdout.splitlines()), 1)
@@ -708,7 +708,7 @@ class HookTests(unittest.TestCase):
                         '{"session_id":"abc123","hook_event_name":"SessionStart"}'):
             run = subprocess.run([sys.executable, claude_hooks.__file__], input=payload, text=True, capture_output=True,
                                  env=dict(os.environ, TETHER_CDP_URL='ws://127.0.0.1:1/cdp/x',
-                                          MOBILE_TMUX_CACHE=str(blocked)), timeout=2)
+                                          MOBILE_TMUX_CACHE=str(blocked)))
             self.assertEqual((run.returncode, run.stdout, run.stderr), (0, '', ''))
 
     def test_footer_endpoint_uses_hook_script_samples(self):
@@ -723,10 +723,11 @@ class HookTests(unittest.TestCase):
             self.assertEqual(results[-1][0], 200)
             return results[-1][1]
         def sample(event, **extra):
+            # No time limit: on a busy host the process start alone can take seconds (B1800).
             payload = dict(session_id='abc123', transcript_path=str(self.transcript), cwd='/example/project',
                            permission_mode='default', hook_event_name=event, **extra)
             run = subprocess.run([sys.executable, claude_hooks.__file__], input=json.dumps(payload),
-                                 text=True, capture_output=True, timeout=2)
+                                 text=True, capture_output=True)
             self.assertEqual((run.returncode, run.stdout, run.stderr), (0, '', ''))
         self.assertIsNone(request()['spinner'])
         sample('UserPromptSubmit', prompt='Write a factorial function')
