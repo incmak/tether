@@ -195,7 +195,7 @@ class AntigravityModelsTests(unittest.TestCase):
         self.runner.return_value = completed(GEMINI_STDOUT)
         run = subprocess.run
 
-        def wait_for_launcher(*args, timeout, **options):
+        def wait_for_launcher(*args, timeout=None, **options):
             return run(*args, **options)  # the real launcher, without the 5 s limit that a loaded host can pass
 
         with patch.dict(os.environ, {'TETHER_FRIDAY_ENV': str(config)}), \

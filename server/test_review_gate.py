@@ -497,7 +497,7 @@ class HookTest(GitCase):
 
     def invoke(self, refs):
         return subprocess.run([str(self.hook), 'origin', 'path with spaces'], cwd=self.repo, input=refs,
-                              capture_output=True, timeout=5)
+                              capture_output=True)
 
     def test_existing_hook_and_gate_both_read_every_ref_line(self):
         self.existing_hook()

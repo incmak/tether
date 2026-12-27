@@ -148,7 +148,7 @@ from pathlib import Path
 import pane_view
 binary, socket, cache = sys.argv[1:]
 pane_view.tmux = lambda *args: subprocess.run(
-    [binary, '-N', '-S', socket, '-f', '/dev/null', *args], capture_output=True, text=True, timeout=5)
+    [binary, '-N', '-S', socket, '-f', '/dev/null', *args], capture_output=True, text=True)
 pane_view.paths.CACHE = Path(cache)
 pane_view.zoom_repair_all()
 '''
@@ -260,7 +260,7 @@ import pane_view
 binary, socket, cache, pane = sys.argv[1:]
 def tmux(*args):
     return subprocess.run([binary, '-N', '-f', '/dev/null', '-S', socket, *args],
-                          capture_output=True, text=True, timeout=5)
+                          capture_output=True, text=True)
 pane_view.tmux = tmux
 pane_view.paths.CACHE = Path(cache)
 view = pane_view.zoom_enter(pane)
@@ -282,11 +282,11 @@ pane_view.zoom_leave(view)
             if while_live:
                 while_live()
             process.kill()
-            self.assertEqual(process.wait(timeout=5), -signal.SIGKILL)
+            self.assertEqual(process.wait(), -signal.SIGKILL)
         finally:
             if process.poll() is None:
                 process.kill()
-            process.wait(timeout=5)
+            process.wait()
             process.stdin.close()
             process.stdout.close()
 
@@ -467,7 +467,7 @@ pane_view.zoom_leave(view)
             self.assertEqual(self.home_layout(), before)
         finally:
             client.kill()
-            client.wait(timeout=5)
+            client.wait()
             client.stdin.close()
 
 

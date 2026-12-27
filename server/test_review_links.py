@@ -15310,7 +15310,7 @@ class ServerWatcherTests(unittest.TestCase):
             folder, _ = self.make_repository(root)
             popen, run = subprocess.Popen, subprocess.run
 
-            def wait_for_git(*args, timeout, **kwargs):
+            def wait_for_git(*args, timeout=None, **kwargs):
                 return run(*args, **kwargs)
 
             # The clock stands still, so load cannot use up the budget of a real git command. Only the fake diff
