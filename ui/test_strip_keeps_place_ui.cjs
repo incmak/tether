@@ -1,5 +1,6 @@
 // B1022: a tab or stack pill that changes width must not move a strip that the user scrolled.
 // B1861: a tab that opens, closes or moves in the background must not move the tabs on screen either.
+// B1863: a closed stack's pill that gets wider must not push the focused or selected tab out of view.
 // The real app, with fixture-only sessions and writes.
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
@@ -52,7 +53,7 @@ async function fixture(t, surface, selected) {
     await page.waitForFunction(selector => { const box = document.querySelector(selector); return box.scrollLeft >= box.scrollWidth - box.clientWidth - 1 }, surface.strip)
     await settled()
   }
-  const phone = !!surface.options.tablet
+  const phone = surface.strip.includes('phone-tabs')
   // Widen something that is not the selected tab: a tab on the phone, a stack pill on the desktop.
   const named = (pane, stack, name) => ({ sessions, groups }) => {
     if (phone) sessions.find(item => item.id === pane).pane_name = name
@@ -95,7 +96,7 @@ async function fixture(t, surface, selected) {
     await strip.evaluate((box, left) => { box.scrollLeft = left }, left)
     await settled()
   }
-  return { page, strip, read, settled, wheelToEnd, widen, relist, onScreen, putAt }
+  return { page, strip, read, settled, wheelToEnd, rename, widen, relist, onScreen, putAt }
 }
 
 const at = (sessions, id) => sessions.findIndex(item => item.id === id)
@@ -245,4 +246,51 @@ for (const [what, edit] of Object.entries({ opens: openTab('%400', '%3'), closes
     await relist(edit)
     assertStill(before, await onScreen(true))
   })
+}
+
+// Only the workspace strip has stack pills; a phone shows one stack at a time. The stack "checks" is closed, and the
+// loose tabs after it are open. The tab at the right edge is the one that a wider pill pushes out.
+const CLOSED = { openStacks: ['primary', 'factory', ''] }
+const CLOSED_PILLS = [
+  { ...SURFACES[1], options: { ...SURFACES[1].options, ...CLOSED } },
+  { name: '768 px tablet', strip: '.tablet-shell .workspace-tabs > .pane-tabs', options: { tablet: true, viewport: { width: 768, height: 1024 }, prefsOverrides: { tabFit: 'scroll' }, ...CLOSED } },
+]
+const WIDER = {
+  'gets a longer name': ({ groups }) => { groups.$1.find(item => item.id === 'checks').name = LONG },
+  'gets a badge': ({ sessions }) => { sessions.find(item => item.id === '%9').state = 'Approval' },
+}
+for (const surface of CLOSED_PILLS) {
+  for (const [what, edit] of Object.entries(WIDER)) {
+    test(`${surface.name}: the selected tab stays in view when a closed stack ${what}`, async t => {
+      const { strip, read, rename } = await fixture(t, surface, '%17')
+      assert.equal(await strip.locator('.stack-pill[data-group-drop="checks"]').getAttribute('aria-expanded'), 'false')
+      assert.equal((await read()).selected, true)
+      await rename(edit)
+      const after = await read()
+      assert.equal(after.selected, true, `the selected tab is clipped: ${JSON.stringify(after)}`)
+    })
+
+    test(`${surface.name}: the focused tab stays in view when a closed stack ${what}`, async t => {
+      const { strip, read, rename, wheelToEnd } = await fixture(t, surface)
+      await wheelToEnd()
+      await strip.locator('[role="tab"][data-pane="%17"]').evaluate(tab => tab.focus({ preventScroll: true }))
+      const before = await read()
+      assert.equal(before.selected, false, 'the selected tab is scrolled out of view')
+      assert.equal(before.focused, true)
+      await rename(edit)
+      const after = await read()
+      assert.equal(after.focusedPane, '%17')
+      assert.equal(after.focused, true, `the focused tab is clipped: ${JSON.stringify({ before, after })}`)
+    })
+
+    test(`${surface.name}: a strip that the user scrolled stays when a closed stack ${what}`, async t => {
+      const { read, rename, wheelToEnd } = await fixture(t, surface)
+      await wheelToEnd()
+      const before = await read()
+      assert.equal(before.selected, false, 'the selected tab is scrolled out of view')
+      await rename(edit)
+      const after = await read()
+      assert.ok(Math.abs(after.left - before.left) <= 1, `the strip moved from ${before.left} to ${after.left}`)
+    })
+  }
 }
