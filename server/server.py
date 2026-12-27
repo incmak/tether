@@ -1015,9 +1015,11 @@ def review_parent(entry, entries):
 
 
 def review_turn_mark(entry):
-    """The state of the folder that a worker's turn works in, to tell whether the turn changed anything (B1281)."""
+    """The checkout that a worker's turn works in and its state, to tell whether the turn changed anything (B1281)."""
     found = review_location(entry)
-    return review_work_mark(dict(entry, review_folder=found[0])) if found else None
+    top = review_scope.git(found[0], 'rev-parse', '--show-toplevel') if found else None
+    mark = review_work_mark(dict(entry, review_folder=found[0])) if top else None
+    return f'{mark} {top.strip()}' if mark else None
 
 
 def review_work_mark(entry):

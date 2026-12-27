@@ -9540,6 +9540,11 @@ class ReviewLinksTests(unittest.TestCase):
         self.bind(commit, dirty=dirty)
         if self.worker['agent'] == 'claude':
             records = [claude('user', 'Work on it.'), claude_final(reply), CLAUDE_DONE]
+        elif self.worker['agent'] == 'antigravity':
+            path = Path(self.worker['transcript'])
+            step = len(path.read_bytes().splitlines()) if path.exists() else 0
+            records = [dict(type='USER_INPUT', step_index=step, content='<USER_REQUEST>Work on it.</USER_REQUEST>'),
+                       dict(type='PLANNER_RESPONSE', step_index=step + 1, status='DONE', source='MODEL', content=reply)]
         else:
             def event(kind):
                 return {'type': 'event_msg', 'payload': {'type': kind}}
@@ -9628,8 +9633,9 @@ class ReviewLinksTests(unittest.TestCase):
     def test_done_turn_with_uncommitted_changes_tells_the_worker_once(self):
         """B1281: the worker hears why no request went out, and a commit in the notice's own turn asks as usual."""
         rows = self.file.read_bytes()
-        for agent in ('claude', 'codex'):
+        for agent in ('claude', 'codex', 'antigravity'):
             with self.subTest(agent=agent):
+                Path(self.worker['transcript']).unlink(missing_ok=True)
                 self.file.write_bytes(rows)
                 self.send.reset_mock()
                 self.worker['agent'] = agent
@@ -9677,6 +9683,8 @@ class ReviewLinksTests(unittest.TestCase):
     def test_no_uncommitted_notice_for_a_turn_that_changed_nothing(self):
         marks = {'now': 'before'}
         self.turn_mark = lambda entry: marks['now']
+        self.bind(self.HASH, dirty=True)
+        self.observe()  # idle: the folder is read before the turn
         self.finished_turn('I read the code.\n\nNeeds you: no', self.HASH, dirty=True)
         for _ in range(3):
             self.observe()
@@ -9691,6 +9699,103 @@ class ReviewLinksTests(unittest.TestCase):
         self.finished_turn('Good.\n\nNeeds you: no', self.HASH, dirty=True)
         for _ in range(3):
             self.observe()
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_edit_before_the_first_working_poll_brings_the_uncommitted_notice(self):
+        """The folder is read once, while the worker is idle, so a fast first edit is not taken as the start state."""
+        self.turn_mark = Mock(return_value='clean')
+        self.bind(self.HASH)
+        for _ in range(4):
+            self.observe()
+        self.turn_mark.assert_called_once()
+        self.turn_mark.return_value = 'edited'  # before any poll sees Working
+        for _ in range(2):
+            self.finished_turn('Tests pass.\n\nNeeds you: no', self.HASH, dirty=True)
+            for _ in range(3):
+                self.observe()
+            self.assertEqual(len(self.notices()), 1)
+
+    def test_uncommitted_check_reads_the_folder_that_the_turn_is_judged_in(self):
+        """After an approval in another worktree, both readings use that worktree, not the tab's own folder."""
+        marks = {'/work/my tree': 'clean', None: 'the tab folder'}
+        self.turn_mark = Mock(side_effect=lambda entry: marks[entry.get('review_folder')])
+        for agent in ('claude', 'codex', 'antigravity'):
+            for field in ('follow_up_folder', 'approved_state'):
+                with self.subTest(agent=agent, field=field):
+                    self.worker['agent'] = agent
+                    link = {'seen_working': False, field: '/work/my tree', 'approved_turn': True}
+                    if field == 'approved_state':
+                        link[field] = {'folder': '/work/my tree', 'commit': self.HASH}
+                    review_links._mark_before_turn(link, self.worker, self.status, self.turn_mark)
+                    self.assertEqual(link['turn_mark'], 'clean')
+        self.bind(self.HASH, dirty=True)
+        self.finished_turn('Done.\n\nNeeds you: no', self.HASH, dirty=True)
+        self.assertEqual(self.turn_mark.call_args.args[0]['review_folder'], '/work/my tree')
+
+    def test_turn_mark_names_the_checkout_and_its_state(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name in ('main', 'wt'):
+                folder = Path(root, name)
+                (folder / 'sub').mkdir(parents=True)
+                (folder / 'file').write_text('one')
+                for args in (['init', '-q'], ['add', '.'], ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c',
+                             'core.hooksPath=/dev/null', 'commit', '-qm', 'one', '--date', '2026-01-01T00:00:00Z']):
+                    subprocess.run(['git', *args], cwd=folder, check=True, capture_output=True,
+                                   env={**os.environ, 'GIT_COMMITTER_DATE': '2026-01-01T00:00:00Z'})
+            def mark(folder):
+                return server.review_turn_mark({'agent': 'antigravity', 'cwd': root, 'review_folder': f'{root}/{folder}'})
+            clean = mark('wt')
+            self.assertEqual(clean, mark('wt/sub'))
+            self.assertNotEqual(clean, mark('main'))  # the same commit and state in another checkout
+            Path(root, 'wt', 'file').write_text('two')
+            self.assertNotEqual(clean, mark('wt'))
+            self.assertIsNone(server.review_turn_mark({'agent': 'antigravity', 'review_folder': root}))
+
+    def test_uncommitted_notice_answered_between_two_polls_is_a_full_turn(self):
+        """No poll sees Working: the delivery mark is cleared, a commit asks, and Mak's next prompt resets the rounds."""
+        rows = self.file.read_bytes()
+        for agent, timed, commits in (('claude', True, True), ('codex', True, False), ('antigravity', False, True),
+                                      ('antigravity', False, False)):
+            with self.subTest(agent=agent, timed=timed, commits=commits):
+                Path(self.worker['transcript']).unlink(missing_ok=True)
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.worker['agent'] = agent
+                self.turn_source = None
+                self.finished_turn('I fixed it.\n\nNeeds you: no', self.HASH, dirty=True)
+                self.observe()
+                self.assertEqual(len(self.notices()), 1)
+                cap = next(row for row in self.rows() if row.get('cap'))
+                sent_at = cap['feedback_turn']['sent_at']
+                self.assertEqual(cap['feedback_turn']['phase'], 'pending')
+                self.turn_source = lambda entry: ('tether', sent_at + .1 if timed else None, sent_at + .5)
+                self.bind(self.NEXT if commits else self.HASH, dirty=not commits)
+                self.reply.return_value = 'Done.\n\nNeeds you: no'
+                for _ in range(3):
+                    self.observe()
+                self.assertNotIn('feedback_turn', next(row for row in self.rows() if row.get('cap')))
+                self.assertEqual((len(self.requests()), len(self.notices())), (int(commits), 1))
+                if commits:
+                    continue
+                saved = self.rows()
+                cap = next(row for row in saved if row.get('cap'))
+                cap['counts'] = {review_links._reviewer_key(self.links()[0]): {'rounds': 2}}
+                self.file.write_text(json.dumps(saved))
+                self.observe(**{'%13': 'Working'})
+                now = self.clock.return_value
+                self.turn_source = lambda entry: ('user', now if timed else None, now + 1)
+                self.observe(**{'%13': 'Idle'})
+                self.assertFalse(next(row for row in self.rows() if row.get('cap')).get('counts'))
+
+    def test_uncommitted_notice_rechecks_the_other_reviewers_under_the_store_lock(self):
+        other = dict(id='%14', agent='claude', thread=str(uuid4()), writable=True)
+        self.entries.append(other)
+        self.states['%14'] = 'Idle'
+        self.add(reviewer='%14', reviewer_thread=other['thread'], reset=False)
+        self.finished_turn('Done.\n\nNeeds you: no', self.HASH, dirty=True)
+        with patch.object(review_links, '_uncommitted_told', return_value=False):  # both read before either was told
+            for _ in range(5):
+                self.observe()
         self.assertEqual(len(self.notices()), 1)
 
     def test_no_uncommitted_notice_for_a_held_stopped_or_restarted_worker(self):
@@ -9710,6 +9815,24 @@ class ReviewLinksTests(unittest.TestCase):
                     self.observe()
                 self.assertEqual(self.notices(), [])
                 self.states['%13'] = 'Idle'
+
+    def test_turn_that_starts_before_the_uncommitted_notice_does_not_lose_it(self):
+        self.turn_mark = Mock(return_value='clean')
+        self.bind(self.HASH)
+        self.observe()
+        self.turn_mark.return_value = 'edited'
+        self.finished_turn('Done.\n\nNeeds you: no', self.HASH, dirty=True)
+        self.assertEqual(self.links()[0]['uncommitted'], self.HASH)
+        self.observe(**{'%13': 'Working'})  # the next prompt starts first, and its turn changes nothing
+        self.assertEqual(self.notices(), [])
+        self.finished_turn('I read the code.\n\nNeeds you: no', self.HASH, dirty=True)
+        for _ in range(3):
+            self.observe()
+        self.assertEqual(len(self.notices()), 1)
+        self.finished_turn('I read more.\n\nNeeds you: no', self.HASH, dirty=True)
+        for _ in range(3):
+            self.observe()
+        self.assertEqual(len(self.notices()), 1)
 
     def test_two_reviewers_bring_one_uncommitted_notice(self):
         other = dict(id='%14', agent='claude', thread=str(uuid4()), writable=True)
@@ -9739,6 +9862,8 @@ class ReviewLinksTests(unittest.TestCase):
             self.assertEqual(review_links._sanitize({**link, field: self.HASH})[field], self.HASH)
             for bad in (self.HASH[:12], self.HASH + '\n', 'HEAD', '', None, 1):
                 self.assertNotIn(field, review_links._sanitize({**link, field: bad}), (field, bad))
+        self.add(done_base=self.HASH[:12])
+        self.assertNotIn('done_base', self.links()[-1])
         cap = {'cap': True, 'worker': '%13', 'worker_thread': WORKER_THREAD, 'name': 'x', 'reviewer_lost': {
             'reviewer': '%12', 'reason': review_links.IDLE_REASON, 'at': 1.0, 'quiet': True, 'done_base': 'HEAD'}}
         self.assertNotIn('done_base', review_links._sanitize(cap)['reviewer_lost'])

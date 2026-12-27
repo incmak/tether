@@ -10,8 +10,9 @@ findings ('findings_open'), with no uncommitted changes. Resends, scope recovery
 own triggers.
 
 B1281: a done turn that leaves uncommitted changes sends no request, so the worker gets one notice that says why, once
-for each commit ('uncommitted_sent'). A turn that left the work as it was ('turn_mark') gets none. The notice is an
-ordinary Tether prompt: if the worker commits in its turn, the end of that turn asks for the review.
+for each commit ('uncommitted_sent'). A turn that left the work as it was gets none: 'turn_mark' is the state of the
+work folder, read while the worker is idle, before the turn can edit. Without that reading the notice goes out. The
+notice is an ordinary Tether prompt: if the worker commits in its turn, the end of that turn asks for the review.
 """
 from contextlib import contextmanager
 from copy import deepcopy
@@ -926,7 +927,7 @@ def add(*, worker, reviewer, reviewer_thread, name, agent, seen_working=False, w
         link['source'] = True
         if not seen_working:
             link['initial_turn'] = True
-    if isinstance(done_base, str):
+    if _is_full_hash(done_base):
         link['done_base'] = done_base
     key = _cap_key(link)
     with _lock:
@@ -2353,7 +2354,8 @@ def _linked(link, snapshot, entries, *, delivery=None, blocking=None, notice=Non
                 field, value = notice
                 if stored.get(field) != value:
                     return False
-                if field == 'uncommitted' and stored.get('held'):
+                if field == 'uncommitted' and (stored.get('held') or any(
+                        row.get('uncommitted_sent') == value for row in _peer_links(rows, link))):
                     return False
                 if field == 'stall_notice' and (_stall_notice_waits(stored) or stored.get('stall_alert')
                                                  or stored.get('stall_notice_sent')
@@ -2963,6 +2965,24 @@ def _uncommitted_told(link, commit):
     return any(row.get('uncommitted_sent') == commit for row in (link, *_peer_links(rows, link)))
 
 
+def _turn_folder(link, worker):
+    """The worker entry with the folder that the end of its next turn is judged in (B1281)."""
+    if link.get('follow_up_folder'):
+        return _review_entry(worker, link['follow_up_folder'], link.get('follow_up_git_dir'))
+    approved = link.get('approved_state') or {}
+    if link.get('approved_turn') and approved.get('folder'):
+        return _review_entry(worker, approved['folder'], approved.get('git_dir'))
+    return _review_entry(worker, None)
+
+
+def _mark_before_turn(link, worker, status, turn_mark):
+    """Read the folder once while the worker is idle, so that edits in the first seconds of a turn count (B1281)."""
+    if (turn_mark is None or 'turn_mark' in link or link['seen_working'] or worker is None
+            or 'delivery_error' in link or status(worker)['state'] != 'Idle'):
+        return
+    link['turn_mark'] = _call(turn_mark, _turn_folder(link, worker)) or ''  # '': unreadable, so not known
+
+
 def _send_uncommitted_notice(link, cap, snapshot, entries, status, send, clear, delivery, request_send):
     """Tell the worker once that its done turn sent no review request, because of uncommitted changes (B1281)."""
     commit = link['uncommitted']
@@ -3053,6 +3073,13 @@ def _idle_source(link, cap, turn_read):
         elif feedback['phase'] == 'queued':
             # An idle tick can be the end of the turn that was already running when we queued feedback.
             cap['feedback_turn'] = {**feedback, 'phase': 'pending'}
+        elif (after_send and source == 'tether' and feedback['phase'] == 'pending'
+              and (_is_time(started_at) or _is_time(finished_at))
+              and not any(isinstance(marker, list) and marker[1] == sent_at for marker in pending)):
+            # An ordinary Tether prompt, such as the notice about uncommitted changes, ran between two polls. Its turn
+            # can hold work, so it takes the between-polls path of a grant (B1281).
+            cap.pop('feedback_turn')
+            source = 'review-grant'
         elif after_send and (feedback['phase'] == 'working' or source == 'user' and started_at is not None):
             cap.pop('feedback_turn')
             # Retire markers for feedback that no longer matches the latest turn.
@@ -3778,7 +3805,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         return link
     state = status(worker)['state']
     if state == 'Working':
-        link.pop('uncommitted', None)  # the end of this turn decides again
+        if link.pop('uncommitted', None):
+            link['turn_mark'] = ''  # not told yet, so the end of this turn tells, also when it changes nothing
     on_hold = link.get('held', False)
     resumed_work = not on_hold and link.get('held_work', False)
     deferred = link.get('deferred')
@@ -4347,11 +4375,6 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     if work_running:
         link.pop('initial_turn', None)
         if link['worker'] not in awaiting and not notice_turn:
-            if not link['seen_working'] and 'turn_mark' not in link:
-                # Kept until a done turn is judged: a turn that asks Mak a question can leave work for the next one.
-                mark = _call(turn_mark, worker)
-                if isinstance(mark, str):
-                    link['turn_mark'] = mark
             link['seen_working'] = True
     elif state == 'Idle':
         if link.get('initial_turn') and not probe_only and helper_tabs._thread(worker) is not None:
@@ -4529,10 +4552,14 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 for key in SCOPE_RETRY_FIELDS:
                     link.pop(key, None)
                 link['seen_working'] = False
+                # Kept until here: a turn that asks Mak a question can leave work for the done turn after it.
                 before = link.pop('turn_mark', None)
+                if turn_mark is not None:
+                    link['turn_mark'] = _call(turn_mark, _review_entry(worker, target.get('folder'),
+                                                                       target.get('git_dir'))) or ''
                 if (target.get('dirty') is True and _is_full_hash(target.get('commit'))
                         and not _uncommitted_told(link, target['commit'])
-                        and (before is None or before != _call(turn_mark, worker))):
+                        and (not before or before != link.get('turn_mark'))):
                     link['uncommitted'] = target['commit']  # B1281: the next tick tells the worker
                 return link
             replaces_resend = recovery is not None or (turn_trigger and source != 'background')
@@ -4939,7 +4966,7 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
             worker_reply=None, turn_reply=None, turn_open=None, wake_open=None, read_stall_notice=None,
             sampled_status=None, input_empty=None, turn_mark=None):
     """Callbacks run outside the store lock: send takes SEND_LOCK, while add already holds it.
-    turn_mark reads the state of a worker's folder when its turn starts and ends (B1281)."""
+    turn_mark reads the state of a worker's folder before a turn and at its end (B1281)."""
     sampled_status = sampled_status or {}
 
     def recovery_status(entry):
@@ -5037,6 +5064,8 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                                 request_send=request_send, worker_reply=worker_reply, turn_reply=turn_reply,
                                 recovery_status=recovery_status, wake_open=worker_on_wake, input_empty=input_empty,
                                 peer_named_retry=cap_version in unreadable_caps, turn_mark=turn_mark)
+                if updated is not None:
+                    _mark_before_turn(updated, by_pane.get(key[0]), status, turn_mark)
                 if updated is not None and updated.pop('named_paused', False) and not cap.get('paused'):
                     if snapshot.get('unreadable'):
                         _pause_unreadable_scope(updated, cap)
