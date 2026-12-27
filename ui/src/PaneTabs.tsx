@@ -223,7 +223,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     const box = strip.current
     if (!box) return
     const tabButtons = box.querySelectorAll<HTMLElement>('[role="tab"]')
-    const openPills = [...box.querySelectorAll<HTMLElement>('.tab-stack[data-open] .stack-pill')]
+    const pills = box.querySelectorAll<HTMLElement>('.stack-pill')
     const active = box.querySelector<HTMLElement>('[aria-selected="true"]')
     const grouped = !shared && box.classList.contains('stack-tabs')
     const tabArea = grouped ? box.closest<HTMLElement>('.chat-header-tabs') : null
@@ -367,7 +367,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     if (header) observer.observe(header)
     if (tools) observer.observe(tools)
     if (details) observer.observe(details)
-    for (const control of [...tabButtons, ...openPills]) observer.observe(control)
+    for (const control of [...tabButtons, ...pills]) observer.observe(control)
     const labelObserver = tools && new MutationObserver(fitTools)
     if (tools) {
       labelObserver?.observe(tools, { subtree: true, childList: true, characterData: true })
