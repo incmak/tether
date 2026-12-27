@@ -8,6 +8,10 @@ B1267: a work turn asks the reviewer only when the worker reports the work done:
 "Needs you: yes", and the folder holds a commit that no request named yet ('done_base') or the reply answers open
 findings ('findings_open'), with no uncommitted changes. Resends, scope recovery, deferral probes and resume keep their
 own triggers.
+
+B1281: a done turn that leaves uncommitted changes sends no request, so the worker gets one notice that says why, once
+for each commit ('uncommitted_sent'). A turn that left the work as it was ('turn_mark') gets none. The notice is an
+ordinary Tether prompt: if the worker commits in its turn, the end of that turn asks for the review.
 """
 from contextlib import contextmanager
 from copy import deepcopy
@@ -207,6 +211,10 @@ def _is_late(late):
                                    and _is_time(late.get('replied_at')))
 
 
+def _is_full_hash(value):
+    return isinstance(value, str) and FULL.fullmatch(value) is not None
+
+
 def _sanitize(row):
     """Validate the values that migration and the watcher read from the store."""
     if not _has_worker(row):
@@ -228,8 +236,9 @@ def _sanitize(row):
           'source', 'initial_turn', 'findings_open'),
          lambda value: type(value) is bool),
         (('name', 'escalate', 'cap_reset', 'scope_attempt', 'scope_reset', 'scope_recovery_sent', 'grant_delivery_error',
-          'done_base'),
+          'turn_mark'),
          lambda value: isinstance(value, str)),
+        (('done_base', 'uncommitted', 'uncommitted_sent'), _is_full_hash),
         (('scope_retry_seen', 'working_since'), _is_time),
     ):
         for field in fields:
@@ -253,7 +262,7 @@ def _sanitize(row):
         row.pop('reviewer_lost', None)
     else:
         row['reviewer_lost'] = {field: value for field, value in lost.items()
-                                if (isinstance(value, str) if field == 'done_base' else value is True
+                                if (_is_full_hash(value) if field == 'done_base' else value is True
                                     or field not in ('quiet', 'findings_open'))}
     late = row.pop('late_reviews', None)
     if _is_cap(row) and isinstance(late, list) and (late := [item for item in late if _is_late(item)]):
@@ -909,7 +918,8 @@ def _adopt_orphaned_counts(cap, links):
 def add(*, worker, reviewer, reviewer_thread, name, agent, seen_working=False, worker_thread=None, reset=False,
         source=False, done_base=None):
     """source: the reviewer is the work tab that opened the worker (New task with Review on, --review-it).
-    done_base: the commit the worker starts from (B1267). Its first done turn asks only for a newer commit."""
+    done_base: the commit the worker starts from (B1267). Its first done turn asks only for a newer commit. A link to a
+    tab that already worked (agent_tab_cli link, --reviews-me) has none on purpose: it asks for the current commit."""
     link = dict(worker=worker, reviewer=reviewer, reviewer_thread=reviewer_thread,
                 name=name, agent=agent, created=time.time(), seen_working=seen_working, worker_thread=worker_thread)
     if source:
@@ -2343,6 +2353,8 @@ def _linked(link, snapshot, entries, *, delivery=None, blocking=None, notice=Non
                 field, value = notice
                 if stored.get(field) != value:
                     return False
+                if field == 'uncommitted' and stored.get('held'):
+                    return False
                 if field == 'stall_notice' and (_stall_notice_waits(stored) or stored.get('stall_alert')
                                                  or stored.get('stall_notice_sent')
                                                  or cap.get('feedback_turn') != snapshot.get('feedback_turn')):
@@ -2944,6 +2956,34 @@ def _send_blocked_notice(link, cap, snapshot, entries, status, send, clear, deli
         link['reviewer_blocked_sent'] = True
 
 
+def _uncommitted_told(link, commit):
+    """Whether this worker already heard about uncommitted changes on this commit, from any of its reviewer links."""
+    with _lock:
+        rows = _read()
+    return any(row.get('uncommitted_sent') == commit for row in (link, *_peer_links(rows, link)))
+
+
+def _send_uncommitted_notice(link, cap, snapshot, entries, status, send, clear, delivery, request_send):
+    """Tell the worker once that its done turn sent no review request, because of uncommitted changes (B1281)."""
+    commit = link['uncommitted']
+    if link.get('held') or _at_cap(cap) or cap.get('unreadable'):
+        return
+    worker = entries.get(link['worker'])
+    if (worker is None or helper_tabs._thread(worker) != link.get('worker_thread')
+            or not _reviewer_ready(link, entries)):
+        return
+    if _uncommitted_told(link, commit):
+        link.pop('uncommitted')
+        return
+    text = f"{UNCOMMITTED_HEAD}{link['reviewer']}{UNCOMMITTED_TAIL}"
+    # No kind: the worker can commit in this turn, so it counts as work and its end can ask for the review.
+    if _send_worker(link, cap, snapshot, worker, text, 'Idle', send, clear, entries, delivery,
+                    notice=('uncommitted', commit), intent=('uncommitted_sent', commit),
+                    guarded_send=request_send, ready_state=status):
+        link.pop('uncommitted')
+        link['uncommitted_sent'] = commit
+
+
 def _prompt_kind(marker):
     return marker if isinstance(marker, str) else marker[0]  # old stores have no send time
 
@@ -3104,6 +3144,13 @@ BLOCKED_FIELDS = ('reviewer_blocked', 'reviewer_blocked_sent')
 UNDELIVERED_PROMPT = re.compile(
     rf'{re.escape(UNDELIVERED_HEAD)}(?:Review request [0-9a-f]{{8}}|A review request) did not reach reviewer tab '
     rf'%[0-9]+: [^\r\n]* {re.escape(UNDELIVERED_TAIL)}')
+# Another tab can have made the changes, so the text does not say whose they are (B1281).
+UNCOMMITTED_HEAD = '[Tether review] No review request went to reviewer tab '
+UNCOMMITTED_TAIL = (': the work folder had uncommitted changes when your turn ended. If they are your finished work, '
+                    'commit them and end your turn. Tether then asks for the review. If they are not yours or not '
+                    'finished, leave them as they are and say so in your reply. '
+                    'Tether sends this once for each commit.')
+UNCOMMITTED_PROMPT = re.compile(rf'{re.escape(UNCOMMITTED_HEAD)}%[0-9]+{re.escape(UNCOMMITTED_TAIL)}')
 # Fixed texts only: never words from a screen or an error (B1539).
 CLOSED_REASON = 'reviewer tab was closed'
 IDLE_REASON = 'reviewer tab was idle'
@@ -3130,7 +3177,8 @@ LATE_TAIL = ('This is not an approval to push, deploy or merge, whatever it says
              'Check each finding against your current work and fix what still applies.')
 
 REVIEW_POINTERS = {
-    'tether': '[Tether review notice]',  # a lost reviewer or a late verdict: an ordinary Tether prompt, never the user's
+    # A lost reviewer, a late verdict or uncommitted changes: an ordinary Tether prompt, never the user's.
+    'tether': '[Tether review notice]',
     'review-feedback': '[Tether review reply]',
     'review-summary': '[Tether review summary]',
     'review-correction': '[Tether review correction]',
@@ -3244,7 +3292,8 @@ def _relay_source(text):
     if notice and text.rstrip().endswith(_parent_options(notice[1])):
         return 'review-notice'
     if (LOST_HEAD.match(text) and LOST_TAIL.search(text.rstrip())
-            or LATE_HEAD.match(text) and text.rstrip().endswith(LATE_TAIL)):
+            or LATE_HEAD.match(text) and text.rstrip().endswith(LATE_TAIL)
+            or UNCOMMITTED_PROMPT.fullmatch(text.rstrip())):
         return 'tether'
     if _stall_message(text):
         return 'review-stall'
@@ -3682,7 +3731,7 @@ def _turn_ended_on_limit(worker):
 def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clear, delivery,
           work_mark, review_reply, turn_source, turn_reads, sources, level, parent, reply_effect,
           scope=None, commit=None, fresh=None, folder=None, request_send=None, worker_reply=None, turn_reply=None,
-          *, recovery_status, wake_open, input_empty=None, peer_named_retry=False):
+          *, recovery_status, wake_open, input_empty=None, peer_named_retry=False, turn_mark=None):
     key = _cap_key(link)
     worker = entries.get(link['worker'])
     reviewer = entries.get(link['reviewer'])
@@ -3728,6 +3777,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 link.pop(field, None)
         return link
     state = status(worker)['state']
+    if state == 'Working':
+        link.pop('uncommitted', None)  # the end of this turn decides again
     on_hold = link.get('held', False)
     resumed_work = not on_hold and link.get('held_work', False)
     deferred = link.get('deferred')
@@ -4296,6 +4347,11 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     if work_running:
         link.pop('initial_turn', None)
         if link['worker'] not in awaiting and not notice_turn:
+            if not link['seen_working'] and 'turn_mark' not in link:
+                # Kept until a done turn is judged: a turn that asks Mak a question can leave work for the next one.
+                mark = _call(turn_mark, worker)
+                if isinstance(mark, str):
+                    link['turn_mark'] = mark
             link['seen_working'] = True
     elif state == 'Idle':
         if link.get('initial_turn') and not probe_only and helper_tabs._thread(worker) is not None:
@@ -4473,6 +4529,11 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 for key in SCOPE_RETRY_FIELDS:
                     link.pop(key, None)
                 link['seen_working'] = False
+                before = link.pop('turn_mark', None)
+                if (target.get('dirty') is True and _is_full_hash(target.get('commit'))
+                        and not _uncommitted_told(link, target['commit'])
+                        and (before is None or before != _call(turn_mark, worker))):
+                    link['uncommitted'] = target['commit']  # B1281: the next tick tells the worker
                 return link
             replaces_resend = recovery is not None or (turn_trigger and source != 'background')
             if (resend and not replaces_resend and target is not None
@@ -4691,7 +4752,7 @@ def _record_request(link, request):
                   'follow_up_folder', 'follow_up_git_dir',
                   'review_folder', 'review_git_dir',
                   'review_repo', 'review_commit', 'review_clean', 'empty_turn', 'held_work', 'named_paused', 'working_since',
-                  *BLOCKED_FIELDS, *SCOPE_RETRY_FIELDS):
+                  'uncommitted', 'turn_mark', *BLOCKED_FIELDS, *SCOPE_RETRY_FIELDS):
         link.pop(field, None)
     link.update(request, seen_working=False, awaiting=True, reviewer_seen_working=False)
     link.pop('findings_open', None)  # B1267: this request carries the worker's answer to the findings
@@ -4876,8 +4937,9 @@ def _send_stall_alert(link, notify):
 def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, review_reply=None, turn_source=None,
             level=None, parent=None, scope=None, commit=None, fresh=None, folder=None, request_send=None,
             worker_reply=None, turn_reply=None, turn_open=None, wake_open=None, read_stall_notice=None,
-            sampled_status=None, input_empty=None):
-    """Callbacks run outside the store lock: send takes SEND_LOCK, while add already holds it."""
+            sampled_status=None, input_empty=None, turn_mark=None):
+    """Callbacks run outside the store lock: send takes SEND_LOCK, while add already holds it.
+    turn_mark reads the state of a worker's folder when its turn starts and ends (B1281)."""
     sampled_status = sampled_status or {}
 
     def recovery_status(entry):
@@ -4974,7 +5036,7 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                                 turn_reads, sources, level, parent, reply_effect, scope, commit, fresh, folder,
                                 request_send=request_send, worker_reply=worker_reply, turn_reply=turn_reply,
                                 recovery_status=recovery_status, wake_open=worker_on_wake, input_empty=input_empty,
-                                peer_named_retry=cap_version in unreadable_caps)
+                                peer_named_retry=cap_version in unreadable_caps, turn_mark=turn_mark)
                 if updated is not None and updated.pop('named_paused', False) and not cap.get('paused'):
                     if snapshot.get('unreadable'):
                         _pause_unreadable_scope(updated, cap)
@@ -5012,6 +5074,10 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                     if current.get('reviewer_blocked') and updated.get('reviewer_blocked'):
                         _send_blocked_notice(updated, cap, snapshot, by_pane, fresh if fresh is not None else status,
                                              send, clear, delivery, request_send)
+                    if (pending := current.get('uncommitted')) and updated.get('uncommitted') == pending:
+                        _send_uncommitted_notice(updated, cap, snapshot, by_pane,
+                                                 fresh if fresh is not None else status,
+                                                 send, clear, delivery, request_send)
                 if updated is not None and updated != current:
                     if not updated['seen_working']:
                         updated.pop('working_since', None)

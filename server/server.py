@@ -1014,6 +1014,12 @@ def review_parent(entry, entries):
     return None
 
 
+def review_turn_mark(entry):
+    """The state of the folder that a worker's turn works in, to tell whether the turn changed anything (B1281)."""
+    found = review_location(entry)
+    return review_work_mark(dict(entry, review_folder=found[0])) if found else None
+
+
 def review_work_mark(entry):
     cwd = entry.get('review_folder') or entry.get('cwd')
     if not cwd:
@@ -1394,7 +1400,8 @@ def monitor_notices():
         REVIEW_PARSERS.prune({entry['id'] for entry in entries})
         send_review = partial(review_send, receipt=True)
         review_links.observe(entries, shared_status, send_review, last_reply,
-                             alert=review_alert, work_mark=review_work_mark, review_reply=review_reply,
+                             alert=review_alert, work_mark=review_work_mark, turn_mark=review_turn_mark,
+                             review_reply=review_reply,
                              turn_source=review_turn_source, level=review_level,
                              parent=lambda entry: review_parent(entry, entries),
                              fresh=fresh_status, request_send=send_review, worker_reply=auto_grant_worker_reply,

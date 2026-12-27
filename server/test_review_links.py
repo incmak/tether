@@ -239,8 +239,10 @@ class ReviewLinksTests(unittest.TestCase):
                              scope=self.scope, commit=self.commit, fresh=self.fresh, folder=self.folder,
                              turn_reply=self.turn_reply, request_send=self.request_send, turn_open=turn_open,
                              wake_open=self.wake_open, input_empty=self.input_empty,
-                             read_stall_notice=server.review_stall_notice,
+                             read_stall_notice=server.review_stall_notice, turn_mark=self.turn_mark,
                              sampled_status={pane: {'state': state} for pane, state in self.states.items()})
+
+    turn_mark = None
 
     def test_idle_review_forwards_anchored_reply_before_unrelated_turn(self):
         path, request = self.review_transcript()
@@ -9619,6 +9621,128 @@ class ReviewLinksTests(unittest.TestCase):
                 self.assertEqual(len(self.requests()), 2)
                 self.assertIn(f'Commit under review: {self.NEXT}', self.requests()[1])
 
+    def notices(self):
+        return [call.args[1] for call in self.send.call_args_list if call.args[0] is self.worker
+                and call.args[1].startswith(review_links.UNCOMMITTED_HEAD)]
+
+    def test_done_turn_with_uncommitted_changes_tells_the_worker_once(self):
+        """B1281: the worker hears why no request went out, and a commit in the notice's own turn asks as usual."""
+        rows = self.file.read_bytes()
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.worker['agent'] = agent
+                self.finished_turn('I fixed it.\n\nNeeds you: no', self.HASH, dirty=True)
+                for _ in range(5):
+                    self.observe()
+                self.assertEqual(self.requests(), [])
+                notice, = self.notices()
+                self.assertIn('reviewer tab %12: the work folder had uncommitted changes', notice)
+                self.assertEqual(review_links._relay_source(notice), 'tether')
+                counts = [(row.get('counts'), row.get('cap_reset')) for row in self.rows() if row.get('cap')]
+                self.turn_source = lambda entry: 'tether'
+                # The notice's own turn, and later turns on this commit, bring no second notice.
+                for reply in ('Those changes are not mine.', 'Still not mine.\n\nNeeds you: no'):
+                    self.finished_turn(reply, self.HASH, dirty=True)
+                    for _ in range(5):
+                        self.observe()
+                self.assertEqual(len(self.notices()), 1)
+                self.assertEqual([(row.get('counts'), row.get('cap_reset')) for row in self.rows() if row.get('cap')],
+                                 counts)
+                self.finished_turn('Committed.\n\nNeeds you: no', self.NEXT)
+                self.assertEqual(len(self.requests()), 1)
+                self.assertIn(f'Commit under review: {self.NEXT}', self.requests()[0])
+                self.assertNotIn('uncommitted', self.links()[0])
+                self.finish_review(FINDINGS)
+                # A new commit under review is a new state.
+                self.finished_turn('I fixed the findings.\n\nNeeds you: no', self.NEXT, dirty=True)
+                for _ in range(3):
+                    self.observe()
+                self.assertEqual((len(self.notices()), len(self.requests())), (2, 1))
+                self.turn_source = None
+
+    def test_no_uncommitted_notice_when_the_worker_waits_or_git_is_unreadable(self):
+        rows = self.file.read_bytes()
+        for reply, dirty in (('Which one?\n\nNeeds you: yes', True), ('Done.\n\nNeeds you: no', None),
+                             ('Done.\n\nNeeds you: no', False)):
+            with self.subTest(reply=reply, dirty=dirty):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.finished_turn(reply, self.HASH, dirty=dirty)
+                for _ in range(3):
+                    self.observe()
+                self.assertEqual(self.notices(), [])
+
+    def test_no_uncommitted_notice_for_a_turn_that_changed_nothing(self):
+        marks = {'now': 'before'}
+        self.turn_mark = lambda entry: marks['now']
+        self.finished_turn('I read the code.\n\nNeeds you: no', self.HASH, dirty=True)
+        for _ in range(3):
+            self.observe()
+        self.assertEqual(self.notices(), [])
+        # The work of a turn that asked Mak counts for the done turn after it.
+        self.bind(self.HASH, dirty=True)
+        self.observe(**{'%13': 'Working'})
+        marks['now'] = 'after'
+        self.finished_turn('Is this right?\n\nNeeds you: yes', self.HASH, dirty=True)
+        self.observe()
+        self.assertEqual(self.notices(), [])
+        self.finished_turn('Good.\n\nNeeds you: no', self.HASH, dirty=True)
+        for _ in range(3):
+            self.observe()
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_no_uncommitted_notice_for_a_held_stopped_or_restarted_worker(self):
+        rows = self.file.read_bytes()
+        for change in ('held', 'stopped', 'working'):
+            with self.subTest(change=change):
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.finished_turn('Done.\n\nNeeds you: no', self.HASH, dirty=True)
+                self.assertEqual(self.links()[0]['uncommitted'], self.HASH)  # stored; the next tick would send
+                if change == 'working':
+                    self.observe(**{'%13': 'Working'})
+                    self.assertNotIn('uncommitted', self.links()[0])
+                else:
+                    (review_links.hold if change == 'held' else review_links.remove)('%13')
+                for _ in range(3):
+                    self.observe()
+                self.assertEqual(self.notices(), [])
+                self.states['%13'] = 'Idle'
+
+    def test_two_reviewers_bring_one_uncommitted_notice(self):
+        other = dict(id='%14', agent='claude', thread=str(uuid4()), writable=True)
+        self.entries.append(other)
+        self.states['%14'] = 'Idle'
+        self.add(reviewer='%14', reviewer_thread=other['thread'], reset=False)
+        self.finished_turn('Done.\n\nNeeds you: no', self.HASH, dirty=True)
+        for _ in range(5):
+            self.observe()
+        self.assertEqual(len(self.notices()), 1)
+        self.assertTrue(all('uncommitted' not in link for link in self.links()))
+
+    def test_refused_uncommitted_notice_is_sent_later(self):
+        self.finished_turn('Done.\n\nNeeds you: no', self.HASH, dirty=True)
+        self.request_send = Mock(return_value=False)  # an unsent draft in the worker's box
+        self.observe()
+        self.assertEqual(self.notices(), [])
+        self.assertNotIn('uncommitted_sent', self.links()[0])
+        self.request_send = None
+        for _ in range(3):
+            self.observe()
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_store_accepts_only_full_hashes_for_commits(self):
+        link = {'worker': '%13', 'reviewer': '%12'}
+        for field in ('done_base', 'uncommitted', 'uncommitted_sent'):
+            self.assertEqual(review_links._sanitize({**link, field: self.HASH})[field], self.HASH)
+            for bad in (self.HASH[:12], self.HASH + '\n', 'HEAD', '', None, 1):
+                self.assertNotIn(field, review_links._sanitize({**link, field: bad}), (field, bad))
+        cap = {'cap': True, 'worker': '%13', 'worker_thread': WORKER_THREAD, 'name': 'x', 'reviewer_lost': {
+            'reviewer': '%12', 'reason': review_links.IDLE_REASON, 'at': 1.0, 'quiet': True, 'done_base': 'HEAD'}}
+        self.assertNotIn('done_base', review_links._sanitize(cap)['reviewer_lost'])
+
     def test_review_it_link_asks_only_for_a_commit_newer_than_its_start(self):
         rows = self.file.read_bytes()
         for agent in ('claude', 'codex'):
@@ -14499,6 +14623,7 @@ class ServerWatcherTests(unittest.TestCase):
         send = observe.call_args.args[2]
         observe.assert_called_with(entries, server.shared_status, send, server.last_reply,
                                    alert=server.review_alert, work_mark=server.review_work_mark,
+                                   turn_mark=server.review_turn_mark,
                                    review_reply=server.review_reply, turn_source=server.review_turn_source,
                                    level=server.review_level, parent=ANY,
                                    scope=server.review_scope_of, commit=server.review_commit,
@@ -14527,6 +14652,7 @@ class ServerWatcherTests(unittest.TestCase):
         send = observe.call_args.args[2]
         observe.assert_called_once_with(entries, server.shared_status, send, server.last_reply,
                                         alert=server.review_alert, work_mark=server.review_work_mark,
+                                        turn_mark=server.review_turn_mark,
                                         review_reply=server.review_reply, turn_source=server.review_turn_source,
                                         level=server.review_level, parent=ANY,
                                         scope=server.review_scope_of, commit=server.review_commit,
@@ -15229,8 +15355,13 @@ class ApprovalTurnFixture(unittest.TestCase):
         if any(call.args[0] == self.worker for call in new_messages):
             self.next_turn_source = "review-feedback"
 
+    def sends_without_notices(self):
+        """The messages other than the notice about uncommitted changes (B1281)."""
+        return [call for call in self.send.call_args_list
+                if not call.args[1].startswith(review_links.UNCOMMITTED_HEAD)]
+
     def assert_follow_up_requested(self):
-        self.assertEqual(self.send.call_count, 3)
+        self.assertEqual(len(self.sends_without_notices()), 3)
         self.assertEqual(self.send.call_args.args[0], self.reviewer)
         return self.send.call_args.args[1]
 
@@ -15240,7 +15371,7 @@ class ApprovalTurnFixture(unittest.TestCase):
     def assert_edit_waits_for_commit(self, folder=None):
         """B1267: an edit after the approval asks nothing, and the reviewer stays linked. The worker's commit of the
         edit asks once."""
-        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(len(self.sends_without_notices()), 2)
         self.assertTrue(self.reviewer_should_stay_open())
         folder = Path(folder or self.saved_link().get("review_folder") or self.reviewed)
         self.git("add", "-A", cwd=folder)
@@ -17483,7 +17614,8 @@ class ApprovalTurnTimingTests(ApprovalTurnTimingFixture):
         self.observe()
         self.observe()
         self.observe()
-        self.assertEqual(self.send.call_count, 2)  # B1267: the edit asks nothing until the worker commits it
+        # B1267: the edit asks nothing until the worker commits it. B1281: one notice tells the worker.
+        self.assertEqual((len(self.sends_without_notices()), self.send.call_count), (2, 3))
         self.live.update(commit=self.NEXT, dirty=False, mark="committed")
         self.worker_turn()
         self.assertIn(f"Commit under review: {self.NEXT}", self.assert_follow_up_requested())
