@@ -177,6 +177,7 @@ def isolate():
     # A tmux call that a test does not mock must not reach the user's tmux server. A test that deleted its stub
     # tmux ran window_size.py uninstall on the real one and wiped every tab's size (B1752). tmux reads TMUX first.
     os.environ.pop('TMUX', None)
+    os.environ.pop('TMUX_PANE', None)  # audit.record would ask the mocked tmux about the user's own tab (B1877).
     (root / 'tmux').mkdir(mode=0o700)
     os.environ['TMUX_TMPDIR'] = str(root / 'tmux')
     # The XDG folders follow HOME. A child given another HOME (a live probe with the real one) must not keep

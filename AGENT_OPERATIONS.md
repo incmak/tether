@@ -5,6 +5,8 @@
 - Server checks: `python3 scripts/run_tests.py server --jobs 8`, from the repository root.
   It runs the same tests as `cd server && python3 -m unittest discover -q`, one new process for each test module, in about 3 minutes.
   It fails when a module does not load the tests that discovery found.
+  A module with more than 50 tests runs in parts, each in its own process. `--jobs` is the most jobs that run at once: while other work
+  keeps all CPUs busy, the runner starts fewer (at least 2) and says so in its summary (B1877).
   CI runs the serial `discover` command. Run it too when you change test isolation or state that tests share: only one process shows leaks between modules.
   If you run a suite with `timeout`, add `-k 10s` so a leaked child cannot keep it alive after SIGTERM.
 - The server suite does not run the tests in `scripts/`. After a change in `scripts/`, or in a server module that a script there imports, also run

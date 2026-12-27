@@ -91,6 +91,7 @@ DAYS = 7
 LOG_BYTES = 2_000_000  # the log moves to commit-gate.log.1 above this size
 LOCK_SECONDS = 0.3
 HOOK_LOCK_SECONDS = 5
+INSTALL_GIT_SECONDS = 10  # for all Git calls of one hook install
 CLI_SECONDS = 5  # Fail open if the commit-msg CLI is stuck.
 PS_SECONDS = 0.5  # macOS: for all ps calls of one parent walk, and for the one that reads Git's start
 PENDING_SECONDS = 3600  # a commit command that has not ended after this long gets no result
@@ -1187,9 +1188,9 @@ def _head(folder):
     return '' if inside is not None and inside.returncode == 0 else None
 
 
-def _tree(folder):
+def _tree(folder, deadline=None):
     """The worktree root, or None when git cannot tell."""
-    shown = _git(folder, 'rev-parse', '--show-toplevel', text=False)
+    shown = _git(folder, 'rev-parse', '--show-toplevel', text=False, deadline=deadline)
     if shown is None or shown.returncode != 0:
         return None
     root = os.fsdecode(shown.stdout).removesuffix('\n')
@@ -2793,11 +2794,13 @@ def install_hook(repo, uninstall=False, gate=None, python=None, *, deadline=10):
     """Install the hooks in Git's metadata or an external hooks directory."""
     if type(deadline) is not int or deadline <= 0:
         raise ValueError('Hook deadline must be a positive number of seconds.')
-    tree = _tree(repo)
+    # Nobody waits on a hook here, so a busy host gets more than the 0.5 s of a gate call (B1877).
+    git_deadline = time.monotonic() + INSTALL_GIT_SECONDS
+    tree = _tree(repo, git_deadline)
     if tree is None:
         raise GateError(400, 'Choose a Git work tree.')
-    hooks = _git_path(tree, '--git-path', 'hooks')
-    common = _git_path(tree, '--git-common-dir')
+    hooks = _git_path(tree, '--git-path', 'hooks', deadline=git_deadline)
+    common = _git_path(tree, '--git-common-dir', deadline=git_deadline)
     if hooks is None or common is None:
         raise GateError(400, 'Git could not find the hooks directory.')
     hooks = hooks.resolve()

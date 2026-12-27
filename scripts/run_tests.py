@@ -5,6 +5,9 @@
   python3 scripts/run_tests.py server --jobs 8        run one fresh process per test module, up to 8 at once
   python3 scripts/run_tests.py server --label-flaky   also run each failed test once more, alone, in a new process
 
+With --jobs, a module with more than PART_TESTS tests runs in parts, each in its own process. While other programs
+keep more than all CPUs busy, fewer jobs run at once (B1877).
+
 The second run only labels a failure in the report:
   flaky          the test failed in the full run and passed alone. It depends on timing, load or another test.
   failed         the test failed both times.
@@ -28,6 +31,8 @@ import unittest
 
 MODULE_SECONDS = 900
 RERUN_SECONDS = 600
+PART_TESTS = 50  # A module with more tests runs in parts, so one slow module cannot reach MODULE_SECONDS.
+LOAD_CHECK_SECONDS = 5  # A job that waits for a less busy machine looks at the load again after this long.
 RERUN_SKIPPED = 5  # Child exit code for a skipped or empty result.
 
 
@@ -113,7 +118,12 @@ def describe_test(test):
     return target or str(test), target
 
 
-def module_worker(module, result_path):
+def part_of(tests, part, parts):
+    """Part number `part` (from 0) of `parts` nearly equal runs of neighbouring tests, in the order they were loaded."""
+    return tests[len(tests) * part // parts:len(tests) * (part + 1) // parts]
+
+
+def module_worker(module, part, parts, result_path):
     folder = os.getcwd()
     sys.path.insert(0, folder)
     loader = DiscoveryLoader()
@@ -134,6 +144,9 @@ def module_worker(module, result_path):
         finally:
             loader._loading_packages.discard(module)
     loaded = [test.id() for test in tests_in(suite)]
+    selected = part_of(loaded, part, parts)
+    if parts > 1:
+        suite = unittest.TestSuite(part_of(list(tests_in(suite)), part, parts))
     result = unittest.TextTestRunner(stream=sys.stderr, verbosity=int(os.environ['TETHER_TEST_MODULE_VERBOSITY']),
                                      resultclass=ModuleResult).run(suite)
     fixture_issue = any(
@@ -142,7 +155,8 @@ def module_worker(module, result_path):
         for test, _ in result.errors + result.skipped
     )
     with open(result_path, 'w', encoding='utf-8') as file:
-        json.dump({'loaded': loaded, 'ids': result.ids, 'skipped': len(result.skipped), 'fixture issue': fixture_issue,
+        json.dump({'loaded': loaded, 'selected': selected, 'ids': result.ids,
+                   'skipped': len(result.skipped), 'fixture issue': fixture_issue,
                    'failures': [(*describe_test(test), trace) for test, trace in result.failures],
                    'errors': [(*describe_test(test), trace) for test, trace in result.errors],
                    'expected failures': [(*describe_test(test), trace) for test, trace in result.expectedFailures],
@@ -159,6 +173,14 @@ def module_size(folder, module):
     return 0
 
 
+def module_parts(folder, modules):
+    """(module, part, parts) for each worker process, the largest file first."""
+    for module in sorted(modules, key=lambda name: -module_size(folder, name)):
+        parts = -(-modules[module].total() // PART_TESTS)
+        for part in range(parts):
+            yield module, part, parts
+
+
 def kill_worker(child):
     try:
         os.killpg(child.pid, signal.SIGKILL)
@@ -166,11 +188,37 @@ def kill_worker(child):
         pass
 
 
+def jobs_for_load(jobs, load, own, cpus):
+    """How many of `jobs` may run at once. `load` is the machine's load average and `own` the jobs running now.
+    When other programs want more than all CPUs, each job gets less CPU time, and the short git and tmux limits in the
+    product run out. Fewer jobs keep the share of each one. At least two run, so the suite always moves on."""
+    others = load - own
+    return jobs if others <= cpus else min(jobs, max(2, int(jobs * cpus / others)))
+
+
 class ModuleWorkers:
-    def __init__(self):
+    def __init__(self, jobs):
         self.lock = threading.Lock()
         self.live = set()
         self.signum = 0
+        self.jobs = self.fewest = jobs
+        self.slots = threading.Condition()
+        self.running = 0
+
+    def acquire(self):
+        with self.slots:
+            while not self.signum:
+                allowed = jobs_for_load(self.jobs, os.getloadavg()[0], self.running, os.cpu_count() or 1)
+                self.fewest = min(self.fewest, allowed)
+                if self.running < allowed:
+                    break
+                self.slots.wait(LOAD_CHECK_SECONDS)
+            self.running += 1
+
+    def release(self):
+        with self.slots:
+            self.running -= 1
+            self.slots.notify_all()
 
     def stop(self, signum, _frame):
         if self.signum:
@@ -183,8 +231,17 @@ class ModuleWorkers:
                     kill_worker(child)
 
 
-def run_module(folder, module, result_path, output_path, env, seconds, workers):
-    command = [sys.executable, str(Path(__file__).resolve()), '--module-worker', module, str(result_path)]
+def run_module(*args, workers):
+    workers.acquire()
+    try:
+        return run_worker(*args, workers)
+    finally:
+        workers.release()
+
+
+def run_worker(folder, module, part, parts, result_path, output_path, env, seconds, workers):
+    command = [sys.executable, str(Path(__file__).resolve()), '--module-worker', module, str(part), str(parts),
+               str(result_path)]
     with output_path.open('wb') as output:
         with workers.lock:
             if workers.signum:
@@ -218,7 +275,7 @@ def run_module(folder, module, result_path, output_path, env, seconds, workers):
 
 
 def parallel_run(folder, pattern, verbosity, jobs, stream, env):
-    workers = ModuleWorkers()
+    workers = ModuleWorkers(jobs)
     handlers = {sig: signal.signal(sig, workers.stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
     try:
         return run_modules(folder, pattern, verbosity, jobs, stream, env, workers)
@@ -250,17 +307,19 @@ def run_modules(folder, pattern, verbosity, jobs, stream, env, workers):
     found = []
     with tempfile.TemporaryDirectory() as temp, ThreadPoolExecutor(max_workers=jobs) as pool:
         pending = {}
-        for index, module in enumerate(sorted(modules, key=lambda name: -module_size(folder, name))):
+        for index, (module, part, parts) in enumerate(module_parts(folder, modules)):
             if workers.signum:
                 break
             result_path = Path(temp) / f'{index}.json'
             output_path = result_path.with_suffix('.log')
-            future = pool.submit(run_module, folder, module, result_path, output_path, worker_env, seconds, workers)
-            pending[future] = module, output_path
+            future = pool.submit(run_module, folder, module, part, parts, result_path, output_path, worker_env, seconds,
+                                 workers=workers)
+            name = f'{module} (part {part + 1} of {parts})' if parts > 1 else module
+            pending[future] = module, name, output_path
         for future in as_completed(pending):
             if workers.signum:
                 break
-            module, output_path = pending[future]
+            module, name, output_path = pending[future]
             result, problem = future.result()
             failed = False
             if result is not None:
@@ -271,35 +330,40 @@ def run_modules(folder, pattern, verbosity, jobs, stream, env, workers):
                 for key in ('failures', 'errors', 'unexpected successes'):
                     counts[key] += len(result[key])
                     failed |= bool(result[key])
-                    found.extend((name, target) for name, target, *_ in result[key])
+                    found.extend((test, target) for test, target, *_ in result[key])
                 actual = Counter(result['loaded'])
-                loaded.update(actual)
+                selected = Counter(result['selected'])
+                loaded.update(selected)
                 if actual != modules[module]:
                     problem = id_mismatch(modules[module], actual)
                     module_mismatch = True
                 elif not result['fixture issue']:
-                    not_started = actual - Counter(result['ids'])
+                    not_started = selected - Counter(result['ids'])
                     if not_started:
                         problem = f'{sum(not_started.values())} tests did not start'
             if problem:
                 counts['errors'] += 1
-                found.append((f'{module}: {problem}', None))
+                found.append((f'{name}: {problem}', None))
             if (verbosity or failed or problem) and output_path.exists():
-                print(f'\n--- {module} ---', file=stream)
+                print(f'\n--- {name} ---', file=stream)
                 print(output_path.read_text(encoding='utf-8', errors='replace'), end='', file=stream)
         if workers.signum:
             for future in pending:
                 future.cancel()
 
     if workers.signum:
-        finished = sum(not future.cancelled() and future.result() != (None, None) for future in pending)
-        print(f'Stopped: {len(modules) - finished} modules did not finish.', file=stream)
+        unfinished = set(modules) - {module for module, *_ in pending.values()}
+        unfinished |= {module for future, (module, *_) in pending.items()
+                       if future.cancelled() or future.result() == (None, None)}
+        print(f'Stopped: {len(unfinished)} modules did not finish.', file=stream)
         raise SystemExit(128 + workers.signum)
     # A module mismatch already fails the run; this check finds a module that was never scheduled.
-    if results_received == len(modules) and not module_mismatch and loaded != discovered:
+    if results_received == len(pending) and not module_mismatch and loaded != discovered:
         counts['errors'] += 1
         found.append((f'run: {id_mismatch(discovered, loaded)}', None))
     print(f'Ran {ran} tests in {len(modules)} modules with {jobs} jobs in {time.monotonic() - start:.3f} s', file=stream)
+    if workers.fewest < jobs:
+        print(f'The machine was busy: at times only {workers.fewest} of {jobs} jobs could run at once.', file=stream)
     status = 'FAILED' if found else 'OK'
     details = ', '.join(f'{name}={count}' for name, count in counts.items() if count)
     print(f'{status} ({details})' if details else status, file=stream)
@@ -378,6 +442,6 @@ def main(argv=None):
 if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == '--rerun-one':
         sys.exit(rerun_exit_code(sys.argv[2]))
-    if len(sys.argv) == 4 and sys.argv[1] == '--module-worker':
-        sys.exit(module_worker(*sys.argv[2:]))
+    if len(sys.argv) == 6 and sys.argv[1] == '--module-worker':
+        sys.exit(module_worker(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]))
     sys.exit(main())
