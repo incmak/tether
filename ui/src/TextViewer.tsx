@@ -81,11 +81,12 @@ export function TextViewer({ file, close, onShow }: { file: TextFile | null; clo
   // One editing of one file, from Edit to Done. A save that ends later must not touch the next one.
   const session = useRef(0)
   const isEditing = !!edit
+  const carried = !!edit?.carried
   useLayoutEffect(() => () => { ++session.current }, [file?.url, isEditing])
   const leave = (then: () => void) => {
     // Ask the editor: its dirty report can be late.
     if ((unsaved || (edit && handle.current?.dirty())) && !confirm('Discard unsaved changes?')) return
-    ++editRequest.current
+    ++editRequest.current; ++session.current
     setEditing(null); setDirty(false); setSave({ status: 'idle' }); then()
   }
   const guardedClose = () => leave(close)
@@ -101,13 +102,14 @@ export function TextViewer({ file, close, onShow }: { file: TextFile | null; clo
         failure => { if (!abort.signal.aborted) setState({ url: file.url, ...(failure instanceof NetworkError ? { unreachable: true } : { error: String(failure.message) }) }) })
     return () => abort.abort()
   }, [file])
-  // Warn before the tab closes with unsaved edits.
+  // Warn before the tab closes with unsaved edits. Ask the editor then: its dirty report can be late.
+  // Only while editing: this listener can keep the page out of the back/forward cache.
   useEffect(() => {
-    if (!unsaved) return
-    const warn = (event: BeforeUnloadEvent) => { event.preventDefault() }
+    if (!isEditing) return
+    const warn = (event: BeforeUnloadEvent) => { if (carried || handle.current?.dirty()) event.preventDefault() }
     addEventListener('beforeunload', warn)
     return () => removeEventListener('beforeunload', warn)
-  }, [unsaved])
+  }, [isEditing, carried])
   const current = file && state?.url === file.url ? state : null
   const lines = current?.lines ?? []
   const target = file?.line && file.line <= lines.length ? file.line : undefined
