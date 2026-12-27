@@ -19,7 +19,7 @@ runInNewContext(compile(readFileSync('src/Messages.tsx', 'utf8')), {
   require(name) {
     if (['react', 'react/jsx-runtime', 'lucide-react'].includes(name)) return require(name)
     if (name === '@assistant-ui/react') return { MessagePrimitive: { Root, Parts: () => 'PARTS' } }
-    if (name === './shellCommand') return { shellCommand: () => null }
+    if (name === './shellCommand') return { hasShellMode: () => true, shellCommand: () => null }
     if (name === './SentImages') return { sentContent: () => null }
     // Marked prompts still have to pass the real parsers.
     if (PARSERS.includes(name)) return parser(name)

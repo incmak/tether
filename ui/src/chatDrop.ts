@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { DragEvent } from 'react'
+import { hasShellMode } from './shellCommand'
 
 // Drag files from the desktop onto a chat to attach them. The chat panel finds the files here, then sends them to its
 // composer through the 'tether-attach' event, the same path as the browser panel's "Send to chat".
@@ -34,7 +35,7 @@ export function dropRefusal(pane: { agent: string; writable: boolean }, draft: s
   if (pane.agent === 'shell') return 'A terminal tab does not take files. Drop them on an agent chat.'
   if (!pane.writable) return 'This chat is read-only, so it does not take files.'
   if (!loaded) return 'Wait for the chat to load, then drop the files again.'
-  if (draft.startsWith('!')) return 'Leave shell mode (remove the “!”) to attach files.'
+  if (hasShellMode(pane.agent) && draft.startsWith('!')) return 'Leave shell mode (remove the “!”) to attach files.'
   return ''
 }
 
