@@ -218,6 +218,9 @@ def fingerprints():
                                                    'claude_2.1.358_usage_limit',
                                                    # B1334's /permissions menu: test_codex_key_binding checks it.
                                                    'codex_0.177.3_permissions',
+                                                   # B1287's shell command drafts: test_codex_shell_mode checks them.
+                                                   'codex_0.172.0_shell_mode',
+                                                   'codex_0.177.3_shell_mode',
                                                    # B1566's linked worktree trust cards: test_claude_screen_parsers
                                                    # checks them.
                                                    'claude_2.1.358_trust'))

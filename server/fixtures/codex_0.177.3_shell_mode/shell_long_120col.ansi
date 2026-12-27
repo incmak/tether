@@ -1,0 +1,40 @@
+[2m╭─────────────────────────────────────────────────╮[0m
+[2m│ [0;1m[38;5;75m✨ Update available![0m [1m0.177.3 -> 0.180.0[0;2m         │[0m
+[2m│ [0mRun [38;5;75mnpm install -g @openai/codex[39m to update.[2m     │[0m
+[2m│                                                 │[0m
+[2m│ [0mSee full release notes:[2m                         │[0m
+[2m│ [0;4m[38;5;75m]8;;https://github.com/openai/codex/releases/latest\https://github.com/openai/codex/releases/latest[0;2m]8;;\ │[0m
+[2m╰─────────────────────────────────────────────────╯[0m
+
+
+  [38;5;75m>_ [1m[39mOpenAI Codex[0;2m (v0.177.3)[0m
+     [2m~/work/sample/server[0m
+
+[38;5;255m[48;5;238m
+[1;2m› [0m[38;5;255m[48;5;238mReply with the single word ready. Do nothing else.
+
+[39m[49m
+[2m• [0mready
+
+  Needs you: no
+
+[2m  Worked for 7s • 12:05
+[0m
+
+
+
+
+
+
+
+
+
+
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[1m[38;5;9m![0m echo word01 word02 word03 word04 word05 word06 word07 word08 word09 word10 word11 word12 word13 word14 word15 word16
+  word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 word29 word30 word31 word32
+  word33 word34 word35 word36 word37 word38 word39 word40 done
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;223mGPT-6.2-Sol medium[39m · [38;5;151m~/work/sample/server[39m · [38;5;111mNo changes[39m · [38;5;183mApprove for me[39m · [38;5;216mContext 3% used[39m · [38;5;175mweekly 90% left[39m
+                                                                                 [38;5;9mShell mode[39m · ⚠ [38;5;179m3 warnings[39m · [1mf2[0m to view

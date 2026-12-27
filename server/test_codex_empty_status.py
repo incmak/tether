@@ -90,10 +90,16 @@ class CodexEmptyStatusTest(unittest.TestCase):
                     self.assertEqual(list(self.draft(version, name)), ['next one'])
             self.assertEqual(list(self.draft(version, 'plan-draft-60')), [DRAFT])
 
-    def test_popups_shell_mode_and_a_bare_plan_row_are_refused(self):
+    def test_a_shell_draft_keeps_its_marker(self):
+        # Shell mode hides the context text. The "!" is the marker on the screen and part of the draft (B1287).
+        for version in VERSIONS:
+            with self.subTest(version=version):
+                self.assertEqual(list(self.draft(version, 'shell-60')), ['!ls'])
+
+    def test_popups_and_a_bare_plan_row_are_refused(self):
         # A bare "Plan mode · 100% context left" at 40 columns is also the row under an open popup.
         for version in VERSIONS:
-            for name in [f'slash-{width}' for width in WIDTHS] + ['plan-empty-40', 'shell-60', 'mention-60']:
+            for name in [f'slash-{width}' for width in WIDTHS] + ['plan-empty-40', 'mention-60']:
                 with self.subTest(version=version, name=name), self.assertRaises(RuntimeError):
                     self.draft(version, name)
             for width in WIDTHS:

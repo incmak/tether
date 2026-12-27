@@ -435,7 +435,9 @@ def pull_back(entry, expect, count, run=subprocess.run, sleep=time.sleep, *, sta
         # The composer now shows text, so the entry left the queue. Only the cut preview cannot prove all of it.
         raise terminal_input.DraftKept(PARTIAL_KEPT)
 
-    if (draft is None or len(draft) > 30 or any(row and row[0].isspace() for row in draft)
+    # The checks below count the "!" of a shell command as a column, but Codex draws it as the marker (B1287).
+    if (draft is None or len(draft) > 30 or len(draft) > 1 and draft[0].startswith('!')
+            or any(row and row[0].isspace() for row in draft)
             or _row_key(draft) != _row_key(last['rows'])):
         raise _draft_kept(entry)
     # The composer has a 2-column prompt and keeps the last column free: a 117-column row fits at 120, 118 wraps.
