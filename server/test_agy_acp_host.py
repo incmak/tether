@@ -1792,6 +1792,11 @@ class FakeTetherTest(unittest.TestCase):
                 tether.lines.wait(lambda line: 'unlistened' in line)
 
 
+# Code for a host launcher: no request of the start expires. Its real limits are 60 s and 120 s.
+NO_START_LIMIT = ('agy_acp_host.Host._call = lambda self, method, params, timeout, call=agy_acp_host.Host._call: '
+                  'call(self, method, params, 3600.0)')
+
+
 class EndToEndTest(unittest.TestCase):
     # The host must stop by its own steps, so it never ends if they hang. A limit on the elapsed time would measure the
     # load of the machine.
@@ -2042,15 +2047,22 @@ class EndToEndTest(unittest.TestCase):
 
     def test_sigterm_during_startup_stops_on_time(self):
         """Finding 4: startup notices a shutdown while it waits for agy's first answer."""
-        self.write_agy('sleep 600')  # an agy that never answers initialize
-        self.start(wait_ready=False, patch=self.NO_WATCHDOG)
+        asked = self.tmp / 'asked'
+        # An agy that reads initialize and never answers it. It outlasts the module limit.
+        self.write_agy(f"sh -c 'read -r line; echo > {asked}; exec sleep 1800'")
+        self.start(wait_ready=False, patch=NO_START_LIMIT)  # only the signal can end the start
         agy_pid = int(self.out.wait(lambda line: 'started agy acp' in line).split('(pid ')[1].split(')')[0])
         agy_start = proc_start_ticks(agy_pid)
         agy_pidfd = open_pidfd(agy_pid)
         if agy_pidfd is not None:
             self.addCleanup(close_fd, agy_pidfd)
+        while not asked.exists():  # an earlier signal stops the start before the wait that this test is about
+            self.assertIsNone(self.host.poll(), 'the host ended before it asked agy to initialize')
+            time.sleep(0.01)
         os.kill(self.host.pid, signal.SIGTERM)
-        self.assertNotEqual(self.host.wait(), None)
+        self.assertEqual(self.host.wait(), 2)
+        self.out.wait_eof()
+        self.assertIn('stopped before the start ended', self.out.text())
         self.assertTrue(wait_gone(agy_pid, pidfd=agy_pidfd, start_ticks=agy_start))
         self.assertEqual(self.ready_files(), [])
         self.assertEqual(list(self.runtime.glob('*.sock')), [])
@@ -3896,7 +3908,7 @@ class HostClientAndCrashPathTest(unittest.TestCase):
         b.sendall(b'{"id":"reused","ok":true,"result":{"first":true}}\n')
         self.assertTrue(ev1.wait())
         self.assertEqual(got1[0]['result'], {'first': True})
-        # Reuse the same ID for an answer with a 5s deadline, plus another unrelated op.
+        # Reuse the same ID for an answer, plus another unrelated op.
         client.send('answer', rid='reused', timeout=600, on_reply=lambda r: (got2.append(r), ev2.set()))
         client.send('snapshot', rid='other', timeout=600, on_reply=lambda r: (got3.append(r), ev3.set()))
         # Release the stale timer callback and wait for it to finish; it must NOT close op2 or op3.
@@ -4578,7 +4590,8 @@ class CrashOnlyTest(unittest.TestCase):
             f'import acp_jsonrpc, agy_acp_host, os, procinfo, signal, threading\n'
             # The settings and the start of the session never expire on a busy machine. A test that needs an expired
             # setting expires it itself.
-            f'agy_acp_host.CONFIG_TIMEOUT = agy_acp_host.SESSION_TIMEOUT = 3600.0\n'
+            f'agy_acp_host.CONFIG_TIMEOUT = 3600.0\n'
+            f'{NO_START_LIMIT}\n'
             f'{patch_code}\n'
             f'sys.exit(agy_acp_host.main())\n'
         )
