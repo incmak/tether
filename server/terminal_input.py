@@ -457,6 +457,13 @@ def fork_name(entry, entries):
     return f'{base} {number}'
 
 
+def start_folder(pane, run=subprocess.run):
+    """The folder the pane started in, '' when the pane is gone. It applies when tmux gives no current path: for a live
+    pane whose process has not run setsid yet, and for an exited pane that remain-on-exit keeps (tmux_merge._folder)."""
+    return run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_start_path}'],
+               capture_output=True, text=True, timeout=5).stdout.rstrip('\n')
+
+
 def new_window_after(pane, run=subprocess.run, *, cwd=None, group=None, by_user=False, on_create=None, detached=False,
                      command=()):
     """Open after the source window, preserving its directory and manual size. The new pane joins the source pane's
@@ -472,6 +479,8 @@ def new_window_after(pane, run=subprocess.run, *, cwd=None, group=None, by_user=
         fields[1], label = fields[1].rsplit('\t', 1)
     else:
         label = ''
+    if len(fields) == 2 and fields[0] and not fields[1]:
+        fields[1] = start_folder(pane, run)
     if source.returncode or len(fields) != 2 or not re.fullmatch(r'@[0-9]+', fields[0]) or not fields[1]:
         raise RuntimeError(source.stderr.strip() or 'Could not split the pane.')
     window, folder = fields

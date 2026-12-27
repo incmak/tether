@@ -928,7 +928,7 @@ class BackendTests(unittest.TestCase):
                 self.assertEqual((status, body['error']), (503, 'Pane creation could not be confirmed.'))
 
     def test_split_rejects_unconfirmed_source_window(self):
-        for output in ('', '%12\t/work\n', '@7', '@7x\t/work\n', '@7\t\n'):
+        for output in ('', '%12\t/work\n', '@7', '@7x\t/work\n'):
             with self.subTest(output=output):
                 self.run.reset_mock()
                 self.run.return_value = subprocess.CompletedProcess([], 0, stdout=output, stderr='')

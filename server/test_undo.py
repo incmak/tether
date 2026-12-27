@@ -1210,6 +1210,15 @@ class CloseAndStartTests(TmuxBase):
         self.redo(confirmed=True)
         self.assertEqual(self.panes(self.a), [self.a1])
 
+    def test_close_of_a_shell_without_a_current_path_reopens_in_its_start_folder(self):
+        # As tmux answers for a live pane whose process has not run setsid yet (B1536).
+        run = self.run_tmux
+        self.run_tmux = lambda argv, **kwargs: run([word.replace('#{pane_current_path}', '') for word in argv], **kwargs)
+        self.assertEqual(self.close(self.a2)['folder'], self.folder)
+        self.assertEqual(self.undo(confirmed=True)['status'], 'done')
+        reopened, = set(self.panes(self.a)) - {self.a1}
+        self.assertEqual(self.show(reopened, '#{pane_start_path}'), self.folder)
+
     def test_close_of_an_agent_without_a_conversation_refuses(self):
         self.close(self.a2, {'id': self.a2, 'agent': 'claude', 'thread': None, 'pending_conversation': True})
         with self.assertRaisesRegex(undo.Refused, 'no conversation yet'):

@@ -39,7 +39,7 @@ import sleep_state
 import task_tree
 import tmux_merge
 import undo_store
-from terminal_input import UUID, create_session, new_window_after, resume_command, valid_name
+from terminal_input import UUID, create_session, new_window_after, resume_command, start_folder, valid_name
 
 _RUN_LOCK = threading.Lock()
 PANE = re.compile(r'%[0-9]+')
@@ -286,6 +286,7 @@ def capture(pane, run=subprocess.run, entry=None):
     if not fields or len(fields) != 5 + len(auto_resume.OPTIONS) + len(auto_resume.SESSION_OPTIONS):
         return None
     session, session_id, folder, window, index = fields[:5]
+    folder = folder or start_folder(pane, run)
     values = fields[5:]
     options = {o: v for o, v in zip(auto_resume.OPTIONS, values) if v}
     options.pop(sleep_state.OPTION, None)  # Undo reopens the original agent.
