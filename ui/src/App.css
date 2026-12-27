@@ -228,10 +228,13 @@ label.broadcast-row { cursor: pointer; }
 .new-session-drop { display: flex; align-items: center; gap: 10px; min-height: 40px; margin: 4px 0 8px; padding: 0 10px; border: 1.5px dashed var(--line); border-radius: var(--radius); color: var(--muted); font-size: 13px; }
 .session-list > li.carried > .swipe-row { --carried: .45; }
 /* A carried session row or chat slot dims each part on its own, not as a group: group opacity blends a color dot's fill
-   and ring with the ground (2.49:1 at .45). The dots, and the boxes that hold them, keep full strength. */
+   and ring with the ground (2.49:1 at .45). The dots, and the boxes that hold them, keep full strength.
+   A part that holds no dot dims when a sibling is or holds one. Keep :has() off the parent and :where(… *) first: other
+   forms make the browser restyle or search the whole page after each key, also with nothing carried (B1609). */
 :is(.session-list > li.carried > .swipe-row, .slot[data-carried]):not(:has(.tag-dot)),
-:is(.session-list > li.carried > .swipe-row, .slot[data-carried]):has(.tag-dot) > :not(:has(.tag-dot)),
-:is(.session-list > li.carried > .swipe-row, .slot[data-carried]) :has(.tag-dot) > :not(:has(.tag-dot), .tag-dot) { opacity: var(--carried); }
+:is(.session-list > li.carried > .swipe-row, .slot[data-carried]) .tag-dot ~ :where(.session-list > li.carried > .swipe-row *, .slot[data-carried] *):not(:has(.tag-dot), .tag-dot),
+:is(.session-list > li.carried > .swipe-row, .slot[data-carried]) :has(.tag-dot) ~ :where(.session-list > li.carried > .swipe-row *, .slot[data-carried] *):not(:has(.tag-dot), .tag-dot),
+:is(.session-list > li.carried > .swipe-row, .slot[data-carried]) :where(.session-list > li.carried > .swipe-row *, .slot[data-carried] *):not(:has(.tag-dot), .tag-dot):has(~ .tag-dot, ~ * .tag-dot) { opacity: var(--carried); }
 .pane-children button { -webkit-touch-callout: none; user-select: none; }
 .touch-carrying .session-groups { overscroll-behavior-y: contain; }
 /* B1212: while a pane is dragged, frames in the slots (terminals, previews) do not take the pointer, so the drag keeps following it. */
