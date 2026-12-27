@@ -9864,6 +9864,77 @@ class ReviewLinksTests(unittest.TestCase):
         self.unseen_turn('Pushed.\n\nNeeds you: no', self.NEXT)
         self.assertEqual(len(self.requests()), 1)
 
+    def wake_turn(self, kind='watch', *, early=False, open_polls=0, reply='Nothing new.\n\nNeeds you: no'):
+        """B1897: a Tether wake turn after the worker's last turn. open_polls: the polls that see it Working.
+        early: one more poll sees Working before the transcript holds the wake (live: 0.4 to 1.6 s)."""
+        message = claude if self.worker['agent'] == 'claude' else codex
+        path = Path(self.worker['transcript'])
+
+        def add(record):
+            write_records(path, [dict(record, uuid=str(uuid4()), timestamp=datetime.now(timezone.utc).isoformat())], 'a')
+        if early:
+            self.observe(**{'%13': 'Working'})
+        with injected_prompts.track_send(self.worker, '[Tether] A wake.', kind) as delivery:
+            add(message('user', delivery))
+        for _ in range(open_polls):
+            self.assertTrue(server.review_wake_open(self.worker))
+            self.observe(**{'%13': 'Working'})
+            self.assertEqual(self.requests(), [])
+        self.reply.return_value = reply
+        add(message('assistant', reply))
+        self.assertEqual(server.review_turn_source(self.worker)[0], kind)
+        for _ in range(5):
+            self.observe(**{'%13': 'Idle'})
+
+    def test_commit_turn_and_a_wake_between_two_polls_ask_once(self):
+        """B1897: the wake is the last turn in the transcript, but the commit turn before it still needs a review."""
+        rows = self.file.read_bytes()
+        cases = [('codex', 'watch'), *(('claude', kind) for kind in injected_prompts.WAKE_KINDS)]
+        for (agent, kind), early, open_polls, first in product(cases, (False, True), (0, 1, 3), (False, True)):
+            with self.subTest(agent=agent, kind=kind, early=early, open_polls=open_polls, first=first):
+                Path(self.worker['transcript']).write_text('')
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.worker.update(agent=agent, registry='session-registry')
+                if first:  # the first turn of a tab that its reviewer opened
+                    self.file.write_text(json.dumps([{**row, 'initial_turn': True} if not row.get('cap') else row
+                                                     for row in self.rows()]))
+                else:
+                    self.observe(**{'%13': 'Idle'})
+                self.unseen_turn('Committed.\n\nNeeds you: no', self.NEXT, passes=0)
+                self.wake_turn(kind, early=early, open_polls=open_polls)
+                request, = self.requests()
+                self.assertIn(f'Commit under review: {self.NEXT}', request)
+                # A later wake brings no second request, also not after the answer.
+                self.wake_turn(kind, early=early)
+                self.assertEqual(len(self.requests()), 1)
+                self.finish_review(f'APPROVED {self.NEXT}')
+                self.wake_turn(kind, early=early)
+                self.assertEqual(len(self.requests()), 1)
+
+    def test_wake_between_two_polls_without_new_work_asks_nothing(self):
+        for agent, early, open_polls in product(('claude', 'codex'), (False, True), (0, 1)):
+            with self.subTest(agent=agent, early=early, open_polls=open_polls):
+                self.setUp()
+                self.worker['agent'] = agent
+                self.observe(**{'%13': 'Idle'})
+                self.unseen_turn('Committed.\n\nNeeds you: no', self.HASH)
+                self.finish_review(f'APPROVED {self.HASH}')
+                self.send.reset_mock()
+                # A turn with no new commit, then a wake.
+                self.unseen_turn('Explained.\n\nNeeds you: no', self.HASH, passes=0)
+                self.wake_turn(early=early, open_polls=open_polls)
+                self.assertEqual(self.requests(), [])
+                # A wake alone does not judge a commit that no turn made.
+                self.bind(self.NEXT)
+                self.wake_turn(early=early, open_polls=open_polls)
+                self.assertEqual(self.requests(), [])
+                if not early:  # an early Working poll waits for work, as before
+                    self.assertFalse(self.links()[0]['seen_working'])
+                # The next turn with a new commit still asks.
+                self.unseen_turn('Committed more.\n\nNeeds you: no', self.NEXT)
+                self.assertEqual(len(self.requests()), 1)
+
     def test_a_poll_that_saw_the_turn_or_an_old_link_is_not_judged_twice(self):
         self.worker['agent'] = 'claude'
         # A link from before B1896 has no baseline. The turn that its transcript ends with is not new.

@@ -3029,32 +3029,44 @@ def _missed_turn(link, cap, worker, turn_source, turn_reads, key):
     the one that saw it, so the next poll judges the turn by the normal rules. 'turn_at' is the finish of the last turn
     accounted for, or the first Idle poll after a Working one: the normal rules judge what finished before it. A link
     from before B1896 has none: its first read only sets it. An agent whose transcript has no finish times (Antigravity)
-    is not covered. A readable turn goes to 'turn_reads', so this poll reads it once."""
-    if link.pop('turn_polled', False):
-        link['turn_at'] = time.time()
-        return False
+    is not covered. A readable turn goes to 'turn_reads', so this poll reads it once.
+    A Tether wake that ends the transcript is not work, but the turn before it can be one that no poll saw (B1897). A
+    poll can also see the wake Working before the transcript holds it, so such a turn counts after a Working poll too."""
+    polled = link.get('turn_polled', False)
     version = _transcript_version(worker) if turn_source is not None else None
     known = link.get('turn_at')
     probe = known, version
-    if (version is None or known is not None and version[3] <= known * 1e9
+    source = finished = None
+    prior = ()
+    if not (version is None or known is not None and version[3] <= known * 1e9
             or _last_turn_probe.get(_link_id(link)) == probe):
+        if turn_reads.get(key) is None:
+            read = turn_source(worker)
+            turn_reads[key] = read if isinstance(read, tuple) else (read, None, None)
+        source, _, finished, *prior = turn_reads[key]
+        if not _is_time(finished) or known is not None and finished <= known:
+            _last_turn_probe[_link_id(link)] = probe
+            finished = None
+    link.pop('turn_polled', None)
+    if polled:
+        link['turn_at'] = time.time()
+    elif finished is not None:
+        link['turn_at'] = finished
+    if finished is None or known is None:
         return False
-    if turn_reads.get(key) is None:
-        read = turn_source(worker)
-        turn_reads[key] = read if isinstance(read, tuple) else (read, None, None)
-    finished = turn_reads[key][2]
-    if not _is_time(finished) or known is not None and finished <= known:
-        _last_turn_probe[_link_id(link)] = probe
-        return False
-    link['turn_at'] = finished
-    # 'initial_turn' already judges the first turn at an Idle poll.
-    if known is None or link.get('initial_turn'):
-        return False
+    if source in injected_prompts.WAKE_KINDS:
+        source, _, finished = prior[0][:3] if prior else (None, None, None)
+        if (not _is_time(finished) or finished <= known
+                or source in ('unknown', 'unknown-background', injected_prompts.UNKNOWN_RECEIPT)
+                or polled and finished >= link.get('working_since', 0)):  # the normal rules judge it
+            return False
+    elif polled or link.get('initial_turn'):
+        return False  # The first turn is already judged at an Idle poll, unless a wake hides it.
     feedback = cap.get('feedback_turn')
     if feedback is not None and ['review-grant', feedback['sent_at']] in cap.get('review_prompts', ()):
         return False  # A grant judges an idle worker's turn by its start: a turn from before the grant is not its work.
     # A wake can follow before the next poll. The turn's finish then still belongs to this Working period.
-    link.setdefault('working_since', finished)
+    link['working_since'] = min(link.get('working_since', finished), finished)
     return True
 
 
@@ -3905,13 +3917,14 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 link.pop(field, None)
         return link
     state = status(worker)['state']
-    if state == 'Working':
-        link['turn_polled'] = True
+    work_running = state == 'Working' and not wake_open(worker)
+    if work_running:
+        link['turn_polled'] = True  # not for a wake: it can hide a turn that no poll saw (B1897)
     turn_error = None
     if state == 'Idle':
         try:
             if _missed_turn(link, cap, worker, turn_source, turn_reads, key):
-                state = 'Working'
+                state, work_running = 'Working', True
         except injected_prompts.ReceiptsUnreadable as error:
             turn_error = error  # stops this step only if a rule below needs the turn
     if state == 'Working':
@@ -3926,7 +3939,6 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     recovery = cap.get('scope_recovery')
     pending_recovery = recovery is not None and link.get('scope_recovery_sent') != recovery['token']
     queued_resend = link.get('resend_from')
-    work_running = state == 'Working' and not wake_open(worker)
     if pending_recovery and work_running:
         _drop_scope_recovery(cap)
         link['seen_working'] = False  # The flag belongs to the completion the recovery was retrying.
