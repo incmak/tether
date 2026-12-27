@@ -58,4 +58,8 @@ for (const agent of ['claude', 'codex']) {
   assert.match(bubble(agent, '! ` ls `'), /aria-label="Shell command result"/)
 }
 for (const text of ['!ls', '! ` ls `']) assert.equal(bubble('antigravity', text), '<div class="user-message">PARTS</div>')
+
+// The "Check git status" starter in an empty chat: a shell command only where "!" runs one.
+for (const agent of ['claude', 'codex']) assert.equal(shell.gitStatusStarter(agent), '!git status --short --branch')
+assert.doesNotMatch(shell.gitStatusStarter('antigravity'), /^!/)
 console.log('Shell mode shows for Claude and Codex only')

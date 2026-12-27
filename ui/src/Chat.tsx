@@ -13,7 +13,7 @@ import { noticeAction } from './noticeActions'
 import { terminalText } from './terminalText'
 import { ShellOutput } from './ShellOutput'
 import { ContinueWith } from './ContinueWith'
-import { shellCommand } from './shellCommand'
+import { gitStatusStarter, shellCommand } from './shellCommand'
 import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useEffectEvent } from 'react'
 import type { ReactNode } from 'react'
 import { useWords } from './words'
@@ -188,13 +188,13 @@ function saveDock(id: string, page: HTMLElement | null) {
 // The runtime retains its children callback. Keep the composer and App closures out
 // of it, and let unchanged rows skip a streamed update to their neighbor.
 const Message = memo(ChatMessageRow)
-const Transcript = memo(function Transcript({ api, session, pane, onUpdate, setToast, stoppedReview, stallNotices, liveWork, runningShown, turnEnds, activeNeedsId, onPrefill }: {
-  api: Api; session: string; pane: Pane; onUpdate: () => void; setToast: (text: string) => void
+const Transcript = memo(function Transcript({ api, session, pane, agent, onUpdate, setToast, stoppedReview, stallNotices, liveWork, runningShown, turnEnds, activeNeedsId, onPrefill }: {
+  api: Api; session: string; pane: Pane; agent: Pane['agent']; onUpdate: () => void; setToast: (text: string) => void
   stoppedReview?: string; stallNotices: Map<string, NonNullable<Pane['review_stalls']>[number]>
   liveWork: string | null; runningShown: boolean; turnEnds: Set<string>
   activeNeedsId: string | null; onPrefill?: PrefillDraft
 }) {
-  return <ThreadPrimitive.Messages>{({ message }) => <Message api={api} session={session} agent={pane.agent}
+  return <ThreadPrimitive.Messages>{({ message }) => <Message api={api} session={session} agent={agent}
     reviewAction={message.id === stoppedReview ? <ReviewGrantButton api={api} pane={pane} onChanged={onUpdate} onToast={setToast} /> : stallNotices.has(message.id) ? <StalledReview api={api} worker={pane.id} stall={stallNotices.get(message.id)!} onChanged={onUpdate} onToast={setToast} /> : undefined}
     live={message.id === liveWork} runningShown={runningShown} actions={turnEnds.has(message.id)}
     highlightNeeds={message.id === activeNeedsId} onPrefill={message.id === activeNeedsId ? onPrefill : undefined}
@@ -2098,11 +2098,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       {data && activePane.agent !== 'shell' && !messages.length && <div className="chat-empty"><Terminal size={27} strokeWidth={1.4} /><h2>No messages yet</h2><p>{`Send a message to ${pane.label} to get started.`}</p>
         {writable && <div className="starter-actions" aria-label="Ways to start">
           <button type="button" onClick={() => startWith('Explain what this project does and how its files are laid out.')}><MessageSquare size={16} />Explain this project</button>
-          <button type="button" onClick={() => startWith('!git status --short --branch')}><Terminal size={16} />Check git status</button>
+          <button type="button" onClick={() => startWith(gitStatusStarter(activePane.agent))}><Terminal size={16} />Check git status</button>
           <button type="button" onClick={() => startWith('/')}><Blocks size={16} />Commands & skills</button>
         </div>}</div>}
 
-      {activePane.agent === 'shell' ? <ShellOutput key={activePane.id} folder={activePane.dir} text={messages.map(message => message.text).join('\n')} /> : <Transcript api={api} session={activePane.id} pane={pane} onUpdate={onUpdate} setToast={setToast}
+      {activePane.agent === 'shell' ? <ShellOutput key={activePane.id} folder={activePane.dir} text={messages.map(message => message.text).join('\n')} /> : <Transcript api={api} session={activePane.id} pane={pane} agent={activePane.agent} onUpdate={onUpdate} setToast={setToast}
         stoppedReview={stoppedReview} stallNotices={stallNotices} liveWork={liveWork} runningShown={!!footer.running} turnEnds={turnEnds}
         activeNeedsId={activeNeedsId} onPrefill={writable ? prefillNeeds : undefined} />}
       {bang && <><div className="user-message"><span>{bangItem?.text ?? `!${bang.command}`}</span></div>
