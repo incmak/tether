@@ -2243,7 +2243,7 @@ def check(data, env=os.environ, now=None):
                 for other in state['pending'].values():
                     other['shared'] = True
                 state['pending'][tool] = {'folder': cwd, 'head': '', 'at': now, 'project': pid,
-                                          'shared': bool(state['pending']), 'scan': scan, 'unknown': folder is None}
+                                          'shared': bool(state['pending']), 'scan': scan}
             if json.dumps(state, sort_keys=True) != before:
                 _write_session(session, state, now)
     if deferred:
@@ -2463,11 +2463,15 @@ def _review_binding(data, waiting, commits, folder, seen, output):
     running = isinstance(response, dict) and bool(response.get('backgroundTaskId'))
     if 'scan' in waiting:
         if not commits:
-            if nothing or not (seen or running or waiting.get('unknown') and not failed):
-                return None
-            # The hooks of the call's own repository log its commits, and they name the worktree.
+            if _hook_logged(data['session_id'], waiting['at']):
+                return None  # That row names the worktree.
+            if COMMIT_LINE.search(output):
+                return unplaced  # Git made a commit, in another repository or in a worktree that is gone.
+            # Hooks log each commit of this call in the start repository. So with hooks, a new commit there is from
+            # another process, and a background commit still gets its row.
             hooked = hook_writes_rows(waiting['folder'])
-            return None if hooked or _hook_logged(data['session_id'], waiting['at']) else unplaced
+            possible = not hooked if running else not failed or seen and not hooked
+            return unplaced if possible and not nothing else None
         tree, commit = folder, commits[0]
     else:
         tree = waiting.get('tree')
@@ -2475,14 +2479,12 @@ def _review_binding(data, waiting, commits, folder, seen, output):
             return None
         if not commits:
             return unplaced if running and hook_writes_rows(tree) is False else None
-        made = any(_made_by_call(commit, data['tool_input']['command'], output) for commit in commits)
-        commit = commits[0]  # the newest: _landed walks the first parents from HEAD
-        current = _tree(waiting['folder'])
-        if not made and nothing:
-            return None  # Another process made these commits.
-        if not made and (failed or current != tree):
-            return unplaced if hook_writes_rows(tree) is False else None
-        tree = current  # The command can turn the folder into a new worktree.
+        # _landed walks the first parents from HEAD, so this is the newest commit that the call proves it made.
+        commit = next((commit for commit in commits
+                       if _made_by_call(commit, data['tool_input']['command'], output)), None)
+        if commit is None:  # Another process can have made these commits.
+            return unplaced if not nothing and hook_writes_rows(tree) is False else None
+        tree = _tree(waiting['folder'])  # The command can turn the folder into a new worktree.
     hooked = hook_writes_rows(tree)
     if hooked:
         return None

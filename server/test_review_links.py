@@ -9755,6 +9755,18 @@ class ReviewLinksTests(unittest.TestCase):
                 self.assertIn(f'Commit under review: {self.NEXT}', request)
                 self.assertEqual(len(self.notices()), 1)
 
+    def test_unplaced_commit_from_a_hold_is_judged_once_after_resume(self):
+        self.assertTrue(review_links.hold('%13', '%12'))
+        self.finished_turn('Committed.\n\nNeeds you: no', self.NEXT)
+        self.scope = lambda entry: review_links.ScopeUnconfirmed('gate row', reason='unplaced')
+        self.assertTrue(self.links()[0]['held_work'])
+        self.assertTrue(review_links.resume('%13', '%12'))
+        with patch.object(review_links, '_named_scope', return_value=None) as named:
+            for _ in range(6):
+                self.observe()
+        named.assert_called_once()
+        self.assertEqual((len(self.notices()), self.requests()), (1, []))
+
     def test_no_uncommitted_notice_when_the_worker_waits_or_git_is_unreadable(self):
         rows = self.file.read_bytes()
         for reply, dirty in (('Which one?\n\nNeeds you: yes', True), ('Done.\n\nNeeds you: no', None),

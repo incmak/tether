@@ -2989,6 +2989,7 @@ def _handle_unplaced(link, worker, scope, turn_reply, finished_at, attempt):
     for key in SCOPE_RETRY_FIELDS:
         link.pop(key, None)
     link['seen_working'] = False
+    link.pop('held_work', None)  # work from a hold is judged here too, so a later tick must not judge it again
     if finished_at is not None:
         link['follow_up_checked_at'] = finished_at  # an approval follow-up must not read this turn again
     if attempt is not None and not _worker_told(link, 'unplaced', attempt):

@@ -1188,7 +1188,7 @@ class Check(Base):
         subprocess.run(['git', '-C', str(fresh), 'commit', '-q', '-m', f'A\n\n{STAMP}'], check=True)
         commit_gate.landed(dict(data, hook_event_name='PostToolUse'), now=1001)
         self.assertEqual((self.rows()[-1]['landed'], self.rows()[-1]['count']), ('verified', 1))
-        data, _ = self.pre(f'git commit -m "B\n\n{STAMP}"')
+        data, _ = self.pre(f'git commit -m "B\n\n{STAMP}"; git commit -am "C"')
         self.commit_file('b', f'B\n\n{STAMP}')
         self.commit_file('c', 'C')
         commit_gate.landed(dict(data, hook_event_name='PostToolUse'), now=1002)

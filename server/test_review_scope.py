@@ -677,6 +677,9 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
                 # Our call failed, and nothing says if its commit landed first.
                 (f'cd {work} && git commit -qm "Ours" --bad-option', True),
                 (f'W={work}; cd "$W" && git commit -qm "Ours" --bad-option', True),
+                # The shell hides the failure.
+                (f'cd {work} && git commit -qm "Ours" --bad-option || true', True),
+                (f'cd {work} && git commit -q -F /missing || true', True),
                 # Our quiet call names no message, so neither commit is proven.
                 (f'W={work}; cd "$W" && git commit -q --allow-empty -F "$MESSAGE" || true', True))):
             with self.subTest(command=command):
@@ -694,6 +697,15 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         row = self.run_call(f'W={shlex.quote(str(fresh))}; cd "$W" && git commit --allow-empty -qm "Ours"', 300,
                             meanwhile=other)
         self.assertEqual(row['folder'], str(fresh))
+
+    def test_proven_commit_binds_when_another_process_commits_after_it(self):
+        self.unhooked()
+        work = shlex.quote(str(self.work))
+        # The second commit stands for another process: the call shows neither its message nor its hash.
+        row = self.run_call(f'cd {work} && git commit --allow-empty -qm "Ours" && '
+                            'echo VGhlaXJz | base64 -d | git commit --allow-empty -qF -', 200)
+        self.assertEqual((row['folder'], row['commit']),
+                         (str(self.work), self.git('rev-parse', 'HEAD~1', cwd=self.work)))
 
     def test_call_that_can_have_committed_somewhere_else_is_unplaced(self):
         self.unhooked()
@@ -713,9 +725,32 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         row = self.run_call('git commit -qm "Later" || true', 220, printed=False, backgroundTaskId='b1')
         self.assertIs(row['unplaced'], True)
 
-    def test_hooked_repository_writes_no_unplaced_row(self):
-        command = f'W={shlex.quote(str(self.work))}; cd "$W" && git commit -q --allow-empty -F /missing || true'
-        self.assertIsNone(self.run_call(command, 200))
+    def test_folder_that_the_command_makes_a_repository_is_unplaced(self):
+        """B978: the folder is known, and it is outside Git when the call starts."""
+        self.unhooked()
+        new = self.start.parent / 'new'
+        new.mkdir()
+        row = self.run_call(f'cd {shlex.quote(str(new))} && git init -q && git -c user.name=T -c user.email=t@e.invalid '
+                            'commit --allow-empty -qm "Init"', 200)
+        self.assertIs(row['unplaced'], True)
+        self.assert_unconfirmed_target('unplaced')
+
+    def test_tab_in_a_hooked_repository_that_commits_in_another_one_is_unplaced(self):
+        elsewhere = self.start.parent / 'elsewhere'
+        self.git('init', '-q', str(elsewhere))
+        for number, option in enumerate(('-m', '-qm')):
+            with self.subTest(option=option):
+                row = self.run_call(f'W={shlex.quote(str(elsewhere))}; cd "$W" && git -c user.name=T '
+                                    f'-c user.email=t@e.invalid commit --allow-empty {option} "Other"', 200 + 10 * number)
+                self.assertIs(row['unplaced'], True)
+                self.assert_unconfirmed_target('unplaced')
+
+    def test_failed_call_in_a_hooked_repository_ignores_another_process(self):
+        def other():
+            self.git('-c', 'core.hooksPath=/dev/null', '-c', 'user.name=T', '-c', 'user.email=t@e.invalid', '-c',
+                     'commit.gpgsign=false', 'commit', '-qm', 'Theirs', '--allow-empty', cwd=self.work)
+        command = f'W={shlex.quote(str(self.work))}; cd "$W" && git commit -q --allow-empty -F /missing'
+        self.assertIsNone(self.run_call(command, 200, meanwhile=other))
 
     def test_newest_eligible_row_wins_across_both_hook_kinds(self):
         self.git('config', 'extensions.worktreeConfig', 'true')
