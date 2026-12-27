@@ -21,6 +21,10 @@ notice is an ordinary Tether prompt: if the worker commits in its turn, the end 
 B978: when the commit gate cannot tell which commit a call made, the turn sends no request and the worker gets one
 notice, once for each gate row ('unplaced_sent'). A reply that names the full hash places the commit in the gate log,
 and the request follows.
+
+B1895: such a hash is looked up only in the repository that the link expects, because a hash proves no repository. When
+the lookup fails, the worker gets one more notice for that gate row ('unplaced_named_sent'), which says how to commit
+so that the gate can tell.
 """
 from contextlib import contextmanager
 from copy import deepcopy
@@ -247,7 +251,7 @@ def _sanitize(row):
           'source', 'initial_turn', 'findings_open', 'after_findings', 'turn_polled'),
          lambda value: type(value) is bool),
         (('name', 'escalate', 'cap_reset', 'scope_attempt', 'scope_reset', 'scope_recovery_sent', 'grant_delivery_error',
-          'turn_mark', 'unplaced', 'unplaced_sent'),
+          'turn_mark', 'unplaced', 'unplaced_sent', 'unplaced_named', 'unplaced_named_sent'),
          lambda value: isinstance(value, str)),
         (('done_base', 'uncommitted', 'uncommitted_sent'), _is_full_hash),
         (('scope_retry_seen', 'working_since', 'turn_at'), _is_time),
@@ -2370,7 +2374,7 @@ def _linked(link, snapshot, entries, *, delivery=None, blocking=None, notice=Non
                 field, value = notice
                 if stored.get(field) != value:
                     return False
-                if field in ('uncommitted', 'unplaced') and (stored.get('held') or any(
+                if field in NO_REQUEST_TAILS and (stored.get('held') or any(
                         row.get(f'{field}_sent') == value for row in _peer_links(rows, link))):
                     return False
                 if field == 'stall_notice' and (_stall_notice_waits(stored) or stored.get('stall_alert')
@@ -2558,13 +2562,17 @@ def _expected_repository(link, worker):
     return link.get('review_repo') or link.get('approved_repo') or review_scope.repo_identity(worker.get('cwd'))
 
 
+def _named_commits(worker, turn_reply):
+    reply = _call(turn_reply, worker)
+    return set(FULL_IN_REPLY.findall(reply.lower())) if isinstance(reply, str) else set()
+
+
 def _named_scope(link, worker, scope, turn_reply, finished_at):
     """Check once per completion for a single named clean HEAD in the expected repository."""
     if not _is_time(finished_at) or link.get('scope_retry_seen') == finished_at:
         return None
     link['scope_retry_seen'] = finished_at
-    reply = _call(turn_reply, worker)
-    named = set(FULL_IN_REPLY.findall(reply.lower())) if isinstance(reply, str) else set()
+    named = _named_commits(worker, turn_reply)
     if len(named) != 1:
         return None
     commit, = named
@@ -2975,7 +2983,7 @@ def _send_blocked_notice(link, cap, snapshot, entries, status, send, clear, deli
 
 
 def _worker_told(link, field, value):
-    """Whether this worker already got this notice ('uncommitted' or 'unplaced'), from any of its reviewer links."""
+    """Whether this worker already got this notice (a NO_REQUEST_TAILS field), from any of its reviewer links."""
     with _lock:
         rows = _read()
     return any(row.get(f'{field}_sent') == value for row in (link, *_peer_links(rows, link)))
@@ -2983,7 +2991,8 @@ def _worker_told(link, field, value):
 
 def _handle_unplaced(link, worker, scope, turn_reply, finished_at, attempt):
     """B978: the gate could not tell which commit the turn made. A reply that names the commit places it in the gate
-    log, and the next tick reads it there. Otherwise this turn sends no request and the worker is told once."""
+    log, and the next tick reads it there. Otherwise this turn sends no request and the worker is told once. If it then
+    names a commit that cannot be placed, it is told once what to do instead (B1895)."""
     found = _named_scope(link, worker, scope, turn_reply, finished_at)
     if found is not None and _is_git_dir(found.get('git_dir')):
         try:
@@ -2997,8 +3006,11 @@ def _handle_unplaced(link, worker, scope, turn_reply, finished_at, attempt):
     link.pop('held_work', None)  # work from a hold is judged here too, so a later tick must not judge it again
     if finished_at is not None:
         link['follow_up_checked_at'] = finished_at  # an approval follow-up must not read this turn again
-    if attempt is not None and not _worker_told(link, 'unplaced', attempt):
-        link['unplaced'] = attempt
+    if attempt is not None:
+        if not _worker_told(link, 'unplaced', attempt):
+            link['unplaced'] = attempt
+        elif _named_commits(worker, turn_reply) and not _worker_told(link, 'unplaced_named', attempt):
+            link['unplaced_named'] = attempt
     return link
 
 
@@ -3056,7 +3068,7 @@ def _mark_before_turn(link, worker, status, turn_mark):
 
 def _send_no_request_notice(field, link, cap, snapshot, entries, status, send, clear, delivery, request_send):
     """Tell the worker once why its done turn sent no review request: uncommitted changes ('uncommitted', B1281) or a
-    commit that Tether could not place ('unplaced', B978)."""
+    commit that Tether could not place ('unplaced', B978), also not by the hash in its reply ('unplaced_named', B1895)."""
     value = link[field]
     if link.get('held') or _at_cap(cap) or cap.get('unreadable'):
         return
@@ -3257,6 +3269,13 @@ NO_REQUEST_TAILS = {
                  'still at that commit. Tether then asks for the review. If there is nothing to review, say so in your '
                  'reply. Tether can always tell when the command names the folder: git -C /full/path commit. '
                  'Tether sends this once for each such command.'),
+    'unplaced_named': (': Tether could not use the commit hash in your reply. It looks only in the repository that it '
+                       'expects for this review, for one full hash that is the current commit of one clean worktree. '
+                       'If the commit is in another repository, a hash is not enough: a git commit command must name '
+                       'the folder. If your commit is the latest one there and is not pushed, run: '
+                       'git -C /full/path commit --amend --no-edit. If it is pushed, do not amend it: name the folder '
+                       'in your next commit. Then end your turn, and Tether asks for the review. If there is nothing '
+                       'to review, say so in your reply. Tether sends this once for each such command.'),
 }
 NO_REQUEST_PROMPT = re.compile(
     rf"{re.escape(NO_REQUEST_HEAD)}%[0-9]+(?:{'|'.join(map(re.escape, NO_REQUEST_TAILS.values()))})")
@@ -3898,7 +3917,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     if state == 'Working':
         if link.pop('uncommitted', None):
             link['turn_mark'] = ''  # not told yet, so the end of this turn tells, also when it changes nothing
-        link.pop('unplaced', None)  # the end of this turn reads the gate log again
+        for field in ('unplaced', 'unplaced_named'):
+            link.pop(field, None)  # the end of this turn reads the gate log again
     on_hold = link.get('held', False)
     resumed_work = not on_hold and link.get('held_work', False)
     deferred = link.get('deferred')
@@ -4899,7 +4919,7 @@ def _record_request(link, request):
                   'review_folder', 'review_git_dir',
                   'review_repo', 'review_commit', 'review_clean', 'empty_turn', 'after_findings', 'held_work',
                   'named_paused', 'working_since',
-                  'uncommitted', 'unplaced', 'turn_mark', *BLOCKED_FIELDS, *SCOPE_RETRY_FIELDS):
+                  *NO_REQUEST_TAILS, 'turn_mark', *BLOCKED_FIELDS, *SCOPE_RETRY_FIELDS):
         link.pop(field, None)
     link.update(request, seen_working=False, awaiting=True, reviewer_seen_working=False)
     link.pop('findings_open', None)  # B1267: this request carries the worker's answer to the findings

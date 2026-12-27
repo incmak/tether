@@ -9761,6 +9761,41 @@ class ReviewLinksTests(unittest.TestCase):
                 self.assertIn(f'Commit under review: {self.NEXT}', request)
                 self.assertEqual(len(self.notices()), 1)
 
+    def test_named_hash_that_finds_no_commit_tells_the_worker_what_to_do_once(self):
+        """B1895: the commit is in another repository, so the hash alone cannot place it. The worker hears that once
+        for each command, never a request for another folder and never silence."""
+        attempt = 'gate row'
+
+        def unplaced(entry):
+            return review_links.ScopeUnconfirmed(attempt, reason='unplaced')
+
+        def turn(reply):
+            self.unseen_turn(reply, self.NEXT, scope=unplaced)
+            return len(self.notices())
+
+        rows = self.file.read_bytes()
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                attempt = 'gate row'
+                Path(self.worker['transcript']).write_text('')
+                self.file.write_bytes(rows)
+                self.send.reset_mock()
+                self.worker['agent'] = agent
+                self.observe()
+                self.assertEqual(turn(f'Committed {self.NEXT}.\n\nNeeds you: no'), 1)  # the first notice comes first
+                self.assertEqual(turn('Nothing to review.\n\nNeeds you: no'), 1)
+                self.assertEqual(turn(f'It is {self.NEXT}.\n\nNeeds you: no'), 2)
+                notice = self.notices()[1]
+                self.assertIn('git -C /full/path commit --amend --no-edit', notice)
+                self.assertEqual(review_links._relay_source(notice), 'tether')
+                self.assertEqual(turn(f'It is {self.NEXT}, as I said.\n\nNeeds you: no'), 2)
+                attempt = 'next gate row'
+                self.assertEqual(turn('Committed.\n\nNeeds you: no'), 3)
+                self.assertIn('could not tell which commit', self.notices()[2])
+                self.assertEqual(turn(f'It is {self.NEXT} or {self.HASH}.\n\nNeeds you: no'), 4)
+                self.assertIn('--amend', self.notices()[3])
+                self.assertEqual(self.requests(), [])
+
     def unseen_turn(self, reply, commit, *, prompt='Work on it.', scope=None, passes=4):
         """B1896: a whole turn between two polls. No poll sees the worker Working; only its transcript shows the turn."""
         self.turn_source = server.review_turn_source

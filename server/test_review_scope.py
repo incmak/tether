@@ -725,6 +725,23 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         row = self.run_call('git commit -qm "Later" || true', 220, printed=False, backgroundTaskId='b1')
         self.assertIs(row['unplaced'], True)
 
+    def test_amend_that_names_the_folder_places_a_commit_in_another_repository(self):
+        """B1895: the notice for a named hash that Tether cannot find asks for this command."""
+        self.unhooked()
+        elsewhere = self.start.parent / 'elsewhere'
+        self.git('init', '-q', str(elsewhere))
+        for config in (('user.name', 'Test'), ('user.email', 'test@example.invalid')):
+            self.git('config', *config, cwd=elsewhere)
+        path = shlex.quote(str(elsewhere))
+        # An earlier date: an amend in the same second would give the same hash.
+        self.run_call(f'export GIT_COMMITTER_DATE="1700000000 +0000"; W={path}; cd "$W" && '
+                      'git commit --allow-empty -qm "Ours"', 200)
+        self.assert_unconfirmed_target('unplaced')
+        self.run_call(f'git -C {path} commit --amend --no-edit --allow-empty', 210)
+        target = server.review_scope_of(self.entry)
+        self.assertEqual((target['folder'], target['commit']),
+                         (str(elsewhere), self.git('rev-parse', 'HEAD', cwd=elsewhere)))
+
     def test_folder_that_the_command_makes_a_repository_is_unplaced(self):
         """B978: the folder is known, and it is outside Git when the call starts."""
         self.unhooked()
