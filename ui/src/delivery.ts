@@ -3,7 +3,7 @@
 import { ApiError, DELIVERY_UNKNOWN, noResponse, serverNow } from './api'
 import type { Api, ChatData } from './api'
 import { matchQueued, sameCommand } from './queueMatch'
-import { shellCommand } from './shellCommand'
+import { hasShellMode, shellCommand } from './shellCommand'
 import { imagesOnly } from './uploadPaths'
 
 // B1625: the reply to a send was lost, but the message can still arrive. Only a chat read that starts this long after the
@@ -30,7 +30,7 @@ export function arrivals(data: ChatData, item: { text: string; key: string }, si
   const recent = data.messages.filter(message => {
     if (message.role !== 'user' || Date.parse(message.time) < since) return false
     if (images && (message.images ?? 0) > 0) return true
-    const shell = shellCommand(message.text)
+    const shell = hasShellMode(data.agent) ? shellCommand(message.text) : null
     const text = sameCommand(squash(shell ? `!${shell.command}` : message.text.replace(FOLDER_NOTE, '')))
     if (slashCommand(item.key)) return text.includes(key)
     return item.key.length < 80 ? text === key : text.startsWith(key)

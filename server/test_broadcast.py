@@ -1,7 +1,7 @@
 """The broadcast broker: skip panes that wait on the user, re-check each pane right before its send, report per pane.
 No test touches a real tmux pane: sends are fakes, or terminal_input.submit with a fake `run`."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
-from contextlib import closing
+from contextlib import closing, nullcontext
 import http.client
 import importlib.machinery
 import importlib.util
@@ -385,6 +385,32 @@ class EndpointTests(_EndpointFixture, unittest.TestCase):
             with self.subTest(message=message):
                 self.assertEqual(self.message(message=message)[0], 200)
                 self.assert_cap_unchanged(cap)
+
+    def test_a_bang_message_is_a_reply_only_in_antigravity(self):
+        # B1894: Antigravity has no shell mode for a sent message, so "!..." goes to its model as normal text.
+        for agent, restarts in (('claude', False), ('codex', False), ('antigravity', True)):
+            identity = {'codex_binding': 'open'} if agent == 'codex' else {}
+            with self.subTest(agent=agent), patch.dict(self.worker, {'agent': agent, **identity}):
+                cap = self.save_cap()
+                self.assertEqual(self.message(message='/compact')[0], 200)
+                self.assert_cap_unchanged(cap)
+                self.assertEqual(self.message(message='! fix the first finding')[0], 200)
+                if restarts:
+                    self.assert_restarted({'source': 'ui', 'device': 'Chrome on Computer'})
+                else:
+                    self.assert_cap_unchanged(cap)
+
+    def test_a_task_answer_with_a_bang_is_a_reply_only_in_antigravity(self):
+        answer = lambda body, entry, run, status, send, **_: send(entry, body['text'], 'Idle')
+        for agent, text, restarts in (('claude', '!ls', False), ('codex', '!ls', False), ('antigravity', '!ls', True),
+                                      ('claude', 'Go on', True), ('antigravity', '/status', False)):
+            entry = dict(self.worker, agent=agent)
+            tree = SimpleNamespace(bound=lambda pane, thread: entry, fields={'%1': {}}, run=Mock())
+            with self.subTest(agent=agent, text=text), patch.object(server.task_tree_answer, 'answer', answer), \
+                    patch.object(server, 'screen_write', return_value=nullcontext()), \
+                    patch.object(server, 'send_text') as send:
+                server.task_answer({'pane': '%1', 'thread': WORKER_THREAD, 'text': text}, tree, headers=BROWSER)
+                self.assertEqual('on_sent' in send.call_args.kwargs, restarts)
 
     def test_message_restarts_saved_cap_before_the_send_lock_is_released(self):
         self.save_cap()

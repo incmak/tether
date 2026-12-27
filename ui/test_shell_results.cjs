@@ -11,7 +11,7 @@ const declarations = Object.entries({ 'delivery.ts': ['squash'], 'queueMatch.ts'
 })
 const decoder = {}
 runInNewContext(ts.transpileModule(readFileSync('src/shellCommand.ts', 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText, { exports: decoder, require: name => { assert.equal(name, './terminalText'); return terminal } })
-const context = { shellCommand: decoder.shellCommand }
+const context = { shellCommand: decoder.shellCommand, hasShellMode: decoder.hasShellMode }
 const compile = text => ts.transpileModule(text, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText
 runInNewContext(compile(declarations.join('\n') + '\nglobalThis.matches = matches;'), context)
 const command = 'systemctl --user restart tether.service'
@@ -30,6 +30,12 @@ assert.equal(context.matches([{ role: 'assistant', text }], '!' + command), 0)
 assert.equal(context.matches([{ role: 'user', text }, { role: 'user', text }], '!' + command), 2)
 assert.equal(context.matches([{ role: 'user', text: '! ls' }], '!ls'), 1)
 assert.equal(context.matches([{ role: 'user', text }], '!different-command'), 0)
+// B1894: in Antigravity a message in this form is normal text.
+for (const agent of ['claude', 'codex', 'antigravity']) {
+  const plain = agent === 'antigravity', key = text.replace(/\s+/g, ' ').slice(0, 80)
+  assert.equal(context.matches([{ role: 'user', text }], '!' + command, false, agent), plain ? 0 : 1, agent)
+  assert.equal(context.matches([{ role: 'user', text }], key, false, agent), plain ? 1 : 0, agent)
+}
 console.log('Decoder: multiline commands, literal backticks, escaped output, exit codes, repeat counts and Claude command fallback pass')
 
 const colored = '! ` git push origin main `\n\n```text\n\x1b[90m8:15AM\x1b[0m \x1b[32mINF\x1b[0m no leaks found\n```\n\nExit code: 1'

@@ -1199,9 +1199,11 @@ def _mak_request(headers):
     return headers.get('X-Tether-Hook') is None and bool(audit._browser(ua.lower()))
 
 
-def _mak_reply(headers, text):
-    """Mak's own reply from the Tether UI. A slash command or a ! shell line is not a reply to the agent."""
-    return isinstance(text, str) and not text.strip().startswith(('/', '!')) and _mak_request(headers)
+def _mak_reply(headers, text, agent):
+    """Mak's own reply from the Tether UI. A slash command or a ! shell line is not a reply to the agent.
+    Antigravity gets a ! message as normal text (B1894; hasShellMode in ui/src/shellCommand.ts)."""
+    commands = '/' if agent == 'antigravity' else ('/', '!')
+    return isinstance(text, str) and not text.strip().startswith(commands) and _mak_request(headers)
 
 
 def _mak_delivery(handler):
@@ -1256,7 +1258,7 @@ def task_answer(body, tree, *, resume_check=None, headers=None):
 
     def send_answer(config, text, state):
         restart = ({'on_sent': partial(_restart_saved_review, config, headers)}
-                   if headers is not None and _mak_reply(headers, text) else {})
+                   if headers is not None and _mak_reply(headers, text, config['agent']) else {})
         return send_text(config, text, state, held=True, user=True, resume_check=resume_check, **restart)
 
     replied = (partial(_restart_saved_review, entry, headers)
@@ -7468,7 +7470,7 @@ class Handler(BaseHTTPRequestHandler):
                     resume = {'resume_check': resume_check} if resume_check is not None else {}
                     is_mak = _mak_delivery(self)
                     # A header proves nothing: Mak-only side effects also need the socket proof. Without it the message still goes.
-                    if self.path == '/mobile/api/message' and not shell_mode and is_mak and _mak_reply(self.headers, message):
+                    if self.path == '/mobile/api/message' and not shell_mode and is_mak and _mak_reply(self.headers, message, config['agent']):
                         resume['on_sent'] = partial(_restart_saved_review, config, self.headers)
                     try:
                         with nullcontext() if is_mak else _agent_delivery(config):

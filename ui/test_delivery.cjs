@@ -130,6 +130,16 @@ test('a message in the queue of the agent has arrived', async () => {
   assert.equal((await timed(() => sendMessage(api, same))).error, undefined)
 })
 
+test('a message in the form of a shell result is plain text in Antigravity only', async () => {
+  // B1894: Claude and Codex show "!ls" in this form after it ran. Antigravity has no shell mode for a sent message.
+  const result = '! ` ls `\n\n```text\nREADME.md\n```'
+  for (const [agent, message, found] of [['antigravity', result, true], ['antigravity', '!ls', false], ['claude', '!ls', true], ['codex', '!ls', true]]) {
+    const { api } = server({ message: pressed, chat: () => ({ thread: 't', agent, state: 'Idle', messages: [said(result)] }) })
+    const { error } = await timed(() => sendMessage(api, { ...body(), message }))
+    assert.equal(error?.message, found ? undefined : DELIVERY_UNKNOWN, `${agent}: ${message}`)
+  }
+})
+
 test('a /plan command that Claude stores as a "Plan:" prompt has arrived', async () => {
   // Claude 2.1.358 with the plan sidebar (B1558). Without it, the chat keeps "/plan TEXT".
   for (const [text, found] of [['Plan: fix the login bug', true], ['/plan fix the login bug', true], ['Plan: fix the logout bug', false]]) {

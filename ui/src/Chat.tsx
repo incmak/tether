@@ -13,7 +13,7 @@ import { noticeAction } from './noticeActions'
 import { terminalText } from './terminalText'
 import { ShellOutput } from './ShellOutput'
 import { ContinueWith } from './ContinueWith'
-import { gitStatusStarter, shellCommand } from './shellCommand'
+import { gitStatusStarter, hasShellMode, shellCommand } from './shellCommand'
 import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useEffectEvent } from 'react'
 import type { ReactNode } from 'react'
 import { useWords } from './words'
@@ -271,10 +271,10 @@ function savePending() {
   try { localStorage.setItem(PENDING_KEY, JSON.stringify(Object.fromEntries([...pendingByPane].filter(([, list]) => list.length)))) } catch { /* storage full or blocked: keep them in memory */ }
 }
 const commandOf = (text: string) => text.trim().split(/\s+/, 1)[0]
-const matches = (messages: ChatMessage[], key: string, images = false) => messages.filter(item => {
+const matches = (messages: ChatMessage[], key: string, images: boolean, agent: string | undefined) => messages.filter(item => {
   if (item.role !== 'user') return false
   if (images && (item.images ?? 0) > 0) return true
-  const shell = shellCommand(item.text)
+  const shell = hasShellMode(agent) ? shellCommand(item.text) : null
   return sameCommand(squash(shell ? `!${shell.command}` : item.text)).includes(sameCommand(key))
 }).length
 
@@ -318,7 +318,7 @@ function notInChat(list: Pending[], data: ChatData) {
   const running = runningShell(data.bang?.command, list)
   return list.filter(item => !item.terminal && item !== running && !(isWaiting(item) && (item.sentAt !== undefined
     ? arrivals({ ...data, queued: [] }, item, item.sentAt) > item.seen
-    : matches(data.messages, item.key, imagesOnly(item.text)) > seenIn(item, data))))
+    : matches(data.messages, item.key, imagesOnly(item.text), data.agent) > seenIn(item, data))))
 }
 
 /** The agent's queue without the entries that these sends put there. */
@@ -360,11 +360,11 @@ function afterTranscript(item: Pending, data: ChatData, all: Pending[]): Pending
     const queued = queueWithout(data, notInChat(all, data).filter(other => other !== item && !sameSend(other.key, item.key)))
     return !changedThread(item, data) && arrivals({ ...data, queued }, item, item.sentAt) > item.seen ? null : item
   }
-  if ((images?.complete ?? matches(data.messages, item.key, imagesOnly(item.text))) > seen) return null
+  if ((images?.complete ?? matches(data.messages, item.key, imagesOnly(item.text), data.agent)) > seen) return null
   if (!images || images.imageOnly <= (item.imagesSeen ?? 0) || (data.state === 'Working' && keepPending(item))) return item
   // Older Codex versions could take an image from a combined paste and drop the prose.
   const key = squash(images.rest).slice(0, 80)
-  return { ...item, text: images.rest, key, seen: matches(data.messages, key), thread: data.thread,
+  return { ...item, text: images.rest, key, seen: matches(data.messages, key, false, data.agent), thread: data.thread,
     failed: 'Image delivered, but the message text was not sent.', offline: false, recoveredImageText: true, resend: false }
 }
 
@@ -1528,7 +1528,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     // The send must go out even when the delivery check cannot read the chat.
     let images: ReturnType<typeof codexSendEvidence>
     try { images = codexSendEvidence(data, text) } catch { images = undefined }
-    const seen = retryOf?.seen ?? images?.complete ?? matches(messages, key, imagesOnly(text))
+    const seen = retryOf?.seen ?? images?.complete ?? matches(messages, key, imagesOnly(text), data?.agent)
     const thread = retryOf?.thread ?? woke ?? data?.thread ?? null
     // Equal prompts that are on their way or already here must not count as this one. The server clock is known to about a second.
     const baseline = retryOf?.sentAt !== undefined ? { sentAt: retryOf.sentAt, seen: retryOf.seen }
