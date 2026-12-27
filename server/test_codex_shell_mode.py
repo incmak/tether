@@ -1,6 +1,7 @@
 """Codex shell mode (B1287): a draft that starts with "!" turns the marker "›" into a red "!" and puts "Shell mode" on
 the right of the hint row. Real captures: fixtures/codex_0.172.0_shell_mode/ (no rules around the box),
-codex_0.177.3_shell_mode/, and shell-60.ansi in codex_*_empty_status/ (no status row)."""
+codex_0.177.3_shell_mode/ (shell_filled_*: the filled box), and shell-60.ansi in codex_*_empty_status/ (no status
+row)."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from pathlib import Path
 import subprocess
@@ -16,6 +17,8 @@ ALL = Path(__file__).parent / 'fixtures'
 FIXTURES = ALL / 'codex_0.177.3_shell_mode'
 ENTRY = {'id': '%1', 'agent': 'codex', 'agent_version': '0.177.3'}
 LONG = '!echo ' + ' '.join(f'word{n:02}' for n in range(1, 41)) + ' done'
+WORDS = '!echo ' + 'word ' * 30 + 'end'
+TALL = '!echo tall\n' + '\n'.join(f'echo {n}' for n in range(16))
 FILL = '!' + 'x' * 111 + ' ' + 'a' * 5
 DRAFTS = {
     'shell_draft_120col': '!echo hi', 'shell_draft_59col': '!echo hi', 'shell_draft_40col': '!echo during',
@@ -24,9 +27,12 @@ DRAFTS = {
     'shell_long_120col': LONG, 'shell_long_59col': LONG, 'shell_long_40col': LONG,
     'shell_mention_120col': '!cat @README.md', 'shell_two_lines_120col': '!echo a\necho b',
     'shell_fill_120col': FILL, 'shell_fill_wrap_120col': FILL + 'a',
+    'shell_filled_no_status_busy_120col': '!echo shell-ok', 'shell_filled_no_status_long_60col': WORDS,
+    'shell_filled_tall_120col': TALL, 'shell_filled_long_120col': WORDS,
+    'shell_pulled_busy_120col': '!echo queued-one', 'shell_pulled_two_lines_busy_120col': '!echo a\necho b',
 }
-EMPTY = ('shell_empty_120col', 'shell_empty_40col')
-BUSY = tuple(name for name in DRAFTS if 'busy' in name)
+EMPTY = ('shell_empty_120col', 'shell_empty_40col', 'shell_empty_busy_120col')
+BUSY = tuple(name for name in (*DRAFTS, *EMPTY) if 'busy' in name)
 RED = '\x1b[38;5;9m'
 
 
@@ -95,7 +101,8 @@ class ShellModeRead(unittest.TestCase):
             with self.subTest(name):
                 styled, width = screen(name), columns(name)
                 self.assertEqual(list(self.read(styled, width)), ['!'])
-                self.assertEqual(self.read(styled, width, read_only=True), ['!'])
+                if name not in BUSY:  # test_an_idle_guard_refuses_a_busy_shell_draft
+                    self.assertEqual(self.read(styled, width, read_only=True), ['!'])
                 self.assertEqual(self.read(styled, width, raw_codex=True), ['!'])
                 lines = plain_rows(styled)
                 self.assertFalse(codex_queue._composer_empty(ENTRY, styled, lines, shell_row(styled), width))
@@ -170,6 +177,18 @@ class ShellModeRead(unittest.TestCase):
                 self.assertIsNone(terminal.codex_composer_start(styled, 120))
         with self.subTest('another pane width'), self.assertRaises(RuntimeError):
             self.read(good, 121)
+
+    def test_a_shell_label_inside_the_fill_is_draft_text(self):
+        # A filled box ends where the next row resets the background. With no status row that is the hint row itself,
+        # so a "Shell mode" row still inside the fill can be a row of the draft.
+        for name in ('shell_filled_no_status_busy_120col', 'shell_filled_no_status_long_60col',
+                     'shell_filled_tall_120col'):
+            with self.subTest(name):
+                styled = screen(name)
+                self.assertEqual(styled.count('\x1b[49m'), 1)
+                self.assertEqual(self.read(styled, columns(name))[0][0], '!')
+                with self.assertRaises(RuntimeError):
+                    self.read(styled.replace('\x1b[49m', ''), columns(name))
 
     def test_plan_and_goal_labels_beside_the_shell_label_are_read(self):
         # rust-v0.177.3 passive_hints.rs: "Shell mode", then the mode, then the warnings, joined by " · ".

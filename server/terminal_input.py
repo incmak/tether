@@ -6059,7 +6059,9 @@ def _codex_shell_screen(styled, width):
     if not (marker := _CODEX_STYLED_SHELL.match(rows[start])) or not _CODEX_STYLED_SHELL_LABEL.search(rows[last]):
         return None
     rows[start] = f'{marker[1]}›{marker[2]} {rows[start][marker.end():]}'
-    rows[last] = re.sub(r'^  (←|tab)', '  \x1b[1m\\1\x1b[0m', usual[last])
+    # The codes in front of this row end the fill of a filled box right above it (_codex_fill_frame), so they stay.
+    lead = re.match(r'(?:\x1b\[[0-9;]*m)*', rows[last])[0]
+    rows[last] = lead + re.sub(r'^  (←|tab)', '  \x1b[1m\\1\x1b[0m', usual[last])
     return '\n'.join(rows)
 
 
