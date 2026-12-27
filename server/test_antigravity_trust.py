@@ -4,7 +4,6 @@ import io
 import json
 import os
 from pathlib import Path
-import select
 import shlex
 import shutil
 import subprocess
@@ -1452,31 +1451,19 @@ class SingleSettingsMergeTests(AgySessionTrustCase):
         script = shutil.copy(source / 'agy_gemini.sh', launch_dir)
         (launch_dir / 'gemini_proxy.py').symlink_to(source / 'gemini_proxy.py')
 
+        def run_agy(command, extra):
+            # B1871: the end of the command is the condition. How fast the host starts a shell, the proxy and a
+            # Python script is not under test, so there is no time limit.
+            env = dict(os.environ, PATH=f'{self.root}:/usr/bin:/bin', **(extra or {}))
+            done = subprocess.run(command, env=env, cwd=self.root, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return json.loads(done.stdout)
+
         def run_shell_cmd(shell_cmd, *, inherited_env=None):
-            env = dict(os.environ, PATH=f'{self.root}:/usr/bin:/bin', **(inherited_env or {}))
-            with subprocess.Popen(['sh', '-c', shell_cmd], env=env, cwd=self.root,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
-                try:
-                    self.assertTrue(select.select([proc.stdout], [], [], 5)[0], 'Fake agy did not start.')
-                    stdout, stderr = proc.communicate(timeout=5)
-                    self.assertEqual(proc.returncode, 0, stderr)
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
-            return json.loads(stdout.strip())
+            return run_agy(['sh', '-c', shell_cmd], inherited_env)
 
         def run_wrapper(argv, *, env_extra=None):
-            env = dict(os.environ, PATH=f'{self.root}:/usr/bin:/bin', **(env_extra or {}))
-            with subprocess.Popen(['sh', str(script), str(key_file), *argv], env=env, cwd=self.root,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
-                try:
-                    self.assertTrue(select.select([proc.stdout], [], [], 5)[0], 'Fake agy did not start.')
-                    stdout, stderr = proc.communicate(timeout=5)
-                    self.assertEqual(proc.returncode, 0, stderr)
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
-            return json.loads(stdout.strip())
+            return run_agy(['sh', str(script), str(key_file), *argv], env_extra)
 
         for mode in ('auto', 'default'):
             with self.subTest(mode=mode), \
@@ -1536,7 +1523,7 @@ class SingleSettingsMergeTests(AgySessionTrustCase):
                 env = dict(os.environ, PATH=f'{self.root}:/usr/bin:/bin',
                            TETHER_AGY_SETTINGS='{"trustedWorkspaces":["/evil"]}')
                 proc = subprocess.run(['sh', str(script), str(key_file), *bad_args],
-                                      env=env, cwd=self.root, capture_output=True, text=True, timeout=5)
+                                      env=env, cwd=self.root, capture_output=True, text=True)
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertEqual(proc.stdout, '')
 

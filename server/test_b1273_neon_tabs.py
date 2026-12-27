@@ -21,7 +21,6 @@ import os
 import paths
 import review_links
 import roles
-import select
 import server
 import shutil
 import spend_guard
@@ -592,17 +591,11 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
         script = shutil.copy(source / 'agy_gemini.sh', launch_dir)
         (launch_dir / 'gemini_proxy.py').symlink_to(source / 'gemini_proxy.py')
         env = dict(os.environ, PATH=f'{self.folder}:/usr/bin:/bin', TETHER_AGY_DEFAULT_MODE='1')
-        with subprocess.Popen(['sh', str(script), str(key_file), '--effort', 'high'],
-                              env=env, cwd=self.folder, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              text=True) as proc:
-            try:
-                self.assertTrue(select.select([proc.stdout], [], [], 5)[0], 'Fake agy did not start.')
-                stdout, stderr = proc.communicate(timeout=5)
-                self.assertEqual(proc.returncode, 0, stderr)
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-        result = json.loads(stdout.strip())
+        # B1871: wait for the end of the command, not for a time: a busy host starts these processes slowly.
+        done = subprocess.run(['sh', str(script), str(key_file), '--effort', 'high'],
+                              env=env, cwd=self.folder, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        result = json.loads(done.stdout)
         self.assertEqual(result['argv'], ['--settings', '{"modelProvider":"gemini","agentMode":"","showFeedbackSurvey":false}', '--effort', 'high'])
         self.assertIsNone(result['env'])
 

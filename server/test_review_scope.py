@@ -216,6 +216,12 @@ class ReviewGateLayout:
             yield
         self.assertIn(None, reads, 'Expected a failed HEAD read for the gate row')
 
+    def reflog_position(self, folder):
+        """The HEAD reflog position in a gate row of a hook that had time to read it. B1871: the hook's own read has
+        0.5 s, so on a busy host it gave None, and the review of the fixture's commit had no scope."""
+        path = self.git('rev-parse', '--path-format=absolute', '--git-path', 'logs/HEAD', cwd=folder)
+        return server.commit_gate._reflog_position(Path(path))
+
     def nested_gate_row(self, name, *, linked=False):
         outer = self.root / name
         nested = outer / 'nested'
@@ -270,7 +276,7 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         info = path.stat()
         key = server.commit_gate._message_key(create=True)
         return {'folder': str(folder), 'head': None if unborn else self.git('rev-parse', 'HEAD', cwd=folder),
-                'tree': self.git('write-tree', cwd=folder), 'reflog': server.commit_gate._head_reflog_position(folder),
+                'tree': self.git('write-tree', cwd=folder), 'reflog': self.reflog_position(folder),
                 'git_dir': {'path': str(path), 'dev': info.st_dev, 'ino': info.st_ino},
                 'messages': [server.commit_gate._message_digest(key, message)], 'head_attached': True,
                 **EXITED_GIT_IDENTITY}
@@ -958,7 +964,7 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         self.assertEqual(self.landed_file.stat().st_mode & 0o777, 0o600)
 
         self.git('reflog', 'expire', '--expire=never', '--all', cwd=self.work)
-        live = server.commit_gate._head_reflog_position(self.work)
+        live = self.reflog_position(self.work)
         self.assertNotEqual(live['ino'], row['reflog']['ino'])
         self.assertIsNone(server.commit_gate.record_landed(row))
 
@@ -3043,7 +3049,7 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         self.git('commit', '--allow-empty', '-qm', 'Work with fixed dates', cwd=self.work, env=env)
         self.git('switch', '-q', '--detach', 'HEAD', cwd=self.work)
         head = self.git('rev-parse', 'HEAD', cwd=self.work)
-        reflog = server.commit_gate._head_reflog_position(self.work)
+        reflog = self.reflog_position(self.work)
         args = ('-c', f'core.hooksPath={hooks}', 'commit', '--amend', '--allow-empty', '--no-edit')
         for code in ('1', '0'):
             with self.subTest(hook_exit=code):
@@ -3055,7 +3061,7 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
                 else:
                     self.git(*args, cwd=self.work, env=attempt_env)
                 self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.work), head)
-                self.assertEqual(server.commit_gate._head_reflog_position(self.work), reflog)
+                self.assertEqual(self.reflog_position(self.work), reflog)
                 row = server.review_gate_records()[0]['claude', SESSION][0]
                 self.assertIsNone(server.commit_gate.record_landed(row))
                 self.assert_unconfirmed_target()

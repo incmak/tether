@@ -16038,6 +16038,9 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         self.enterContext(patch.object(server, "REVIEW_GATE_LANDED_FILE", self.root / "review-gate-landed.json"))
         self.enterContext(patch.object(server, "REVIEW_GATE_LANDED", None))
         self.enterContext(patch.object(server, "REVIEW_SCOPES", {}))
+        # B1871: a landing check that runs out of its 1.5 s holds the request until the next poll. These tests poll once
+        # and check what follows a finished landing check, so the load of the host must not end it early.
+        self.enterContext(patch.object(server, "REVIEW_GATE_SECONDS", 600))
         self.scope = server.REVIEW_GIT_CALLBACKS["scope"]
         self.commit = server.REVIEW_GIT_CALLBACKS["commit"]
         self.folder = server.REVIEW_GIT_CALLBACKS["folder"]
@@ -16061,7 +16064,7 @@ class ApprovalTurnWorktreeTests(ReviewGateLayout, ApprovalTurnFixture):
         key = commit_gate._message_key(create=True)
         return {
             "folder": str(folder), "head": None if unborn else self.git("rev-parse", "HEAD", cwd=folder),
-            "tree": self.git("write-tree", cwd=folder), "reflog": commit_gate._head_reflog_position(folder),
+            "tree": self.git("write-tree", cwd=folder), "reflog": self.reflog_position(folder),
             "git_dir": {"path": str(path), "dev": info.st_dev, "ino": info.st_ino},
             "messages": [commit_gate._message_digest(key, message)],
         }
