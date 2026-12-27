@@ -603,8 +603,16 @@ def codex_signature(panel):
     return (kind, extra, tuple((row['id'], row['label'], row['current'], row['selected']) for row in rows))
 
 
+def codex_version(entry):
+    """The version of the Codex that runs in this tab. A Codex tab entry carries no agent_version (B1345 review r1 #1), so
+    read it as the screen readers do: the running binary's package, then the transcript. None when unknown."""
+    from terminal_input import _agent_version
+    version = _agent_version({**entry, 'agent': 'codex'})
+    return version.removeprefix('v') if version else None
+
+
 def codex_version_note(entry):
-    version = entry.get('agent_version')
+    version = codex_version(entry)
     return f' Codex {version} may have changed the model picker.' if version else ' A newer Codex may have changed the model picker.'
 
 
@@ -1288,18 +1296,23 @@ def codex_advanced_refusal(entry, effort=None, label=None, *, keep=False):
     row = codex_catalog_row(label) if label else None
     command = f'/model {row["slug"] if row else "<model>"} --reasoning={level or "<max or ultra>"}'
     what = codex_efforts.LABELS[level] if level else 'Max or Ultra'
-    version = entry.get('agent_version')
+    version = codex_version(entry)
     typed = codex_takes_typed(version)
     start = (f'This change keeps {what} reasoning, and Tether cannot set it here' if keep
              else f'Tether cannot set {what} reasoning here')
     where = f'Codex {version}' if version else 'this Codex version'
     # Tether types the command only where it checked its arguments and receipt in the Codex source (0.177.3 on). A tab
     # of another Codex, or with its own profile, may list other models than the installed catalog, so Tether cannot
-    # tell which slug the tab's model has.
-    why = ('this tab may list other models than the installed Codex, so Tether cannot check the model name' if typed
-           else 'its Advanced Reasoning step does not name the model, and Tether types the level only from Codex 0.177.3')
-    how = (f'in the terminal view, type {command}, or run /model and choose it there' if typed
-           else 'in the terminal view, run /model and choose it there')
+    # tell which slug the tab's model has. On a tab where Tether types it, only the terminal's own step is refused.
+    if codex_typed(entry):
+        why = 'its Advanced Reasoning step does not name the model'
+        how = f"choose it in Tether's model menu, or type {command} in the terminal view"
+    elif typed:
+        why = 'this tab may list other models than the installed Codex, so Tether cannot check the model name'
+        how = f'in the terminal view, type {command}, or run /model and choose it there'
+    else:
+        why = 'its Advanced Reasoning step does not name the model, and Tether types the level only from Codex 0.177.3'
+        how = 'in the terminal view, run /model and choose it there'
     choose = 'Choose a level up to Extra high, or set it yourself' if keep else 'To set it yourself'
     return PickerError(f'{start}: in {where}, {why} (B1345). {choose}: {how}.')
 
@@ -1316,7 +1329,7 @@ def codex_typed(entry):
     """Whether Tether sets this tab's model by typing /model instead of driving the picker (B1345). The command names the
     model by its slug, which only the installed Codex's catalog gives, so the tab must use that catalog."""
     return (entry['agent'] == 'codex' and entry.get('agent_channel') != 'acp' and installed_codex(entry)
-            and codex_takes_typed(entry.get('agent_version')))
+            and codex_takes_typed(codex_version(entry)))
 
 
 def codex_catalog_row(label, model=None):
@@ -1342,13 +1355,15 @@ def installed_codex(entry):
     """Whether the catalog of the installed Codex is also the tab's: a profile tab reads another CODEX_HOME, and a tab of
     another Codex version may list other models (B1350)."""
     import codex_models
-    version = entry.get('agent_version')
-    return not entry.get('codex_profile') and bool(version) and version == codex_models.installed_version()
+    if entry.get('codex_profile'):
+        return False
+    version = codex_version(entry)
+    return bool(version) and version == codex_models.installed_version()
 
 
 def codex_drawn_name(entry, name):
     """The name as this Codex draws it in /model, where codex_apply looks for it: from 0.180.0 "GPT-6.1-Sol" is "GPT-6.1 Sol"."""
-    if claude_probe.older(entry['agent_version'], '0.180.0'):
+    if claude_probe.older(codex_version(entry), '0.180.0'):
         return name
     return next(iter(choice_state.codex_drawn_names(name) - {name}), name)
 
@@ -1714,10 +1729,11 @@ def codex_type_choice(entry, model, effort, run, sleep, *, label=None, active=Fa
     names none and Codex sets the level on the model it really uses. The receipt must name the slug and the level.
     Source: tui/src/chatwidget/model_command.rs and app/model_defaults.rs (session_model_confirmation), rust-v0.177.3
     and rust-v0.180.0."""
-    from terminal_input import submit
+    import footer
+    from terminal_input import UnconfirmedDelivery, submit
     row = codex_catalog_row(label, model) if label else None
     if row is None:
-        raise PickerError(f'Codex {entry["agent_version"]} does not list {label or "this model"} where Tether expects it. '
+        raise PickerError(f'Codex {codex_version(entry)} does not list {label or "this model"} where Tether expects it. '
                           'Open the model list again.')
     level = codex_effort_id(effort) if effort else None
     if level and level not in row['efforts']:
@@ -1730,8 +1746,22 @@ def codex_type_choice(entry, model, effort, run, sleep, *, label=None, active=Fa
     before = picker_screen(entry, run, strict=True)
     if not before:
         raise PickerError('Could not verify the Codex input box. Check the terminal view.')
+    if active:
+        # The command names no model, so check first that the tab still runs the model the menu showed (review r1 #2).
+        now = footer.codex_screen(before).get('model')
+        if not now:
+            raise PickerError('Tether cannot read the model in the Codex footer, so it did not change the level. '
+                              'Check the terminal view.')
+        if now not in choice_state.codex_drawn_names(row['name']):
+            raise PickerError(f'Codex now uses {now}, not {label}. Open the model list again.')
     receipts, errors = Counter(confirmation_lines(before)), Counter(codex_errors(before))
-    submit(entry, command, run)
+    unproven = None
+    try:
+        submit(entry, command, run)
+    except UnconfirmedDelivery as exc:
+        # After Enter, submit waits 2 s for an empty box, and the 2.5 s Max or Ultra animation can hide it (review r1
+        # #3). Codex's receipt or error decides; with neither, the delivery stays unproven.
+        unproven = exc
     for screen in screen_reads(entry, run, sleep, COMMAND_TIMEOUT, skip_failed=True):
         counts = Counter(codex_errors(screen))
         if error := next((line for line in reversed(codex_errors(recent(screen))) if counts[line] > errors[line]), None):
@@ -1756,7 +1786,7 @@ def codex_type_choice(entry, model, effort, run, sleep, *, label=None, active=Fa
         if tier := next((word for word in message.split() if word in codex_efforts.ADVANCED), None):
             codex_effort_settle(entry, tier, run, sleep)
         return result
-    raise PickerError('Could not confirm the model change. Check the terminal view.')
+    raise unproven or PickerError('Could not confirm the model change. Check the terminal view.')
 
 
 CODEX_SETTLE_TRIES, CODEX_SETTLE_STEP = 50, 0.1
@@ -1790,7 +1820,7 @@ def apply(entry, model, effort=None, confirm=True, run=subprocess.run, sleep=tim
         except agy_acp.HostError as exc:
             raise PickerError(str(exc)) from exc
     if entry['agent'] == 'codex' and effort and not codex_efforts.known(effort):
-        version = entry.get('agent_version') or 'this version'
+        version = codex_version(entry) or 'this version'
         raise PickerError(f'Tether does not know the "{effort}" effort. Codex {version} may have added it. '
                           'Choose it in the terminal view.')
     if entry['agent'] == 'codex' and confirm and codex_typed(entry):
