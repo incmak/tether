@@ -247,6 +247,69 @@ def _codex_uncertain(entry, thread):
     return work['uncertain']
 
 
+def _restart_direct(entry, run, sleep, *, why=''):
+    """Restart an idle direct tab's host on this server's code, with the same chat, model, effort and mode."""
+    import agy_acp
+    pane, thread, agent = entry['id'], entry['thread'], entry['agent']
+    adapted = agent in ('claude', 'codex')
+    folder = _folder(entry, run)
+    try:
+        agy_acp.require_trusted(folder, credential=entry.get('agy_credential'), agent=agent)
+    except ValueError as exc:
+        raise Refused(409, str(exc)) from exc
+    allowed_before = agy_acp.pane_tree_pids(pane, run=run)
+    sess = (agy_acp.POOL.connect(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before)
+            if allowed_before else None)
+    snap = sess.snapshot(fresh=True) if sess is not None else {}
+    opts = snap.get('config_options') or []
+    cur_model = next((o.get('currentValue') for o in opts if isinstance(o, dict) and o.get('id') == 'model'), None)
+    cur_effort = (agy_acp._effort_option(opts) or {}).get('currentValue')
+    cur_mode = agy_acp.current_mode(snap)
+    if adapted and not cur_mode:
+        raise Refused(409, MODE_UNKNOWN)
+    # B4/B3: only pass --full-auto when cur_mode is unknown or 'auto', and check sandbox once here so
+    # fallback sets @agy_launch_notice and returns launch_notice.
+    fallback_notice = None
+    acp_full_auto = False
+    if agent == 'antigravity' and cur_mode in (None, 'auto'):
+        import antigravity_provider
+        want_full_auto = delegate.agy_full_auto()
+        sandbox = terminal_input._sandbox_decision(entry.get('agy_credential'), want_full_auto)
+        acp_full_auto = want_full_auto and sandbox['mode'] == 'auto'
+        fallback_notice = antigravity_provider.default_fallback_notice(sandbox)
+    command = agy_acp.host_command(folder, pane=pane, resume=thread, model=cur_model, effort=cur_effort,
+                                   mode=cur_mode, full_auto=acp_full_auto,
+                                   credential=entry.get('agy_credential'), agent=agent,
+                                   plan=agent == 'codex' and agy_acp.in_plan(snap))
+    shell = default_shell(run, pane)
+    title = delegate.source_title(entry, fallback=pane)
+    if adapted:
+        _close_idle(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before, run=run)
+    audit.record('tab.restart', f'Restarted tab {title} (acp){why}', pane=pane, channel=agy_acp.CHANNEL)
+    if not adapted:
+        agy_acp.close_host(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before, run=run)
+    return _start_direct(run, pane, agent, folder, shell, thread, command, sleep, notice=fallback_notice)
+
+
+def update_host(entry, entries, *, run=subprocess.run, sleep=time.sleep):
+    """Replace the host of an idle direct Claude or Codex tab with one on this server's code (B1944). The same checks
+    as a restart refuse it while the tab has a turn, a question, a draft, background tasks or scheduled jobs, and
+    the old host closes only while it is idle."""
+    thread = entry.get('thread')
+    if (entry.get('agent_channel') != 'acp' or entry.get('agent') not in ('claude', 'codex') or entry.get('sleeping')
+            or entry.get('friday_think') or entry.get('friday_ask') or entry.get('friday_draft')
+            or entry.get('pending_conversation') or not isinstance(thread, str) or not terminal_input.UUID.fullmatch(thread)):
+        raise Refused(409, 'This tab cannot update its direct connection.')
+    # The owner check knows this tab by its row in entries, a newer list than the one that chose it.
+    entry = next((row for row in entries if row['id'] == entry['id'] and row.get('thread') == thread
+                  and row.get('acp_instance') == entry.get('acp_instance') and row.get('agent_channel') == 'acp'), None)
+    if entry is None:
+        raise Refused(409, 'This tab changed. Tether checks it again later.')
+    sleep_state.check_thread_owner(thread, entries, replacing=entry, run=run)
+    _require_idle(entry, run, 'restart')
+    return _restart_direct(entry, run, sleep, why=' to update its direct connection')
+
+
 def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.sleep):
     pane, thread = body.get('pane'), body.get('thread')
     if not isinstance(pane, str) or not tmux_merge.PANE.fullmatch(pane):
@@ -300,45 +363,9 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
                 return offer
             override = True
 
-    folder = _folder(entry, run)
     if acp:
-        import agy_acp
-        try:
-            agy_acp.require_trusted(folder, credential=entry.get('agy_credential'), agent=agent)
-        except ValueError as exc:
-            raise Refused(409, str(exc)) from exc
-        allowed_before = agy_acp.pane_tree_pids(pane, run=run)
-        sess = (agy_acp.POOL.connect(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before)
-                if allowed_before else None)
-        snap = sess.snapshot(fresh=True) if sess is not None else {}
-        opts = snap.get('config_options') or []
-        cur_model = next((o.get('currentValue') for o in opts if isinstance(o, dict) and o.get('id') == 'model'), None)
-        cur_effort = (agy_acp._effort_option(opts) or {}).get('currentValue')
-        cur_mode = agy_acp.current_mode(snap)
-        if adapted and not cur_mode:
-            raise Refused(409, MODE_UNKNOWN)
-        # B4/B3: only pass --full-auto when cur_mode is unknown or 'auto', and check sandbox once here so
-        # fallback sets @agy_launch_notice and returns launch_notice.
-        fallback_notice = None
-        acp_full_auto = False
-        if agent == 'antigravity' and cur_mode in (None, 'auto'):
-            import antigravity_provider
-            want_full_auto = delegate.agy_full_auto()
-            sandbox = terminal_input._sandbox_decision(entry.get('agy_credential'), want_full_auto)
-            acp_full_auto = want_full_auto and sandbox['mode'] == 'auto'
-            fallback_notice = antigravity_provider.default_fallback_notice(sandbox)
-        command = agy_acp.host_command(folder, pane=pane, resume=thread, model=cur_model, effort=cur_effort,
-                                       mode=cur_mode, full_auto=acp_full_auto,
-                                       credential=entry.get('agy_credential'), agent=agent,
-                                       plan=agent == 'codex' and agy_acp.in_plan(snap))
-        shell = default_shell(run, pane)
-        title = delegate.source_title(entry, fallback=pane)
-        if adapted:
-            _close_idle(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before, run=run)
-        audit.record('tab.restart', f'Restarted tab {title} (acp)', pane=pane, channel=agy_acp.CHANNEL)
-        if not adapted:
-            agy_acp.close_host(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before, run=run)
-        return _start_direct(run, pane, agent, folder, shell, thread, command, sleep, notice=fallback_notice)
+        return _restart_direct(entry, run, sleep)
+    folder = _folder(entry, run)
     profile = None
     if agent == 'codex':
         saved = auto_resume.saved_tab(pane) or {}

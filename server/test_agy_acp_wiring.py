@@ -26,6 +26,7 @@ import audit
 import claude_acp
 import codex_acp
 import delegate
+import held_messages
 import helper_close
 import model_picker
 import paths
@@ -730,13 +731,84 @@ class QueueAdapterTests(unittest.TestCase):
             agy_acp.send_prompt(dict(self.entry, agent='codex'), '/plan later', idle_only=True, pool=self.pool)
         set_mode.assert_not_called()
 
-    def test_an_older_host_refuses_and_says_to_restart_the_tab(self):
-        self.host.queue = None
-        with self.assertRaisesRegex(RuntimeError, 'restart it when it is idle'):
-            agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
+    def test_an_older_host_mid_turn_keeps_the_message_and_sends_it_when_the_turn_ends(self):
+        self.host.queue = None  # this host started before hosts could queue (B1944)
+        proof = {}
+        self.assertEqual(agy_acp.send_prompt(self.entry, 'one', proof=proof, pool=self.pool), 'queued')
+        self.assertTrue(proof['delivered'])
         self.assertNotIn('queue', self.host.received[-1])
+        self.host.state, self.host.turn = 'idle', None
+        # A message after it waits behind it, even with the agent idle.
+        self.assertEqual(agy_acp.send_prompt(self.entry, 'two', pool=self.pool), 'queued')
+        self.assertEqual([(e['text'], e['kind'], e.get('held')) for e in self.queued()],
+                         [('one', 'queued', None), ('two', 'queued', None)])
+        self.assertEqual(agy_acp.live_status(self.entry, pool=self.pool)['state'], 'Working')
+        with self.assertRaisesRegex(RuntimeError, 'is working'):
+            agy_acp.send_prompt(self.entry, 'later', idle_only=True, pool=self.pool)
+        self.host.last_turn = {'stop_reason': 'end_turn', 'error': None, 'ended_at': 5.0}
+        self.assertIsNone(agy_acp.finished_at(self.entry, pool=self.pool))
+        prompts = lambda: [r['text'] for r in self.host.received if r['op'] == 'prompt']
+        self.assertEqual(agy_acp.deliver_held(self.entry, pool=self.pool), 'sent')
+        self.assertEqual(prompts()[-1], 'one')
+        self.assertIsNone(agy_acp.deliver_held(self.entry, pool=self.pool))  # 'one' runs now
+        self.host.state, self.host.turn = 'idle', None
+        self.assertEqual(agy_acp.deliver_held(self.entry, pool=self.pool), 'sent')
+        self.assertEqual(prompts()[-2:], ['one', 'two'])
         self.assertEqual(self.queued(), [])
-        self.assertEqual(agy_acp.take_unsent(self.entry, pool=self.pool), {})
+        self.assertIsNone(agy_acp.deliver_held(self.entry, pool=self.pool))
+
+    def test_an_older_host_message_is_taken_back_by_id_once(self):
+        self.host.queue = None
+        agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
+        ident = self.queued()[0]['id']
+        self.assertEqual(agy_acp.unqueue(self.entry, id=ident, pool=self.pool), {'text': 'one', 'unsure': False})
+        with self.assertRaises(agy_acp.HostStale):
+            agy_acp.unqueue(self.entry, id=ident, pool=self.pool)
+        self.assertEqual(self.queued(), [])
+
+    def test_after_stop_an_older_host_message_goes_back_to_the_box(self):
+        self.host.queue = None
+        agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
+        agy_acp.send_prompt(self.entry, 'two', pool=self.pool)
+        agy_acp.stop_turn(self.entry, turn='turn-1', pool=self.pool)
+        self.host.state, self.host.turn = 'idle', None
+        self.assertIsNone(agy_acp.deliver_held(self.entry, pool=self.pool))  # nothing goes out by itself after Stop
+        self.assertEqual(agy_acp.take_unsent(self.entry, pool=self.pool), {'restored': 'one\n\ntwo'})
+        self.assertEqual(self.queued(), [])
+
+    def test_an_older_host_message_that_may_have_arrived_is_held_not_sent_again(self):
+        self.host.queue = None
+        agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
+        self.host.state, self.host.turn, self.host.lose_prompt_reply = 'idle', None, True
+        self.assertEqual(agy_acp.deliver_held(self.entry, pool=self.pool), 'held')
+        self.assertEqual([(e['held'], e['unsure']) for e in self.queued()], [(True, True)])
+        status = agy_acp.live_status(self.entry, pool=self.pool)
+        self.assertEqual((status['state'], status['closeHold']), ('Idle', 'unsent'))
+        self.assertEqual(agy_acp.take_unsent(self.entry, pool=self.pool), {})  # the person decides
+        self.assertEqual(len(self.queued()), 1)
+
+    def test_an_older_host_message_never_goes_to_another_host_or_chat(self):
+        self.host.queue = None
+        agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
+        self.host.state, self.host.turn = 'idle', None
+        with mock.patch.object(held_messages, 'entries',
+                               side_effect=lambda pane, real=held_messages.entries: [
+                                   dict(e, instance='a' * 32) for e in real(pane)]):
+            self.assertEqual(agy_acp.deliver_held(self.entry, pool=self.pool), 'held')
+        self.assertTrue(self.queued()[0]['held'])
+        self.assertEqual(sum(r['op'] == 'prompt' for r in self.host.received), 1)  # only the refused send
+        held_messages.update('%42', self.queued()[0]['id'], held=False)
+        self.assertEqual(agy_acp.deliver_held(dict(self.entry, thread='99999999-2222-3333-4444-555555555555'),
+                                              pool=self.pool), 'held')
+        self.assertEqual(sum(r['op'] == 'prompt' for r in self.host.received), 1)
+
+    def test_a_server_restart_during_a_send_holds_the_message(self):
+        self.host.queue = None
+        agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
+        held_messages.update('%42', self.queued()[0]['id'], sending=True)
+        held_messages._CACHE.clear()
+        self.assertEqual([(e['held'], e['unsure']) for e in self.queued()], [(True, True)])
+        self.assertEqual(held_messages.waiting_panes(), [])
 
     def test_stop_returns_what_the_host_held_unless_it_may_have_been_sent(self):
         held = {'id': 'h', 'text': 'one', 'time': 1.0, 'held': True, 'sending': False, 'unsure': False}
@@ -1107,7 +1179,9 @@ class ServerHttpRouteTests(unittest.TestCase):
         server.write_auth.reset_state()
         self.addCleanup(server.write_auth.reset_state)
         for case, sends in (('lost', 1), ('busy', 2)):
-            with self.subTest(case=case), contextlib.redirect_stderr(io.StringIO()):
+            # An older host refuses a prompt mid-turn. Tether keeps it (B1944), unless it cannot save it.
+            cannot_keep = mock.patch.object(held_messages, '_save', side_effect=OSError('disk full'))
+            with self.subTest(case=case), contextlib.redirect_stderr(io.StringIO()), cannot_keep:
                 self.host.received.clear()
                 self.host.lose_prompt_reply = case == 'lost'
                 self.host.state = 'idle' if case == 'lost' else 'working'
