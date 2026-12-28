@@ -3102,13 +3102,17 @@ def codex_footer(config, metrics):
 
 def snapshot(config=None):
     config = config or settings()
+    direct = agy_acp.is_acp(config)
+    row = agy_acp.row_fields(config)
+    if direct and config['agent'] in agy_acp.ADAPTED and not config.get('transcript'):  # its host is still starting
+        return {'messages': [], 'busy': False, 'thread': None, 'usage': usage(), 'agent': config['agent'], 'writable': False,
+                'session': config.get('id'), **row}
     if config.get('agent') == 'claude':
-        if not agy_acp.is_acp(config):
+        if not direct:
             terminal_replies.capture_banner(config, lambda entry: capture_screen(entry, 2000))  # the banner scrolls away in a long session
         data = claude_snapshot(config, display_text)
         data = dict(data, messages=terminal_replies.merge(config, data['messages']))
-        return dict(data, thread=config['thread'], agent='claude', writable=config['writable'], session=config['id'],
-                    **agy_acp.row_fields(config))
+        return dict(data, thread=config['thread'], agent='claude', writable=config['writable'], session=config['id'], **row)
     if config.get('agent') == 'antigravity' and config.get('transcript'):
         if config.get('agy_credential') != antigravity_provider.VERTEX and config.get('agent_channel') != agy_acp.CHANNEL:
             terminal_replies.capture_banner(config, capture)
@@ -3136,11 +3140,6 @@ def snapshot(config=None):
                 'unsupported': ('Multiple Codex sessions share this directory; their conversation mapping is ambiguous. Use Termius until each is mapped explicitly.'
                                 if config.get('ambiguous') else ''
                                 if config.get('agent') == 'shell' or config.get('agent_channel') == agy_acp.CHANNEL else 'This session does not expose a supported chat transcript. Use Termius for this session.')}
-    direct = agy_acp.is_acp(config)
-    row = agy_acp.row_fields(config)
-    if direct and not config.get('transcript'):  # its host is still starting
-        return {'messages': [], 'busy': False, 'thread': None, 'usage': usage(), 'agent': 'codex', 'writable': False,
-                'session': config.get('id'), **row}
     if not direct:
         terminal_replies.capture_banner(config, capture)
     path = Path(config['transcript'])
