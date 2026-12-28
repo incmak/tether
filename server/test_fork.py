@@ -58,6 +58,32 @@ class ForkTests(unittest.TestCase):
                 terminal.fork_chat(entry(), [], '/tmp', run=run)
             self.assertEqual(run.call_count, 1)
 
+    def test_new_window_uses_the_start_folder_when_tmux_gives_no_current_path(self):
+        def answers(first, start):
+            def result(command, **kwargs):
+                output = (first if '#{window_id}\t#{pane_current_path}\t#{@group}' in command
+                          else start if '#{pane_start_path}' in command
+                          else 'latest\t120\t40\n' if command[1] == 'display-message' else '%9\n')
+                return subprocess.CompletedProcess(command, 0, stdout=output, stderr='')
+            return MagicMock(side_effect=result)
+
+        for label in ('', 'g0000000a'):
+            for cwd, folder in ((None, '/start'), ('/chosen', '/chosen')):
+                with self.subTest(label=label, cwd=cwd):
+                    run = answers(f'@3\t\t{label}\n', '/start\n')
+                    self.assertEqual(terminal.new_window_after('%5', run, cwd=cwd), '%9')
+                    calls = [call.args[0] for call in run.call_args_list]
+                    created, = [call for call in calls if call[1] == 'new-window']
+                    self.assertEqual(created[created.index('-c') + 1], folder)
+                    self.assertEqual(any(call[-2:] == ['@group', label] for call in calls), bool(label))
+        # tmux prints empty fields for a pane that is gone, also when it goes between the two reads.
+        for first in ('\t\t\n', '@3\t\t\n'):
+            with self.subTest(first=first):
+                run = answers(first, '\n')
+                with self.assertRaisesRegex(RuntimeError, 'Could not split the pane.'):
+                    terminal.new_window_after('%5', run)
+                self.assertFalse(any(call.args[0][1] == 'new-window' for call in run.call_args_list))
+
     def test_quotes_a_name_with_shell_characters(self):
         _, _, calls = self.run_fork(agent_name="it's $(x)")
         self.assertIn("--name 'it'\"'\"'s $(x) 2'", calls[4][-1])

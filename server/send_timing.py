@@ -24,6 +24,7 @@ _open_sends = {}  # pane -> [open sends, monotonic time when the last one ended]
 ENTERED_MAX = 1000
 _entered = deque()  # (pane, id, wall time)
 _entered_since = time.time()  # the list is complete for sends after this time
+_lock_breaks = [0]  # holders that let other sends run while they wait (SendLock.released)
 _open_ids = set()  # (pane, id) of the open sends: a page sends a message again with the same id after a restart (B1743)
 # B1743: a clean stop hands the list to the next server, so a page can prove that a send never reached Enter. An older
 # file could miss sends that another server typed in between.
@@ -116,11 +117,11 @@ def _close_send(timing):
 
 
 def wait_idle(timeout):
-    """Wait until no send request is open."""
+    """Wait until no send request is open and no lock holder is in a wait (SendLock.released)."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         with _sends_lock:
-            if not any(count for count, _ in _open_sends.values()):
+            if not _lock_breaks[0] and not any(count for count, _ in _open_sends.values()):
                 return
         time.sleep(.02)
 
@@ -229,6 +230,22 @@ class SendLock:
 
     def __exit__(self, exc_type, exc_value, traceback):
         self.release()
+
+    @contextmanager
+    def released(self):
+        """Let other sends run while the holder waits for something slow. The holder has the lock again afterwards, also
+        after an error. Protect the pane that the wait is about with a lease (pane_transition)."""
+        holder = self._hold[1:]
+        with _sends_lock:
+            _lock_breaks[0] += 1
+        self.release()
+        try:
+            yield
+        finally:
+            self._lock.acquire()
+            self._hold = (time.perf_counter(), *holder)
+            with _sends_lock:
+                _lock_breaks[0] -= 1
 
     def locked(self):
         return self._lock.locked()

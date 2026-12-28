@@ -59,9 +59,16 @@ class CodexModelRowsPast9Test(unittest.TestCase):
                 self.assertTrue(model_picker.reads_terminal({**entry, 'codex_profile': 'work'}))
                 self.assertTrue(model_picker.reads_terminal({**entry, 'agent_version': '0.1.0'}))
                 found = model_picker.listed_options(entry, 'gpt-6-sol', 'ultra')
+                # apply types /model <slug> --reasoning=<level>, so Max and Ultra are offered (B1345).
                 self.assertEqual([(row['id'], row['current'], row['efforts']) for row in found['models']],
-                                 [('1', True, levels[:3]), ('2', False, levels[:3])])  # apply refuses Max and Ultra (B1345)
+                                 [('1', True, levels), ('2', False, levels[:3])])
                 self.assertEqual((found['models'][0]['label'], found['current_effort']), (name, 'ultra'))
+        # A Codex before 0.177.3 does not take the typed form, so apply refuses Max and Ultra there and the list leaves them out.
+        entry = {'id': '%1', 'agent': 'codex', 'agent_version': '0.172.0'}
+        with mock.patch.object(codex_level, 'models', return_value=rows), \
+                mock.patch.object(codex_models, 'installed_version', return_value='0.172.0'):
+            found = model_picker.listed_options(entry, 'gpt-6-sol', 'ultra')
+            self.assertEqual([row['efforts'] for row in found['models']], [levels[:3], levels[:3]])
 
     def test_without_the_catalog_the_list_is_refused_but_still_a_picker(self):
         for name in ('0.180.0_w120_12models_row11', '0.180.0_w40_12models_row11', '0.177.3_w120_20models_row17'):

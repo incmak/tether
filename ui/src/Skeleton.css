@@ -31,6 +31,9 @@
 /* Chat history: a question on the right, an answer as lines of text on the left. */
 .sk-chat .sk-ask { display: block; width: 46%; min-width: 140px; height: 46px; margin: 16px 0 28px auto; border-radius: 18px 18px 5px 18px; }
 .sk-chat .sk-answer { display: grid; gap: 0; margin: 24px 0 32px; font-size: var(--chat-text); line-height: 1.6; }
+/* Older messages: these rows stand above the first message until it is the chat's first one, so they never fade in. */
+.older-rows .skeleton { animation: none; }
+.older-failed { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 12px; min-height: 64px; margin-bottom: 22px; font-size: 13px; color: var(--muted); }
 
 @media (prefers-reduced-motion: reduce) {
   .bone::after { display: none; }

@@ -1,0 +1,40 @@
+[2m╭─────────────────────────────────────────────────╮[0m
+[2m│ [0;1m[38;5;75m✨ Update available![0m [1m0.177.3 -> 0.180.0[0;2m         │[0m
+[2m│ [0mRun [38;5;75mnpm install -g @openai/codex[39m to update.[2m     │[0m
+[2m│                                                 │[0m
+[2m│ [0mSee full release notes:[2m                         │[0m
+[2m│ [0;4m[38;5;75m]8;;https://github.com/openai/codex/releases/latest\https://github.com/openai/codex/releases/latest[0;2m]8;;\ │[0m
+[2m╰─────────────────────────────────────────────────╯[0m
+
+
+  [38;5;75m>_ [1m[39mOpenAI Codex[0;2m (v0.177.3)[0m
+     [2m~/work/sample/server[0m
+
+[38;5;255m[48;5;238m
+[1;2m› [0m[38;5;255m[48;5;238mReply with the single word ready. Do nothing else.
+
+[39m[49m
+[2m• [0mready
+
+  Needs you: no
+
+[2m  Worked for 7s • 12:05
+[0m
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[1m[38;5;9m![0m xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  aaaaaa
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;223mGPT-6.2-Sol medium[39m · [38;5;151m~/work/sample/server[39m · [38;5;111mNo changes[39m · [38;5;183mApprove for me[39m · [38;5;216mContext 3% used[39m · [38;5;175mweekly 90% left[39m
+                                                                                 [38;5;9mShell mode[39m · ⚠ [38;5;179m3 warnings[39m · [1mf2[0m to view

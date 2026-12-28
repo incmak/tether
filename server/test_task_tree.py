@@ -1,5 +1,6 @@
 """Task tree rules and HTTP integration with a fake tmux and controlled clocks."""
 import unittest_isolated  # noqa: F401
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import io
 import json
@@ -516,6 +517,43 @@ class Routes(unittest.TestCase):
         self.assertEqual(result['closed_without_undo'], ['Tab 3'])
         self.assertEqual(result['undo'], step['id'])
         self.assertEqual([item['tab']['pane'] for item in step['actions'][0]['closed']], ['%2', '%1'])
+
+    def test_close_stays_provisional_until_a_tab_with_undo_closed(self):
+        self.worker['agent'] = 'antigravity'  # It closes first and has no Undo.
+        self.entries = self.entries[:2]
+        checkpoint = undo_store.checkpoint
+        for outcome, status, after in (('closed', 200, [None]), ('refused', 409, []), ('unknown', 503, ['unknown'])):
+            with self.subTest(outcome=outcome):
+                self.entries[0] = self.root
+                self.run = FakeTmux(self.entries)
+                self.run.set_record('%2', owner(self.root, kind='helper'))
+                server_id, saved = '10:20', []
+
+                def on_kill(pane):
+                    nonlocal server_id
+                    if pane == '%2' and outcome == 'refused':
+                        self.entries[0] = dict(self.root, pane_pid=123, pane_start='new')
+                    if pane == '%1' and outcome == 'unknown':
+                        server_id = '11:21'
+                        raise auto_resume.ServerChanged('The tmux server stopped.', may_have_run=True)
+
+                def statuses():
+                    return [entry.get('close_checkpoint') for entry in undo_store.entries()]
+
+                def save(*args, **kwargs):
+                    result = checkpoint(*args, **kwargs)
+                    saved.append(statuses())
+                    return result
+
+                self.run.on_kill = on_kill
+                with (patch.object(undo_store, '_ENABLED', True),
+                      patch.object(undo_store, '_path', return_value=self.folder / f'{outcome}.json'),
+                      patch.object(auto_resume, 'server_id', side_effect=lambda **_: ('up', server_id)),
+                      patch.object(undo_store, 'checkpoint', side_effect=save)):
+                    result = self.request('close', self.close_request(also=['%2']))
+                    self.assertEqual(statuses(), after)
+                self.assertEqual(result[0], status, result[1])
+                self.assertEqual(saved[:2], [[], ['staged']])  # before %2 closes, then before %1 closes
 
     def test_close_without_undo_keeps_unselected_child(self):
         self.review['agent'] = 'antigravity'
@@ -1054,6 +1092,23 @@ class DoneRuleTests(unittest.TestCase):
             task_tree.annotate_done([row], {'%1': root}, {})
         self.assertTrue(row['done'])
         self.assertNotIn('done_by', row)
+
+    def test_marks_read_in_parallel_stay_with_their_own_tabs(self):
+        entries = {f'%{n}': chat(n) for n in range(1, 13)}
+        run = FakeTmux(list(entries.values()))
+        for pane, entry in entries.items():
+            run.rows[pane].update({'@tether_done': entry['thread'], '@tether_done_at': '100'})
+        rows = [{'id': pane, 'state': 'Idle'} for pane in entries]
+
+        def prompt_at(entry):
+            number = int(entry['id'][1:])
+            time.sleep((13 - number) / 500)  # the last tab answers first
+            if number % 3 == 0:
+                raise injected_prompts.ReceiptsUnreadable('unreadable')
+            return 200 if number % 3 == 1 else 50
+        with patch.object(task_tree, 'done_items', return_value=set()), ThreadPoolExecutor(6) as pool:
+            task_tree.annotate_done(rows, entries, helper_tabs.read_panes(run), prompt_at, each=pool.map)
+        self.assertEqual([row['id'] for row in rows if row.get('done_mark')], ['%2', '%5', '%8', '%11'])
 
     def test_a_later_user_prompt_invalidates_agent_and_user_done_marks(self):
         with tempfile.TemporaryDirectory() as folder:

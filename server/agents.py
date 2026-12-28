@@ -144,15 +144,16 @@ _title_config = {}
 
 def codex_title_items():
     """The items of Codex's terminal title (tui.terminal_title in config.toml), or None for the default."""
+    global _title_config
     path = paths.CODEX / 'config.toml'
     try:
-        stamp = path.stat().st_mtime_ns
-        if _title_config.get('stamp') != stamp:
+        stamp, cached = path.stat().st_mtime_ns, _title_config
+        if cached.get('stamp') != stamp:
             import tomllib
             tui = tomllib.loads(path.read_text()).get('tui')
             items = tui.get('terminal_title') if isinstance(tui, dict) else None
-            _title_config.update(stamp=stamp, items=items if isinstance(items, list) else None)
-        return _title_config['items']
+            cached = _title_config = {'stamp': stamp, 'items': items if isinstance(items, list) else None}
+        return cached['items']
     except (OSError, ValueError):
         return None
 
@@ -301,7 +302,13 @@ def daemon_threads(connection, processes, strict=False):
             return None  # an unreadable daemon says nothing: no filter rather than a wrong one
         if loaded is None:
             loaded = set()
-        rollouts = [target for target in targets if Path(target).name.startswith('rollout-') and target.endswith('.jsonl')]
+        rollouts = []
+        for target in targets:
+            if Path(target).name.startswith('rollout-') and target.endswith('.jsonl'):
+                if row := _named_thread(connection, target):
+                    loaded.add(row[0])
+                else:
+                    rollouts.append(target)
         for index in range(0, len(rollouts), 500):
             batch = rollouts[index:index + 500]
             loaded.update(row[0] for row in connection.execute(
@@ -314,6 +321,7 @@ class _CodexConnection(sqlite3.Connection):
 
 
 _ROLLOUT_FILTER = "archived=0 AND source IN ('cli','vscode')"
+_ROLLOUT_ID = re.compile(r'-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$')
 _rollout_cache = (None, {})
 _rollout_lock = threading.Lock()
 
@@ -353,6 +361,14 @@ def _cached_rollouts(connection):
         return rows
 
 
+def _named_thread(connection, target):
+    """(id, rollout_path, listed) of the thread whose rollout this is, or None. Codex ends the file name with the thread id.
+    No index covers rollout_path: a search by path reads the whole table, which took 1.5 s from a busy disk (B1938)."""
+    named = _ROLLOUT_ID.search(target)
+    return named and connection.execute(
+        f'SELECT id,rollout_path,{_ROLLOUT_FILTER} FROM threads WHERE id=? AND rollout_path=?', (named[1], target)).fetchone()
+
+
 def open_rollout(connection, pid, *, strict=False):
     """The interactive thread whose rollout this process holds open. In-process Codex holds it; a client of the shared
     app-server daemon holds none, and several open rollouts say nothing."""
@@ -363,14 +379,20 @@ def open_rollout(connection, pid, *, strict=False):
         if strict:
             raise
         return None
-    if not targets:
-        return None
-    rows = _cached_rollouts(connection)
-    if rows is None:
-        candidates = {tuple(row) for target in targets if (row := connection.execute(
-            'SELECT id,rollout_path FROM threads WHERE rollout_path=? AND ' + _ROLLOUT_FILTER, (target,)).fetchone())}
-    else:
-        candidates = {rows[target] for target in targets if target in rows}
+    candidates, unnamed = set(), []
+    for target in targets:
+        if row := _named_thread(connection, target):
+            if row[2]:
+                candidates.add(tuple(row[:2]))
+        else:
+            unnamed.append(target)
+    if unnamed:
+        rows = _cached_rollouts(connection)
+        if rows is None:
+            candidates.update(tuple(row) for target in unnamed if (row := connection.execute(
+                'SELECT id,rollout_path FROM threads WHERE rollout_path=? AND ' + _ROLLOUT_FILTER, (target,)).fetchone()))
+        else:
+            candidates.update(rows[target] for target in unnamed if target in rows)
     return candidates.pop() if len(candidates) == 1 else None
 
 
@@ -578,7 +600,10 @@ def bind_codex(connection, entries, run, processes=None, strict=False, *, pane_i
     app-server daemon (0.169), so neither holds a rollout and the folder and time cannot tell them apart. A guess or a
     tie never takes a thread that another pane is bound to; panes that share a guess or a tie all wait (pending) and
     keep the threads as candidates, so Resume does not open one a second time."""
-    codex = sorted((e for e in entries if e['agent'] == 'codex' and 'owner_pid' in e), key=start_key)
+    # A direct tab (codex_acp.py) knows its own thread, and no other pane may take it.
+    direct = {e['thread'] for e in entries if e['agent'] == 'codex' and e.get('agent_channel') == agy_acp.CHANNEL and e.get('thread')}
+    codex = sorted((e for e in entries if e['agent'] == 'codex' and 'owner_pid' in e
+                    and e.get('agent_channel') != agy_acp.CHANNEL), key=start_key)
     if not codex:
         return
     titles = loaded = None
@@ -610,13 +635,13 @@ def bind_codex(connection, entries, run, processes=None, strict=False, *, pane_i
     bound = {}
     for entry in sorted(codex, key=lambda e: (STRENGTH.get(claims[e['id']]['kind'], 9), start_key(e))):
         claim = claims[entry['id']]
-        if claim['kind'] in BOUND and claim['rows'][0][0] not in bound.values():
+        if claim['kind'] in BOUND and claim['rows'][0][0] not in direct | set(bound.values()):
             bound[entry['id']] = claim['rows'][0][0]
 
     def others(pane):
         # Only a pane's own word (an open rollout or its title) rules a thread out for another pane: a startup argument
         # goes stale after /clear while another pane may `/resume` that thread.
-        return {thread for owner, thread in bound.items() if owner != pane and claims[owner]['kind'] in ('open', 'title')}
+        return direct | {thread for owner, thread in bound.items() if owner != pane and claims[owner]['kind'] in ('open', 'title')}
     changed = True
     while changed:  # a promoted tie binds a thread that other ties and guesses must then give up
         changed = False
@@ -645,7 +670,7 @@ def bind_codex(connection, entries, run, processes=None, strict=False, *, pane_i
                    'folders': claims[entry['id']]['folders']}
                   for entry in codex]
     strong = {thread for owner, thread in bound.items() if claims[owner]['kind'] in ('open', 'title')}
-    match_unresolved_codex(connection, unresolved, taken=strong, loaded=loaded)
+    match_unresolved_codex(connection, unresolved, taken=strong | direct, loaded=loaded)
     for item in unresolved:
         if claims[item['id']]['kind'] == 'none' and 'thread' in item:
             claims[item['id']].update(kind='guess', rows=item['candidates'], cwd=item['thread_cwd'])
@@ -801,16 +826,25 @@ def codex_recheck(entry, run):
     one pane's evidence can rule out another pane's thread. None when the pane no longer runs that Codex process."""
     processes = procinfo.table(run)
     result = run([paths.TMUX, 'list-panes', '-a', '-f', '#{==:#{pane_dead},0}', '-F',
-                  '#{pane_id}\t#{pane_pid}\t#{session_name}\t#{@zoom_for}\t#{pane_current_path}'],
+                  '#{pane_id}\t#{pane_pid}\t#{session_name}\t#{@zoom_for}\t#{pane_current_path}\t#{@agent_channel}'],
                  capture_output=True, text=True, timeout=5, check=True)
     claude = claude_registries(processes)
     entries = []
     for line in result.stdout.splitlines():
-        pane, pid, session, zoom, cwd = (line.split('\t', 4) + [''] * 4)[:5]
+        pane, pid, session, zoom, rest = (line.split('\t', 4) + [''] * 4)[:5]
+        cwd, _, channel = rest.rpartition('\t') if '\t' in rest else (rest, '', '')  # a folder name can hold a tab
         if not pid.isdigit() or zoom or session == SIDE_SHELLS:  # the panes that discover() skips
             continue
         pane_pid = int(pid)
         tree = descendants(pane_pid, processes)
+        host_pid = agy_acp.find_host_in_tree(pane_pid, processes, tree)[0]
+        if host_pid is not None and (channel == agy_acp.CHANNEL or host_pid in agy_acp.ready_pids_in_tree(pane, tree)):
+            direct = agy_acp.host_agent(host_pid)
+            if direct == 'codex':  # it knows its own thread, so bind_codex keeps that thread from every other pane
+                entries.append({'id': pane, 'agent': 'codex', 'agent_channel': agy_acp.CHANNEL, 'cwd': cwd,
+                                'thread': agy_acp.discover_pane(pane, allowed_pids=tree, agent='codex').get('thread')})
+            if direct in agy_acp.ADAPTED:
+                continue  # as in discover(): an agent that one of its commands runs is not this tab's agent
         owner, agent = _pane_agent(pane_pid, processes, tree, _pane_registries(claude, pane, tree))
         if agent == 'codex':
             try:
@@ -824,7 +858,7 @@ def codex_recheck(entry, run):
     finally:
         connection.close()
     fresh = next((e for e in entries if e['id'] == entry['id']), None)
-    return fresh if fresh and (fresh['owner_pid'], fresh['process_start']) == (entry['owner_pid'], entry['process_start']) else None
+    return fresh if fresh and (fresh.get('owner_pid'), fresh.get('process_start')) == (entry['owner_pid'], entry['process_start']) else None
 
 
 def running_agent(pane, run):
@@ -955,9 +989,9 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 acp_host_pid is not None
                 and (agent_channel == agy_acp.CHANNEL or acp_host_pid in acp_ready_pids)
             )
-            direct_claude = is_acp_pane and agy_acp.host_agent(acp_host_pid) == 'claude'
-            if direct_claude:
-                owner, agent = None, None  # a `claude` that one of its commands runs is not this tab's agent
+            direct = agy_acp.host_agent(acp_host_pid) if is_acp_pane else None
+            if direct in agy_acp.ADAPTED:
+                owner, agent = None, None  # an agent that one of its commands runs is not this tab's agent
             if agent in ('claude', 'codex'):
                 try:
                     started = process_start(owner)
@@ -1017,7 +1051,19 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 entry['codex_profile'] = codex_provider.pane_profile(owner)  # 'foundry' for `codex -p foundry`; None = the plan
                 # bind_codex (below) chooses the conversation once every pane is known: one pane's evidence can rule out another's guess.
                 entry.update(agent='codex', writable=True, cwd=cwd, owner_pid=owner, process_start=started)
-            elif direct_claude:
+            elif direct == 'codex':
+                entry.update(agent='codex', owner_pid=acp_agy_pid or acp_host_pid, codex_profile=None)
+                try:
+                    entry['process_start'] = process_start(entry['owner_pid'])
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+                entry.update(agy_acp.discover_pane(pane, allowed_pids=tree, agent='codex'))
+                if entry.get('thread'):
+                    # Codex writes the rollout with the first message. Until then the chat is empty.
+                    row = connection.execute('SELECT rollout_path FROM threads WHERE id = ?', (entry['thread'],)).fetchone()
+                    entry.update(codex_binding='open', transcript=row[0] if row and row[0] else str(
+                        HOME / '.codex/sessions/pending' / (entry['thread'] + '.jsonl')))
+            elif direct == 'claude':
                 entry.update(agent='claude', owner_pid=acp_agy_pid or acp_host_pid)
                 try:
                     entry['process_start'] = process_start(entry['owner_pid'])
@@ -1090,7 +1136,7 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                         and entry['pane_named_at'] == (int(named_at) if named_at.isdigit() else 0)):
                     entry.update(agent_name=name, pane_name='')
     for entry in entries:
-        if entry['agent'] == 'codex' and not entry.get('pending_conversation') and names.get(entry['thread']):
+        if entry['agent'] == 'codex' and not entry.get('pending_conversation') and names.get(entry.get('thread')):
             entry['agent_name'], entry['agent_named_at'] = names[entry['thread']]
     for entry in entries:
         # The newest name wins: a /rename in the agent replaces an older Tether name, and a later Tether name replaces it again.
@@ -1121,13 +1167,15 @@ def iso_ms(text):
 def codex_names():
     """Codex thread names (/rename, or the name Codex gives a thread), from ~/.codex/session_index.jsonl. The last line for a thread wins.
     Re-read only when the file changes."""
+    global _codex_names
     index = paths.CODEX / 'session_index.jsonl'
     try:
         info = index.stat()
     except OSError:
         return {}
     key = (info.st_mtime_ns, info.st_size)
-    if _codex_names['key'] != key:
+    cached = _codex_names
+    if cached['key'] != key:
         names = {}
         try:
             with index.open(encoding='utf-8', errors='replace') as lines:
@@ -1140,8 +1188,8 @@ def codex_names():
                         names[record['id']] = (' '.join(record['thread_name'].split()), iso_ms(record.get('updated_at')))
         except OSError:
             return {}
-        _codex_names.update(key=key, names=names)
-    return _codex_names['names']
+        cached = _codex_names = {'key': key, 'names': names}
+    return cached['names']
 
 
 def usage(context=None, rates=None, reported=None, *, period_only=False):
@@ -1653,6 +1701,6 @@ def claude_snapshot(entry, clean):
                     'limit': context.get('context_window_size')}, rates, metrics.get('reported_at'), period_only=True)
     report.update(allowance_inherited=False, allowance_reported_at=allowance.get('reported_at'), allowance_source='account',
                   model=(metrics.get('model') or {}).get('display_name') or (metrics.get('model') or {}).get('id') or '')
-    return {'messages': merge_quota_notices(dict(entry, agent='claude'), messages), 'dropped': state['dropped'],
+    return {'messages': merge_quota_notices(dict(entry, agent='claude'), messages), 'dropped': state['dropped'], 'archive': state.get('archive'),
             'busy': entry.get('busy', False), 'usage': report, 'plan': state.get('plan'), 'ask': state.get('ask'), 'claude_name': state.get('name'),
             'scheduled': {key: dict(value) for key, value in state.get('scheduled', {}).items()}, 'queued': queued}

@@ -1,17 +1,22 @@
 import { uploadImageParts } from './uploadPaths'
 
 export interface QueueEntry {
-  id?: number
+  id?: number | string
   text: string
   time: string | null
   kind?: 'steer' | 'rejected' | 'queued'
   partial?: boolean
   // Codex, partial entries only: the start that a local send must have. It ends at the first clipped token.
   prefix?: string
+  // Direct tabs (B1930): the host will not send a held entry. unsure: a restart hid whether the agent got it.
+  held?: boolean
+  unsure?: boolean
 }
 
 const squash = (text: string) => text.replace(/\s+/g, ' ').trim()
-// Claude stores "!ls" as "! ls". Compare with the "!" marks joined, as Chat.tsx does.
+// Claude stores a shell command "!ls" as "! ls", and "!! ls" as "! ! ls". Compare with the "!" marks joined, so a run command leaves the queue.
+// Where /plan opens a sidebar, Claude stores "/plan TEXT" as "Plan: TEXT" (2.1.358, B1558).
+export const sameCommand = (text: string) => text.replace(/^(?:!\s*)+/, '!').replace(/^\/plan\s+(?=\S)/, 'Plan: ')
 // Claude stores a message of only uploaded pictures as "[Image #4] [Image #5]". Compare the number of pictures (B1629).
 const PICTURE_LABELS = /^\[Image #\d+\](?: \[Image #\d+\])*$/
 function normal(text: string) {
@@ -19,7 +24,7 @@ function normal(text: string) {
   if (PICTURE_LABELS.test(line)) return line.replace(/#\d+/g, '#')
   const { paths, rest } = uploadImageParts(line)
   if (paths.length && !rest) return paths.map(() => '[Image #]').join(' ')
-  return line.replace(/^(?:!\s*)+/, '!')
+  return sameCommand(line)
 }
 
 // Claude queues the shell command "!ls" as "ls", and "!! ls" as "! ls": without its first "!" (2.1.358, B1627).
@@ -31,7 +36,7 @@ const shellQueued = (text: string) => /^!\s*(\S.*)$/.exec(squash(text))?.[1]
  *  B638: Codex cuts long entries (a "…" row, a clipped URL) and marks them partial. Only those match by prefix: the
  *  server's prefix, which ends at the first clipped token, as words can follow a clipped URL.
  *  B1627: a local shell command takes only Claude's entry without its first "!", after every exact match: the entry "! ls"
- *  is "!! ls", not "!ls". Only Codex sets kind, and it keeps the "!".
+ *  is "!! ls", not "!ls". Only Codex and direct tabs set kind, and they keep the "!".
  *  The entries left came from other senders: Friday, another device or the terminal. */
 export function matchQueued<T extends QueueEntry>(entries: T[], local: { text: string }[]): { foreign: T[]; matches: (T | undefined)[] } {
   const texts = entries.map(entry => normal(entry.text))

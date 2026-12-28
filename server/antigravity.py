@@ -1441,6 +1441,20 @@ def full_reply(record, transcript):
     return dict(record, content=(head + notice + tail).rstrip(), reply_cut=True)
 
 
+def full_prompt(record, transcript):
+    """The record with its whole prompt (B1652), or the same record when that text cannot be read. For display only:
+    native_input_key compares the cut text."""
+    content, fields = record.get('content'), record.get('truncated_fields')
+    if (record.get('type') != 'USER_INPUT' or not isinstance(content, str)
+            or not isinstance(fields, list) or 'content' not in fields):
+        return record
+    try:
+        return dict(record, content=_full_content(str(full_log(transcript)), record.get('step_index'), 'USER_INPUT',
+                                                  record.get('created_at'), content))
+    except (LookupError, TypeError):  # TypeError: a malformed step or time that cannot be a cache key
+        return record
+
+
 def native_input_key(record, read_full):
     content = record.get('content')
     truncated = record.get('truncated_fields', [])
@@ -1583,7 +1597,7 @@ def snapshot(entry, clean, read_records, normalize_usage):
                         if parsed is not None:
                             latest_steps = parsed
                             steps_stale = False
-            message = transcript_message(full_reply(record, entry['transcript']), index, clean)
+            message = transcript_message(full_prompt(full_reply(record, entry['transcript']), entry['transcript']), index, clean)
             if message:
                 message['id'] = identifier
                 if numbered and kind == 'USER_INPUT' and (key := native_input_key(record, read_full)):

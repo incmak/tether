@@ -28,7 +28,8 @@ def handles(path):
 
 
 def get(handler, env, lock=None):
-    """?brief=1: no checks (the Undo buttons only need what comes next; History asks for the reasons)."""
+    """?brief=1: no checks and no wait for lock (the Undo buttons only need what comes next; History asks for the
+    reasons)."""
     brief = 'brief=1' in handler.path.split('?', 1)[1:2][0].split('&') if '?' in handler.path else False
     try:
         handler.respond(200, undo.history(env, check=not brief, close_lock=lock))

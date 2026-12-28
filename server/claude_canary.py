@@ -1206,7 +1206,8 @@ class Trial:
         return listing
 
     def start(self):
-        listing = self.launch(('--model', 'haiku'))
+        # Start at the widest checked width: tmux gives a detached session 80 columns (B1752).
+        listing = self.launch(('--model', 'haiku'), size=('-x', str(max(WIDTHS)), '-y', '40'))
 
         def claude():
             chat = self.chat(starting=True)
@@ -1566,6 +1567,9 @@ class Trial:
                 if exc.code == 400 and exc.error != TRANSPORT_ERROR:
                     detail = _short(self.redact(exc.error)) or str(exc)
                     return self.refuse_ask(row, key, width, card, f'ask-answer refused: {detail}')
+                if exc.code >= 500 and exc.error:
+                    # Name the server's reason: the access log shows only the status (B1752).
+                    raise CanaryError(f'{exc}: {_short(self.redact(exc.error))}') from None
                 raise
             if not isinstance(reply, dict) or reply.get('status') != 'submitted':
                 raise CanaryError('ask-answer did not submit the answer')

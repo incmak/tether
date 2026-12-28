@@ -153,7 +153,9 @@ class Broker:
             self.access.disconnect(conn)
 
     def stop(self):
-        for conn in list(self.connections.values()):
+        with self.lock:
+            connections = list(self.connections.values())
+        for conn in connections:
             conn.close()
         if self.access:
             self.access.stop()
@@ -386,8 +388,10 @@ class Connection:
     def call(self, method, params=None, session=None, timeout=15, panel=False):
         params = params or {}
         if method == 'Browser.getVersion':
-            conn = self.owner.broker.connected()
-            chrome = self.owner.broker.devices.get(conn.ident, {}).get('chrome', '') if conn else ''
+            broker = self.owner.broker
+            with broker.lock:
+                conn = broker.connected()
+                chrome = broker.devices.get(conn.ident, {}).get('chrome', '') if conn else ''
             product = re.search(r'(?:Chrome|Chromium)/[0-9.]+', chrome)
             return {'protocolVersion': '1.3', 'product': product[0] if product else 'Chrome/118.0.0.0', 'revision': '',
                     'userAgent': chrome or 'Chrome/118.0.0.0', 'jsVersion': ''}
@@ -396,7 +400,8 @@ class Connection:
         if method == 'Target.attachToTarget':
             self.owner.tab(params.get('targetId'))
             ident = secrets.token_urlsafe(12)
-            self.sessions[ident] = params['targetId']
+            with self.lock:
+                self.sessions[ident] = params['targetId']
             return {'sessionId': ident}
         if method == 'Target.detachFromTarget':
             self.detach(params.get('sessionId'))
@@ -627,7 +632,8 @@ class MacAccess(signed.Access):
                     raise browser.BrowserError('That Chrome request has ended.')
                 self._check_hold(slot)
                 self.browser.tabs[target] = self.browser.by_session[session] = tab
-                self.browser.conn.sessions[session] = target
+                with self.browser.conn.lock:
+                    self.browser.conn.sessions[session] = target
                 self.browser.native_targets[reply['tab']] = target
                 self.browser.order.append(target)
                 self.grants[ident] = grant

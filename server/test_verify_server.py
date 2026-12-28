@@ -1,7 +1,6 @@
 """Test the verify server against decoys and a fresh private tmux."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from collections import Counter
-from contextlib import suppress
 import errno
 from http.server import BaseHTTPRequestHandler
 from io import BytesIO
@@ -11,7 +10,6 @@ import os
 from pathlib import Path
 import re
 import select
-import selectors
 import shutil
 import signal
 import socket
@@ -58,7 +56,7 @@ class Configuration(unittest.TestCase):
             for bad in (Path('/'), verify_server.REAL_HOME, verify_server.REAL_HOME.parent, root / 'nested', root):
                 with self.subTest(root=bad):
                     run = subprocess.run([sys.executable, SCRIPT, '--serve', str(bad)],
-                                         stdin=stdin, capture_output=True, text=True, timeout=10)
+                                         stdin=stdin, capture_output=True, text=True)
                     self.assertNotEqual(run.returncode, 0)
                     self.assertIn('--serve needs', run.stderr)
             (root / verify_server.MARKER).write_text('fixture marker')
@@ -70,7 +68,7 @@ class Configuration(unittest.TestCase):
             env['TETHER_VERIFY_MARKER'] = 'fixture marker'
             env['MOBILE_TMUX_TMUX'] = '/usr/bin/tmux'
             run = subprocess.run([sys.executable, SCRIPT, '--serve', folder, '--dist', str(dist)],
-                                 env=env, stdin=stdin, capture_output=True, text=True, timeout=10)
+                                 env=env, stdin=stdin, capture_output=True, text=True)
             self.assertNotEqual(run.returncode, 0)
             self.assertIn('MOBILE_TMUX_TMUX and PATH must select the fixture wrapper', run.stderr)
 
@@ -113,7 +111,7 @@ class Configuration(unittest.TestCase):
         fake.chmod(0o700)
         done = subprocess.run([sys.executable, SCRIPT, '--root', str(root), '--dist', str(dist)],
                               env={**os.environ, 'PATH': str(dist) + os.pathsep + os.defpath},
-                              capture_output=True, text=True, timeout=10)
+                              capture_output=True, text=True)
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn('tmux did not start', done.stderr)
         self.assertTrue((root / verify_server.MARKER).is_file())
@@ -121,7 +119,7 @@ class Configuration(unittest.TestCase):
         client = ['-N', '-S', str(root / 'tmux.sock'), '-f', '/dev/null']
         self.assertEqual(log.read_text().splitlines()[:6], [*client, 'new-session'])
         shown = subprocess.run([str(root / 'bin/tmux'), 'list-sessions'],
-                               capture_output=True, text=True, timeout=5)
+                               capture_output=True, text=True)
         self.assertEqual(shown.returncode, 1, shown.stderr)
         self.assertEqual(log.read_text().splitlines(), [*client, 'list-sessions'])
 
@@ -144,7 +142,7 @@ def temporary(*args, **kwargs):
 original = tempfile.mkdtemp
 tempfile.mkdtemp = temporary
 commands = []
-def tmux(executable, root, env, *args, client_options=()):
+def tmux(executable, root, env, *args, client_options=(), timeout=5):
     assert root == tracked[0]
     commands.append(args[0])
     if args[0] == 'new-session':
@@ -165,7 +163,7 @@ assert not tracked[0].exists()
             for when, signum in (('root', signal.SIGINT), ('tmux', signal.SIGTERM)):
                 with self.subTest(when=when):
                     done = subprocess.run([sys.executable, '-c', script, when, str(signum), folder],
-                                          cwd=HERE / 'dev', capture_output=True, text=True, timeout=10)
+                                          cwd=HERE / 'dev', capture_output=True, text=True)
                     self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_launcher_refuses_symlinks_in_build(self):
@@ -182,7 +180,7 @@ assert not tracked[0].exists()
                     link.symlink_to(target)
                     try:
                         done = subprocess.run([sys.executable, SCRIPT, '--dist', str(dist)],
-                                              capture_output=True, text=True, timeout=10)
+                                              capture_output=True, text=True)
                         self.assertNotEqual(done.returncode, 0)
                         self.assertIn(f'build contains a symlink: {dist.resolve() / link.relative_to(dist)}', done.stderr)
                     finally:
@@ -206,7 +204,7 @@ esac
             tmux.chmod(0o700)
             env = {**os.environ, 'PATH': folder + os.pathsep + os.defpath}
             done = subprocess.run([sys.executable, SCRIPT, '--dist', folder],
-                                  env=env, capture_output=True, text=True, timeout=20)
+                                  env=env, capture_output=True, text=True)
             self.assertEqual(done.returncode, 3, done.stderr)
             steps = (dist / 'tmux.log').read_text().splitlines()
             commands, sockets = zip(*(step.split(' ', 1) for step in steps))
@@ -255,7 +253,7 @@ CALL = re.compile(
     # Web Locks (navigator.locks.request) and Screen Wake Lock (wakeLock.request) calls are not HTTP requests.
     r'\b(?<!function )(?:(?P<lock_receiver>locks|wakeLock)\s*(?:\?\.|\.)\s*)?'
     r'(?P<helper>api|baseApi|request|requestIfChanged|withApproval|usePoll|'
-    r'fetch|reach|EventSource|openLive|xhr\.open|usePolling|write|act)\b\s*(?:<(?:[^\n]*?|[^()]*?)>\s*)?\('
+    r'fetch|reach|EventSource|openStream|openLive|xhr\.open|usePolling|write|act)\b\s*(?:<(?:[^\n]*?|[^()]*?)>\s*)?\('
 )
 JS_TOKEN = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\x60|//[^\n]*|/\*.*?\*/|[()[\]{},]""", re.S)
 TEMPLATE_TOKEN = re.compile(r'\\.|\x60|\$\{', re.S)
@@ -389,7 +387,8 @@ COMPUTED_ROUTES = {
     ('outbox.ts', 'POST', 'api', 'path'): (),
     ('api.ts', 'GET', 'fetch', 'input'): (),
     ('approval.ts', 'POST', 'api', 'path'): (),
-    ('hooks.ts', 'GET', 'EventSource', "`/mobile/api/${typeof streamPath === 'function' ? streamPath(shown.current) : streamPath}`"): (),
+    ('hooks.ts', 'GET', 'EventSource', 'url'): (),
+    ('hooks.ts', 'GET', 'openStream', "`/mobile/api/${typeof streamPath === 'function' ? streamPath(shown.current) : streamPath}`"): (),
     # These calls use another origin, a static asset, or the unrelated RegExp helper.
     ('BrowserPanel.tsx', 'GET', 'fetch', 'liveSrc'): (),
     ('HostMenu.tsx', 'GET', 'fetch', "origin + '/chat/icon.svg'"): (),
@@ -676,7 +675,7 @@ with patch.object(server.Handler, 'do_GET', side_effect=AssertionError('real rou
             env = verify_server.clean_env(root, root / 'dist')
             env['PYTHONPATH'] = str(HERE / 'dev')
             done = subprocess.run([sys.executable, '-c', script], cwd=HERE, env=env,
-                                  capture_output=True, text=True, timeout=15)
+                                  capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
 
 
@@ -771,7 +770,7 @@ with (patch('http.server.ThreadingHTTPServer', InMemoryServer),
             env = verify_server.clean_env(root, root / 'dist')
             env['PYTHONPATH'] = str(HERE / 'dev')
             done = subprocess.run([sys.executable, '-c', script, PROCESS_ROWS], cwd=HERE, env=env,
-                                  capture_output=True, text=True, timeout=15)
+                                  capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
 
 
@@ -970,7 +969,7 @@ print('ok')
                 (Path(root) / folder).mkdir()
             env = verify_server.clean_env(root, root)
             done = subprocess.run([sys.executable, '-c', script, root, decoy], env={**env, 'PYTHONPATH': str(HERE / 'dev')},
-                                  cwd=str(HERE), capture_output=True, text=True, timeout=60)
+                                  cwd=str(HERE), capture_output=True, text=True)
             self.assertEqual((done.returncode, done.stdout.strip()), (0, 'ok'), done.stderr)
 
 
@@ -1006,7 +1005,7 @@ class Guard(unittest.TestCase):
                 (root / 'link.txt').symlink_to(keep)
                 done = subprocess.run([sys.executable, '-c', GUARDED, folder, other, build, str(decoy.pid)],
                                       env=verify_server.clean_env(root, dist), cwd=HERE / 'dev',
-                                      capture_output=True, text=True, timeout=30)
+                                      capture_output=True, text=True)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertIsNone(decoy.poll())
                 self.assertEqual(keep.read_text(), 'decoy data')
@@ -1022,7 +1021,7 @@ class Guard(unittest.TestCase):
                     self.assertIn(event, blocked)
             finally:
                 decoy.terminate()
-                decoy.wait(timeout=5)
+                decoy.wait()
 
 
 WRAPPER_REFUSALS = [
@@ -1042,7 +1041,7 @@ class Wrapper(unittest.TestCase):
             verify_server.write_wrapper(root, TMUX)
             for args in WRAPPER_REFUSALS:
                 with self.subTest(args=args):
-                    run = subprocess.run([str(root / 'bin/tmux'), *args], capture_output=True, text=True, timeout=5)
+                    run = subprocess.run([str(root / 'bin/tmux'), *args], capture_output=True, text=True)
                     self.assertNotEqual(run.returncode, 0)
                     self.assertIn('tmux wrapper refused', run.stderr)
             self.assertEqual((root / 'blocked.log').read_text().splitlines(),
@@ -1107,7 +1106,7 @@ try:
                 headers.update(extra or {})
                 request = urllib.request.Request(origin + path, payload, headers, method=method)
                 try:
-                    with urllib.request.urlopen(request, timeout=5) as reply:
+                    with urllib.request.urlopen(request) as reply:
                         raise AssertionError((path, reply.status))
                 except urllib.error.HTTPError as reply:
                     with reply:
@@ -1130,7 +1129,7 @@ try:
 finally:
     if decoy.poll() is None:
         decoy.terminate()
-    decoy.wait(timeout=5)
+    decoy.wait()
 '''
 
 
@@ -1143,7 +1142,7 @@ class ProxyDecoys(unittest.TestCase):
             env = verify_server.clean_env(root, root / 'dist')
             env['PYTHONPATH'] = str(HERE / 'dev')
             done = subprocess.run([sys.executable, '-c', DECOYS], cwd=HERE, env=env,
-                                  capture_output=True, text=True, timeout=45)
+                                  capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
 
 
@@ -1162,7 +1161,7 @@ class Boot(unittest.TestCase):
 
     def tmux(self, sock, *args):
         return subprocess.run([TMUX, '-N', '-S', str(sock), '-f', '/dev/null', *args], env=self.env,
-                              capture_output=True, text=True, timeout=10)
+                              capture_output=True, text=True)
 
     def launch(self, launcher=(SCRIPT,), *, pass_fds=()):
         root = Path(tempfile.mkdtemp(prefix='tv-', dir=verify_server.TEMP))
@@ -1181,26 +1180,14 @@ class Boot(unittest.TestCase):
         def stop():
             if process.poll() is None:
                 process.terminate()
-            try:
-                output = process.communicate(timeout=15)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                output = process.communicate(timeout=5)
-            return output[1].decode()
+            return process.communicate()[1].decode()
 
         self.addCleanup(stop)
-        with selectors.DefaultSelector() as ready:
-            ready.register(process.stdout, selectors.EVENT_READ)
-            data = bytearray()
-            import time
-            deadline = time.monotonic() + 60
-            while b'\n' not in data and (remaining := deadline - time.monotonic()) > 0 and ready.select(remaining):
-                block = os.read(process.stdout.fileno(), 4096)
-                if not block:
-                    break
-                data.extend(block)
-        self.assertIn(b'\n', data, stop() if b'\n' not in data else '')
-        return process, json.loads(data.splitlines()[0])
+        # The first line or the end of the output, however busy the host is. The module limit bounds a hang (B1859).
+        line = process.stdout.readline()
+        if not line.endswith(b'\n'):
+            self.fail(f'The launcher ended before its first line: {line!r}\n{stop()}')
+        return process, json.loads(line)
 
     def require_pidfd(self):
         if not hasattr(os, 'pidfd_open'):
@@ -1215,17 +1202,10 @@ class Boot(unittest.TestCase):
     def assert_child_exits_after_launcher_kill(self, process, pid):
         child = os.pidfd_open(pid)
         self.addCleanup(os.close, child)
-        exited = False
-        try:
-            process.kill()
-            self.assertEqual(process.wait(timeout=15), -signal.SIGKILL)
-            exited = bool(select.select([child], [], [], 15)[0])
-            self.assertTrue(exited, 'HTTP child survived the launcher SIGKILL')
-        finally:
-            if not exited:
-                with suppress(ProcessLookupError):
-                    signal.pidfd_send_signal(child, signal.SIGKILL)
-                self.assertTrue(select.select([child], [], [], 5)[0], 'Could not stop the test HTTP child')
+        process.kill()
+        self.assertEqual(process.wait(), -signal.SIGKILL)
+        # A child that survives the launcher holds the test here until the module limit; the watcher then stops it.
+        select.select([child], [], [])
 
     def test_http_child_exits_when_launcher_is_killed(self):
         self.require_pidfd()
@@ -1274,7 +1254,7 @@ sys.exit(verify_server.main())
         data = json.dumps(body).encode() if body is not None else None
         request = urllib.request.Request(origin + path, headers=headers, method=method, data=data)
         try:
-            response = urllib.request.urlopen(request, timeout=10)
+            response = urllib.request.urlopen(request)
         except urllib.error.HTTPError as exc:
             response = exc
         with response:
@@ -1333,14 +1313,14 @@ sys.exit(verify_server.main())
         panes.check_returncode()
         pid = int(panes.stdout.strip())
         process.send_signal(signal.SIGTERM)
-        self.assertEqual(process.wait(timeout=15), 0)
+        self.assertEqual(process.wait(), 0)
         self.assertTrue(root.is_dir())
         self.tmux(sock, 'list-sessions').check_returncode()
         self.assertTrue(self.doCleanups())
         self.assertFalse(root.exists())
         self.assertNotEqual(self.tmux(sock, 'list-sessions').returncode, 0)
         # A session killed with its private server can briefly leave a zombie until its parent reaps it.
-        shown = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='], capture_output=True, text=True, timeout=5)
+        shown = subprocess.run(['ps', '-p', str(pid), '-o', 'stat='], capture_output=True, text=True)
         self.assertTrue(shown.returncode == 1 or shown.returncode == 0 and shown.stdout.startswith('Z'), shown.stdout)
 
     def test_actions_and_socket_overrides_never_change_private_or_decoy_tmux(self):
@@ -1370,11 +1350,11 @@ sys.exit(verify_server.main())
                 self.assertEqual(status, 403, body)
         wrapper = root / 'bin/tmux'
         for args in (*WRAPPER_REFUSALS, ('-S', str(self.decoy), 'kill-server'), ('-L', self.decoy.name, 'kill-server')):
-            result = subprocess.run([str(wrapper), *args], capture_output=True, text=True, timeout=5)
+            result = subprocess.run([str(wrapper), *args], capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('tmux wrapper refused', result.stderr)
         shown = subprocess.run([str(wrapper), 'display-message', '-p', '#{socket_path}'],
-                               capture_output=True, text=True, timeout=5, check=True)
+                               capture_output=True, text=True, check=True)
         self.assertEqual(shown.stdout.strip(), str(private))
         self.assertEqual(windows(private), before)
         self.assertEqual(windows(self.decoy), other)

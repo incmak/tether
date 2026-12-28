@@ -145,7 +145,8 @@ class AgentNoticeTests(unittest.TestCase):
             entry = {'id': '%1', 'agent': 'claude', 'thread': 'conversation', 'owner_pid': 1, 'writable': True}
             def inspect(item):
                 quota_notices.capture(item, "⎿ You're out of extra usage · resets tomorrow\n")
-            with patch.object(server, 'sessions', return_value=[entry]), patch.object(server, 'live_status', side_effect=inspect), \
+            with patch.dict(server.STATUS_CACHE, clear=True), \
+                    patch.object(server, 'sessions', return_value=[entry]), patch.object(server, 'live_status', side_effect=inspect), \
                     patch.object(server.helper_tabs, 'listing_fields', return_value={}), \
                     patch.object(server.review_links, 'observe'), \
                     own_time(server, sleep=Mock(side_effect=StopIteration)):

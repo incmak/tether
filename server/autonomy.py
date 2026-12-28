@@ -167,7 +167,7 @@ def read_project(pid, *, strict=False):
 
 
 def _write(path, text):
-    codex_level._WRITES[str(path)] = codex_level._WRITES.get(str(path), 0) + 1  # for codex_level.revision (Undo)
+    codex_level.count_write(path)  # for codex_level.revision (Undo)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
     try:
@@ -219,8 +219,9 @@ def advisor_label(choice):
         names = {row['slug']: row['name'] for row in provider['models']}
         if choice['agent'] == 'claude':
             names.update({slug: name for slug, name in model_catalog.CLAUDE_MODELS if slug not in names})
+            # The first row of a family is its newest; the built-in list also keeps older IDs (B1586).
             names.update({family: row['name'] for family in model_catalog.FAMILIES
-                          for row in provider['models'] if row['slug'].startswith(f'claude-{family}-')})
+                          for row in reversed(provider['models']) if row['slug'].startswith(f'claude-{family}-')})
         label = names.get(choice['model'], choice['model'])
     return f'{choice["agent"].title()}, {label}, {choice["effort"]} effort'
 

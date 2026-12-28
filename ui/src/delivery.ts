@@ -2,8 +2,8 @@
 // Quick reply, Backlog, Notes, the action deck, Factory and Live voice use sendMessage or postMessage (B1657, B1659).
 import { ApiError, DELIVERY_UNKNOWN, noResponse, serverNow } from './api'
 import type { Api, ChatData } from './api'
-import { matchQueued } from './queueMatch'
-import { shellCommand } from './shellCommand'
+import { matchQueued, sameCommand } from './queueMatch'
+import { hasShellMode, shellCommand } from './shellCommand'
 import { imagesOnly } from './uploadPaths'
 
 // B1625: the reply to a send was lost, but the message can still arrive. Only a chat read that starts this long after the
@@ -19,8 +19,6 @@ export const CHECKING = 'Checking delivery…'
 
 export const squash = (text: string) => text.replace(/\s+/g, ' ').trim()
 export const slashCommand = (text: string) => /^\/[^\s/]+(?:\s|$)/.test(text.trim())
-// Claude stores a shell command "!ls" as "! ls", and "!! ls" as "! ! ls". Compare with the "!" marks joined, so a run command leaves the queue.
-export const sameCommand = (text: string) => text.replace(/^(?:!\s*)+/, '!')
 // The server puts this note before the first prompt after a `!cd` (shell_log.py).
 export const FOLDER_NOTE = /^\[Working directory changed to .+? Run commands and resolve relative paths there\.\] /
 
@@ -32,7 +30,7 @@ export function arrivals(data: ChatData, item: { text: string; key: string }, si
   const recent = data.messages.filter(message => {
     if (message.role !== 'user' || Date.parse(message.time) < since) return false
     if (images && (message.images ?? 0) > 0) return true
-    const shell = shellCommand(message.text)
+    const shell = hasShellMode(data.agent) ? shellCommand(message.text) : null
     const text = sameCommand(squash(shell ? `!${shell.command}` : message.text.replace(FOLDER_NOTE, '')))
     if (slashCommand(item.key)) return text.includes(key)
     return item.key.length < 80 ? text === key : text.startsWith(key)

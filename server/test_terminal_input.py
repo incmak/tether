@@ -1107,6 +1107,50 @@ class SubmitTimingTests(unittest.TestCase):
         record = {'type': 'user', 'message': {'role': 'user', 'content': 'Where to watch'}}
         self.assertEqual(self.submit_without_a_box_after_enter('Where to watch', record), {'delivered': True})
 
+    def test_plan_command_is_confirmed_from_its_plan_prompt(self):
+        # Claude 2.1.358 with the plan sidebar shows and records "/plan TEXT" as "Plan: TEXT" (B1558).
+        record = lambda text: {'type': 'user', 'message': {'role': 'user', 'content': text}}
+        for message, text in (('/plan fix the login bug', 'Plan: fix the login bug'),
+                              ('/plan   say hi  in\ttwo words.\n\nNo files.  ', 'Plan: say hi  in    two words.\n\nNo files.')):
+            with self.subTest(message=message):
+                self.reset_pane('claude')
+                self.rendered_draft = message.replace('\t', '    ').replace('\n', '\n  ')  # Claude draws a tab as spaces.
+                self.assertEqual(self.submit_without_a_box_after_enter(message, record(text)), {'delivered': True})
+                self.assertEqual(len(self.enters), 1)
+        self.rendered_draft = None
+        for message, text in (('/plan fix the login bug', 'Plan: fix the logout bug'), ('/plan', 'Plan: '),
+                              ('/plans fix it', 'Plan: fix it'), ('fix it', 'Plan: fix it')):
+            with self.subTest(message=message):
+                self.reset_pane('claude')
+                with self.assertRaises(terminal.DeliveryUncertain):
+                    self.submit_without_a_box_after_enter(message, record(text))
+
+    def test_plan_command_is_confirmed_when_its_plan_box_empties(self):
+        # Claude 2.1.358: Enter, "Plan: TEXT" in the box for 0.6 s, an empty box, and the record 11 s later (B1558).
+        for message, redraw, empties, typed, delivered in (
+                ('/plan fix the login bug', 'Plan: fix the login bug', .6, False, True),
+                ('/plan fix the login bug', 'Plan: fix the login bug', 60, False, False),
+                ('/plan fix the login bug', 'Plan: fix the login bug', .6, True, False),
+                ('fix the login bug', 'my own question', .6, False, False)):
+            with self.subTest(message=message, empties=empties, typed=typed):
+                self.reset_pane('claude')
+                self.receipt_log('claude')
+                self.rendered_draft, self.enter_delay = message, empties
+
+                def run(command, **kwargs):
+                    if command[1] == 'send-keys':
+                        self.rendered_draft = redraw
+                    return self.run_tmux(command, **kwargs)
+
+                with patch.object(terminal, '_typed_in_pane', side_effect=lambda *a, **k: typed and bool(self.enters)):
+                    if delivered:
+                        self.assertIsNone(terminal.submit(self.entry, message, run))
+                        self.assertLess(self.clock.now, 2)
+                    else:
+                        with self.assertRaises(terminal.DeliveryUncertain):
+                            terminal.submit(self.entry, message, run)
+                self.assertEqual(len(self.enters), 1)
+
     def test_box_gone_without_a_matching_record_stays_unconfirmed(self):
         for message, record in (('/restart', None), ('/restart', self.command_record('/clear')),
                                 ('/model opus', self.command_record('/model', 'sonnet')),

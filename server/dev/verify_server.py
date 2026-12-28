@@ -47,7 +47,7 @@ OFF = ('Off in the test Tether. To allow it, add the route to ALLOWED in '
 ALLOWED = {
     'GET': {
         # Fixture panes, transcripts, captured screen, reply ratings and tab details.
-        'sessions', 'chat', 'footer', 'screen', 'feedback', 'tab-brief', 'tmux-sessions',
+        'sessions', 'chat', 'older', 'footer', 'screen', 'feedback', 'tab-brief', 'tmux-sessions',
         # Every chat page asks for these. They read the fixture transcript and home.
         # The catalog's `claude -p` probe is refused by the program allowlist; the catalog then lists files only.
         'subagents', 'catalog',
@@ -712,7 +712,7 @@ def use_fixture_processes(pane_pid):
         # On macOS, comm reads the argument record even though it prints just the name.
         name_column = 'ucomm' if procinfo.DARWIN else 'comm'
         snapshot = run(['ps', '-axo', f'pid=,ppid=,{name_column}='],
-                       capture_output=True, text=True, timeout=5, check=True)
+                       capture_output=True, text=True, check=True)
         processes = {}
         for line in snapshot.stdout.splitlines():
             fields = line.split(None, 2)
@@ -735,7 +735,7 @@ def serve(root, dist, outbox=False):
     guard(root, dist)
     wrapper = str(root / 'bin/tmux')
     listed = subprocess.run([wrapper, 'list-panes', '-a', '-F', '#{pane_id}\t#{pane_pid}\t#{session_id}'],
-                            capture_output=True, text=True, timeout=10, check=True)
+                            capture_output=True, text=True, check=True)
     pane, pane_pid, session = listed.stdout.splitlines()[0].split('\t')
     seed(root, pane, int(pane_pid), session)
     use_fixture_processes(int(pane_pid))
@@ -759,9 +759,9 @@ def serve(root, dist, outbox=False):
         http.serve_forever()
 
 
-def tmux_command(tmux, root, env, *args, client_options=()):
+def tmux_command(tmux, root, env, *args, client_options=(), timeout=5):
     return subprocess.run([tmux, *client_options, '-S', str(root / 'tmux.sock'), '-f', '/dev/null', *args],
-                          env=env, capture_output=True, text=True, timeout=5, start_new_session=True)
+                          env=env, capture_output=True, text=True, timeout=timeout, start_new_session=True)
 
 
 def stop_tmux(tmux, root, env):
@@ -870,7 +870,7 @@ def main():
                                '-c', str(root / 'work'), 'exec sleep 86400', ';',
                                'set-option', '-w', 'window-size', 'manual', ';',
                                'set-option', '-w', '@tether_window_size', '1', ';',
-                               'resize-window', '-x', '120', '-y', '40', client_options=client_options)
+                               'resize-window', '-x', '120', '-y', '40', client_options=client_options, timeout=None)
         if started.returncode:
             raise SystemExit('verify_server: tmux did not start: ' + started.stderr.strip())
         if cancelled:
@@ -897,12 +897,9 @@ def main():
                     child.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     child.kill()
-                    child.wait(timeout=2)
+                    child.wait()
             if child is not None:
-                if child.poll() is None:
-                    errors.append('server child did not exit')
-                else:
-                    child.stdin.close()
+                child.stdin.close()
         except (OSError, subprocess.SubprocessError) as exc:
             errors.append(f'could not stop server child: {exc}')
         if tmux_started:

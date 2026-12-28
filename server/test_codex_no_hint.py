@@ -37,7 +37,7 @@ MENTIONS = {
 MENTIONS_0180 = {'mention-emoji-full-60': ('Reply OK @' + 'x' * 45 + '\u26a0\ufe0f', (3, 36), (2, 36))}
 
 COMMANDS = {
-    'command-120': '/status', 'command-60': '/status', 'command-short-120': '/status',
+    'command-120': '/status', 'command-60': '/status', 'command-40': '/status', 'command-short-120': '/status',
     'command-permissions-60': '/permissions', 'command-args-120': '/rename probe name',
     'command-args-60': '/rename probe name', 'command-value-60': '/usage daily', 'command-unknown-60': '/foo bar',
     'command-values-120': '/raw on', 'command-values-60': '/raw on',
@@ -111,7 +111,7 @@ def idle(version, name):
         return load(version, f'fill-empty-{width_of(name)}')
     if name in IDLE_60:
         return load(version, IDLE_60[name])
-    return load(version, 'empty-120' if width_of(name) == 120 else 'wrapped-status-empty-60')
+    return load(version, {120: 'empty-120', 40: 'empty-40'}.get(width_of(name), 'wrapped-status-empty-60'))
 
 
 def plain(screen):
@@ -400,11 +400,56 @@ class CodexNoHintTest(unittest.TestCase):
     def test_a_command_that_opens_a_panel_is_sent(self):
         for version in VERSIONS:
             for name, panel in (('command-120', 'command-panel-120'), ('command-60', 'command-panel-60'),
+                                ('command-40', 'command-panel-40'),
                                 ('command-permissions-60', 'command-permissions-panel-60')):
                 with self.subTest(version=version, name=name):
                     run, send = self.command(version, name, load(version, panel))
                     send()
                     self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_the_compact_status_panel_with_a_usage_link_is_sent(self):
+        run, send = self.command('0.177.3', 'command-40', load('0.177.3', 'command-panel-link-40'))
+        send()
+        self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_a_last_row_that_is_not_the_whole_compact_legend_is_not_a_panel(self):
+        for version in VERSIONS:
+            for name, panel in (('command-40', 'command-panel-40'), ('command-fill-40', 'fill-command-panel-40')):
+                rows = load(version, panel).rstrip().split('\n')
+                at = next(index for index, row in enumerate(plain('\n'.join(rows))) if row.endswith(' all  esc'))
+                legend = rows[at]
+                self.assertRegex(legend, terminal_input._CODEX_PANEL_LEGEND)
+                key = legend[legend.index(' all  ') + len(' all  '):]  # The styled "esc" alone.
+                for label, last in (
+                        ('plain text', '  ←→  ↑/↓/j/k  c all  esc'),
+                        ('only the bold esc', '  ' + key),
+                        ('chat text that ends in a bold esc', '  To stop it, press ' + key),
+                        ('text before the legend', '• ' + legend.lstrip()),
+                        ('text after the legend', legend + ' to stop'),
+                        ('a row cut in esc', legend.replace('esc', 'es')),
+                        ('a row with no copy key', legend.replace(' all  ', '  ')),
+                        ('an unknown key', legend.replace(' all  ', ' all  x more  '))):
+                    with self.subTest(version=version, panel=panel, label=label):
+                        self.assertNotEqual(last, legend)
+                        after = '\n'.join([*rows[:at], last, ''])
+                        width = width_of(name)
+                        empty = load(version, f'fill-empty-{width}') if 'fill' in name else idle(version, name)
+                        run = CommandScreen(empty, width, load(version, name), after)
+                        with self.assertRaises(terminal_input.DeliveryUncertain):
+                            terminal_input.submit(dict(CODEX, agent_version=version), '/status', run)
+                        self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_the_compact_legend_under_the_filled_box_is_not_a_panel(self):
+        for version, name, screen, width in each(['command-fill-40']):
+            with self.subTest(version=version):
+                legend = load(version, 'command-panel-40').rstrip().split('\n')[-1]
+                self.assertRegex(legend, terminal_input._CODEX_PANEL_LEGEND)
+                status = max(index for index, row in enumerate(plain(screen)) if row.startswith('  probe-1 default'))
+                after = '\n'.join([*screen.split('\n')[:status], '\x1b[49m' + legend, ''])
+                run = CommandScreen(load(version, f'fill-empty-{width}'), width, screen, after)
+                with self.assertRaises(terminal_input.DeliveryUncertain):
+                    terminal_input.submit(dict(CODEX, agent_version=version), '/status', run)
+                self.assertEqual(run.keys.count('Enter'), 1, run.keys)
 
     def test_an_unknown_command_gets_one_enter_and_a_clear_error(self):
         for version in VERSIONS:
@@ -705,7 +750,7 @@ class CodexNoHintTest(unittest.TestCase):
 
     def test_a_command_in_the_filled_box_gets_one_enter(self):
         cases = [(name, message, name.replace('args-', 'args-after-')) for name, message in FILLED_COMMANDS.items()]
-        cases += [(f'command-fill-{width}', '/status', f'fill-command-panel-{width}') for width in (120, 60)]
+        cases += [(f'command-fill-{width}', '/status', f'fill-command-panel-{width}') for width in (120, 60, 40)]
         for version in VERSIONS:
             for name, message, after in cases:
                 with self.subTest(version=version, name=name):

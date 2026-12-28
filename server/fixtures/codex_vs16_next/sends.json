@@ -1,0 +1,18 @@
+{
+ "0.177.3": {
+  "width": 120,
+  "height": 40,
+  "emoji_send": 6711,
+  "next_send": 10541,
+  "raw_box": "refused"
+ },
+ "0.180.0": {
+  "width": 120,
+  "height": 40,
+  "emoji_send": 6668,
+  "next_send": 10443,
+  "raw_box": "clean"
+ },
+ "message": "This long line has hearts ❤️ ❤️❤️ in it and then goes on so that it wraps ⚠️ around the row 🏳️‍🌈 two times, maybe even three times ☀️☀️ OK",
+ "note": "Codex output from its start, recorded with script(1) at 120x40 on tmux 3.4. The bytes up to emoji_send show the idle box; up to next_send, the box after the emoji message, which tmux 3.4 draws with a leftover character (B1689). raw_box says how tmux 3.4 shows the box after the replay: with the leftover character (refused), or as drawn (clean, the leftover is in other rows)."
+}

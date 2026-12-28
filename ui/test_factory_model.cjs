@@ -20,6 +20,8 @@ const items = load('src/backlogItems.ts')
 const zone = load('src/zone.ts')
 const sleep = load('src/sleep.ts', { './chatDrafts': load('src/chatDrafts.ts') })
 const m = load('src/factoryModel.ts', { './backlogItems': items, './paneState': paneState, './zone': zone, './sleep': sleep })
+const receipts = load('src/verificationReceipts.ts')
+const card = load('src/VerificationCard.tsx', { './factoryModel': m, './verificationReceipts': receipts, './VerificationCard.css': {} })
 
 test('a date-only deploy line keeps its written day in New York', () => {
   const dateOnly = { day: '2026-11-21', at: Date.parse('2026-11-20T18:30Z') / 1000, timed: false }
@@ -157,6 +159,7 @@ test('Factory proof renders an untimed deploy from an older backend without day'
   const fm = load('src/factoryFloorModel.ts', { './factoryModel': m, './paneState': paneState, './sleep': sleep })
   const { TaskView } = load('src/FactoryViews.tsx', {
     './factoryModel': m, './factoryFloorModel': fm, './paneState': paneState, './sleep': sleep, './zone': zone,
+    './VerificationCard': card, './verificationReceipts': receipts,
     './api': { errorText: () => '' },
   })
   const line = { at: Date.parse('2026-11-20T18:30Z') / 1000, timed: false, text: 'old backend deploy', refs: ['B15'] }
@@ -547,6 +550,7 @@ test('advisors never lead the phase even when their tools are newest', () => {
   const fm = load('src/factoryFloorModel.ts', { './factoryModel': m, './paneState': paneState, './sleep': sleep })
   const views = load('src/FactoryViews.tsx', {
     './factoryModel': m, './factoryFloorModel': fm, './paneState': paneState, './sleep': sleep, './zone': zone,
+    './VerificationCard': card, './verificationReceipts': receipts,
     './api': { errorText: err => String(err) },
   })
   const noop = () => {}
@@ -745,6 +749,7 @@ test('advisors never lead the phase even when their tools are newest', () => {
       './delivery': { sendMessage: () => Promise.resolve() },
       './factorySound': { SOUND_SPEC: [], playFactoryCue: () => false, unlockFactoryAudio: noop },
       './needs': { inboxItems: () => [] },
+      './triageContext': { fetchTriageContext: () => Promise.resolve({}) },
       './useAnswers': { answerError: err => String(err), captureAnswer: () => ({}), sendAnswer: () => Promise.resolve() },
       './work': { answerItem: () => Promise.resolve() },
       './zone': zone,

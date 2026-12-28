@@ -228,10 +228,13 @@ label.broadcast-row { cursor: pointer; }
 .new-session-drop { display: flex; align-items: center; gap: 10px; min-height: 40px; margin: 4px 0 8px; padding: 0 10px; border: 1.5px dashed var(--line); border-radius: var(--radius); color: var(--muted); font-size: 13px; }
 .session-list > li.carried > .swipe-row { --carried: .45; }
 /* A carried session row or chat slot dims each part on its own, not as a group: group opacity blends a color dot's fill
-   and ring with the ground (2.49:1 at .45). The dots, and the boxes that hold them, keep full strength. */
+   and ring with the ground (2.49:1 at .45). The dots, and the boxes that hold them, keep full strength.
+   A part that holds no dot dims when a sibling is or holds one. Keep :has() off the parent and :where(… *) first: other
+   forms make the browser restyle or search the whole page after each key, also with nothing carried (B1609). */
 :is(.session-list > li.carried > .swipe-row, .slot[data-carried]):not(:has(.tag-dot)),
-:is(.session-list > li.carried > .swipe-row, .slot[data-carried]):has(.tag-dot) > :not(:has(.tag-dot)),
-:is(.session-list > li.carried > .swipe-row, .slot[data-carried]) :has(.tag-dot) > :not(:has(.tag-dot), .tag-dot) { opacity: var(--carried); }
+:is(.session-list > li.carried > .swipe-row, .slot[data-carried]) .tag-dot ~ :where(.session-list > li.carried > .swipe-row *, .slot[data-carried] *):not(:has(.tag-dot), .tag-dot),
+:is(.session-list > li.carried > .swipe-row, .slot[data-carried]) :has(.tag-dot) ~ :where(.session-list > li.carried > .swipe-row *, .slot[data-carried] *):not(:has(.tag-dot), .tag-dot),
+:is(.session-list > li.carried > .swipe-row, .slot[data-carried]) :where(.session-list > li.carried > .swipe-row *, .slot[data-carried] *):not(:has(.tag-dot), .tag-dot):has(~ .tag-dot, ~ * .tag-dot) { opacity: var(--carried); }
 .pane-children button { -webkit-touch-callout: none; user-select: none; }
 .touch-carrying .session-groups { overscroll-behavior-y: contain; }
 /* B1212: while a pane is dragged, frames in the slots (terminals, previews) do not take the pointer, so the drag keeps following it. */
@@ -620,7 +623,6 @@ button.ny-fill-btn { flex: none; min-height: 32px; padding: 4px 12px; border-rad
 /* Code and terminal text: let the phone select it with its own long-press. Links keep the browser's link menu. */
 .assistant-message pre, .assistant-message code, .terminal-snapshot, .choice-text, .tool-row pre { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
 a { -webkit-touch-callout: default; }
-.load-earlier { display: block; margin: 0 auto 22px; font-size: 13px; color: var(--muted); border: 1px solid var(--line); border-radius: var(--radius-xl); padding: 7px 18px; }
 .working-line { display: flex; gap: 9px; align-items: center; color: var(--muted); font-size: 13px; padding: 4px 0; }
 .jump-button { position: absolute; bottom: 14px; left: calc(50% - 22px); border: 1px solid var(--line); background: var(--surface); border-radius: 50%; box-shadow: 0 2px 10px #00000010; }
 .composer-area { flex-shrink: 0; width: 100%; max-width: var(--composer-width, 808px); margin: 0 auto; padding: 8px max(14px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left)); }
@@ -963,7 +965,6 @@ dialog::backdrop { background: #11110e66; opacity: calc(1 - var(--sheet-progress
 .thread:has(.jump-button) .selection-copy { bottom: 66px; }
 /* With a mouse: one button by the end of the selected text. */
 .selection-backlog { position: fixed; z-index: 30; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; background: var(--surface); box-shadow: 0 2px 10px rgb(0 0 0 / .18); -webkit-user-select: none; user-select: none; }
-.pull-note { position: relative; z-index: 1; height: 40px; transform: translate3d(0, -40px, 0); opacity: 0; pointer-events: none; display: flex; align-items: flex-end; justify-content: center; margin: 0 0 -40px; padding-bottom: 8px; overflow: hidden; font-size: 13px; color: var(--muted); }
 
 /* Mode menu above the mode pill; session details; reply times; model list refresh. */
 .mode-container { position: relative; display: inline-flex; flex: 0 1 auto; min-width: 0; }
@@ -1162,7 +1163,7 @@ button.live-chip:active { background: var(--line); }
 .reconnect-banner button { flex: none; min-height: var(--control); padding: 0 12px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--surface); color: var(--text); font: inherit; font-weight: 600; }
 .failed-message, .terminal-note { opacity: 1; }
 .failed-message > span { opacity: .75; }
-.failed-message small { color: var(--error); flex-wrap: wrap; }
+.failed-message small { color: var(--error); flex-wrap: wrap; justify-content: flex-end; }
 .failed-message .failed-reason { flex: 1 1 100%; text-align: right; }
 :is(.failed-message, .terminal-note) .failed-action { width: auto; height: var(--control); padding: 0 10px; gap: 4px; border-radius: var(--radius); color: var(--text); font-size: 12px; font-weight: 600; }
 .failed-message small button { margin: 0; }

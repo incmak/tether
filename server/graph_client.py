@@ -277,7 +277,10 @@ class Client:
             return self._call(url, headers={'Authorization': 'Bearer ' + access})
         except GraphError as exc:
             if exc.status == 401:
-                _ACCESS.clear()
+                with _LOCK:  # drop only the refused token: another thread may have a new one by now
+                    for key, cached in list(_ACCESS.items()):
+                        if cached[0] == access:
+                            del _ACCESS[key]
                 raise GraphError(EXPIRED, 401) from None
             if exc.status == 403:
                 raise GraphError(f'Microsoft refused: {exc}. Check the app permissions and admin consent.', 403) from None

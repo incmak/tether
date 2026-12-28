@@ -270,6 +270,39 @@ class HeaderTests(MessageHandler, unittest.TestCase):
                          'choose;dur=125.000, lock;dur=0.000, other;dur=250.000, total;dur=375.000')
 
 
+class ReleasedLockTests(unittest.TestCase):
+    """B1796: a holder that waits for a new host lets other sends run."""
+
+    def test_other_sends_run_and_the_holder_gets_the_lock_back(self):
+        lock, warnings = send_timing.SendLock(), io.StringIO()
+        clock = Clock()
+        with patch.object(send_timing.time, 'perf_counter', clock), patch.object(send_timing.sys, 'stderr', warnings):
+            for error in (None, RuntimeError('host exited')):
+                with self.subTest(error=error), lock:
+                    try:
+                        with lock.released():
+                            self.assertTrue(lock.acquire(blocking=False))
+                            lock.release()
+                            clock.advance(25)
+                            if error:
+                                raise error
+                    except RuntimeError as exc:
+                        self.assertIs(exc, error)
+                    self.assertTrue(lock.locked())
+                self.assertFalse(lock.locked())
+        self.assertEqual(warnings.getvalue(), '')  # the wait is not a hold
+
+    def test_a_stop_waits_for_a_start_that_released_the_lock(self):
+        lock = send_timing.SendLock()
+        with lock, lock.released():
+            started = time.monotonic()
+            send_timing.wait_idle(.1)
+            self.assertGreaterEqual(time.monotonic() - started, .1)
+        started = time.monotonic()
+        send_timing.wait_idle(5)
+        self.assertLess(time.monotonic() - started, 1)
+
+
 class UnqueueRouteTests(MessageHandler, unittest.TestCase):
     def setUp(self):
         self.entry = {'id': '%12', 'agent': 'codex', 'thread': 'test-thread', 'writable': True}

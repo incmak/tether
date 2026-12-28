@@ -120,6 +120,25 @@ class CodexRolloutCacheTests(unittest.TestCase):
         self.assertEqual(self.lookup(archived, self.first, child, self.first), ('first', self.first))
         self.assertIsNone(self.lookup(self.first, self.second))
 
+    def test_finds_a_thread_by_the_id_in_its_file_name_without_reading_the_table(self):
+        ids = {name: f'019a0000-0000-7000-8000-00000000000{n}' for n, name in enumerate(('mine', 'archived', 'child', 'moved', 'other'))}
+        files = {name: f'/r/rollout-2026-12-28T10-00-00-{thread}.jsonl' for name, thread in ids.items()}
+        self.insert(ids['mine'], files['mine'])
+        self.insert(ids['archived'], files['archived'], archived=1)
+        self.insert(ids['child'], files['child'], source='subagent')
+        self.assertEqual(self.lookup(files['mine'], files['archived'], files['child']), (ids['mine'], files['mine']))
+        self.assertIsNone(self.lookup(files['archived'], files['child']))
+        self.assertTrue(self.queries)
+        self.assertTrue(all('WHERE id=' in query for query in self.queries), self.queries)
+        # The name alone proves nothing: the row must hold this exact path.
+        self.insert(ids['moved'], '/elsewhere/' + files['moved'].rsplit('/', 1)[1])
+        self.assertIsNone(self.lookup(files['moved']))
+        # A row that has the path under another id still counts, as before.
+        self.insert('renamed', files['other'])
+        self.change_stamp(self.database)
+        self.assertEqual(self.lookup(files['other']), ('renamed', files['other']))
+        self.assertIsNone(self.lookup(files['mine'], files['other']))
+
     def test_fd_read_failure_still_raises_in_strict_mode(self):
         self.lookup(self.first)  # A warm map does not make an unreadable process match.
         self.fds.side_effect = PermissionError

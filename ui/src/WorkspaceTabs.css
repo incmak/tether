@@ -282,8 +282,9 @@
   .with-rail .workspace-slot-tools .chat-header-tools { gap: 0; padding-inline: 4px; }
 }
 
-/* The fixed shell clips its own content. Keep the document out of the tablet menus' scroll chain. */
-html:has(.tablet-shell), body:has(.tablet-shell) { overflow: clip; }
+/* The fixed shell clips its own content. Keep the document out of the tablet menus' scroll chain.
+   The child steps stop the search at the shell. A plain :has(.tablet-shell) reads every element after each key (B1609). */
+html:has(> body > #root > .tablet-shell), body:has(> #root > .tablet-shell) { overflow: clip; }
 
 .tablet-shell .workspace > .workspace-tabs {
   height: 40px;

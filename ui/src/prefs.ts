@@ -610,19 +610,30 @@ function listenToPrefs(refresh: () => void, recordChanged?: () => void) {
   }
 }
 
+// The prefs this window's App shows. Readers use them first, so a change reaches them in this window also when
+// storage writes fail or storage is blocked (B767).
+let shown: Prefs | undefined
+const shownReaders = new Set<() => void>()
+function showPrefs(prefs: Prefs | undefined) {
+  shown = prefs
+  for (const reader of shownReaders) reader()
+}
+
 export function useStoredPrefs(): Prefs {
-  const [prefs, setPrefs] = useState(() => initialPrefs().prefs)
+  const [prefs, setPrefs] = useState(() => shown ?? initialPrefs().prefs)
   useEffect(() => {
     let active = true
     const refresh = () => {
+      if (shown) { setPrefs(shown); return }
       void db.run('readonly', rows => rows as Snapshot).then(snapshot => {
         if (snapshot?.meta.browser) rememberBrowser(snapshot.meta.browser)
-        if (active) setPrefs(snapshot ? normalizePrefs(entryValues(overlay(snapshot.prefs, readRecords()))) : initialPrefs().prefs)
+        if (active && !shown) setPrefs(snapshot ? normalizePrefs(entryValues(overlay(snapshot.prefs, readRecords()))) : initialPrefs().prefs)
       }).catch(reportError)
     }
+    shownReaders.add(refresh)
     const listener = listenToPrefs(refresh)
     refresh()
-    return () => { active = false; listener.close() }
+    return () => { active = false; shownReaders.delete(refresh); listener.close() }
   }, [])
   return prefs
 }
@@ -1337,6 +1348,8 @@ export function usePrefs() {
   const confirmedZone = prefs.timeZone === serverZone?.preference && serverZone?.name && canFormat(serverZone.name) ? serverZone.name : undefined
   const effectiveZone = confirmedZone ?? pickZone(prefs.timeZone, serverZone?.name)
   useLayoutEffect(() => { setTetherZone(effectiveZone, !!confirmedZone) }, [confirmedZone, effectiveZone])
+  useLayoutEffect(() => { showPrefs(prefs) }, [prefs])
+  useLayoutEffect(() => () => showPrefs(undefined), [])
   useEffect(() => sync.start(), [sync])
   return [prefs, sync.update, rejectedZone] as const
 }

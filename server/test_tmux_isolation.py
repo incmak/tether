@@ -3,6 +3,7 @@ import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import ast
 import contextlib
 import ctypes
+import errno
 from collections import defaultdict
 from io import StringIO
 import json
@@ -43,6 +44,9 @@ class PrivateTmux:
         self.env = _tmux_env({key: value for key, value in merged.items() if value is not None})
 
     def run(self, argv, **kwargs):
+        # Wait until the command ends. A short limit, also one from the product code under test, measures the load of
+        # the host. A test for a timeout raises it itself. The module limit in run_tests.py ends a hang.
+        kwargs.pop('timeout', None)
         kwargs.setdefault('env', self.env)
         if argv and (argv[0] == paths.TMUX or os.path.basename(argv[0]) == 'tmux'):  # paths.TMUX may be an override
             argv = [argv[0], '-N', '-S', self.socket, '-f', '/dev/null', *argv[1:]]
@@ -51,7 +55,7 @@ class PrivateTmux:
         return subprocess.run(argv, **kwargs)
 
     def tmux(self, *args):
-        return self.run([paths.TMUX, *args], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL)
+        return self.run([paths.TMUX, *args], capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
     def kill_server(self):
         return _stop_server(self.folder, lambda: set(_snapshot_descendants(self.pid)),
@@ -199,20 +203,39 @@ def _snapshot_descendants(parent_pid):
     return [(pid, stats[pid][1]) for pid in _descendants({pid: ppid for pid, (ppid, _) in stats.items()}, parent_pid)]
 
 
+def _raw_environ(pid):
+    if procinfo.DARWIN:
+        return b'\0'.join(procinfo.environ(pid) or ())
+    with open(f'/proc/{pid}/environ', 'rb') as file:
+        return file.read()
+
+
 def _tagged(folder):
-    directory = b'TMUX_TMPDIR=' + os.fsencode(folder)
+    """(pid, start time) of every process of this user with the private tmux folder in its environment."""
+    name = os.fsencode(folder)
+    directory = b'TMUX_TMPDIR=' + name
     socket_prefix = b'TMUX=' + os.fsencode(os.path.join(folder, 'tmux.sock')) + b','
     uid, own_pid = os.getuid(), os.getpid()
     found = []
+
+    def tagged(pid):
+        # Each stop scans every process of the host twice. Split and check only an environment that names the folder.
+        env = _raw_environ(pid)
+        return name in env and any(entry == directory or entry.startswith(socket_prefix) for entry in env.split(b'\0'))
+
     if procinfo.DARWIN:
         procinfo._darwin_snapshot(fresh=True)  # A cached table can miss a respawn.
     for pid in procinfo.pids():
         try:
-            if pid == own_pid or procinfo.uid(pid) != uid:
+            # macOS refuses another user's environment with EINVAL and has every uid in its table: check the uid first.
+            # Linux needs one stat call for each uid, and most processes have no tag: check the tag first.
+            if pid == own_pid or procinfo.DARWIN and procinfo.uid(pid) != uid:
                 continue
+            if not tagged(pid) or procinfo.uid(pid) != uid:
+                continue
+            # Check the tag again after the start time, so a reused pid cannot pair the old tag with its own start.
             ticks = procinfo.start_ticks(pid)
-            env = procinfo.environ(pid) or ()
-            if directory in env or any(entry.startswith(socket_prefix) for entry in env):
+            if tagged(pid):
                 found.append((pid, ticks))
         except (PermissionError, FileNotFoundError, ProcessLookupError):
             continue
@@ -804,12 +827,12 @@ while True:
                     _signal_process(child.pid, ticks, signal.SIGTERM)
 
     def test_tag_scan_matches_exact_entries_and_skips_unreadable_pids(self):
-        env = {10: [b'TMUX_TMPDIR=/private'], 11: [b'TMUX=/private/tmux.sock,11,0'],
-               12: [b'TMUX_TMPDIR=/private2', b'TMUX=/private/tmux.sock2,12,0'],
+        env = {10: b'TMUX_TMPDIR=/private\0', 11: b'A=1\0TMUX=/private/tmux.sock,11,0\0',
+               12: b'TMUX_TMPDIR=/private2\0TMUX=/private/tmux.sock2,12,0\0OLD_TMUX_TMPDIR=/private\0',
                13: PermissionError(), 14: FileNotFoundError(), 15: ProcessLookupError()}
 
         def environ(pid):
-            value = env[pid]
+            value = env.get(pid, env[10])
             if isinstance(value, Exception):
                 raise value
             return value
@@ -818,8 +841,29 @@ while True:
                 mock.patch.object(procinfo, 'pids', return_value=[*env, 20, 21]), \
                 mock.patch.object(procinfo, 'uid', side_effect=lambda pid: 2 if pid == 21 else 1), \
                 mock.patch.object(procinfo, 'start_ticks', side_effect=str), \
-                mock.patch.object(procinfo, 'environ', side_effect=environ):
+                mock.patch(f'{__name__}._raw_environ', side_effect=environ):
             self.assertEqual(sorted(_tagged('/private')), [(10, '10'), (11, '11')])
+
+    def test_darwin_tag_scan_never_reads_the_environment_of_another_user(self):
+        def environ(pid):
+            if pid == 1:
+                raise OSError(errno.EINVAL, 'hidden')
+            return [b'A=1', b'TMUX_TMPDIR=/private']
+
+        with mock.patch.object(procinfo, 'DARWIN', True), mock.patch.object(procinfo, '_darwin_snapshot'), \
+                mock.patch.object(procinfo, 'pids', return_value=[1, 10]), \
+                mock.patch.object(procinfo, 'uid', side_effect=lambda pid: 0 if pid == 1 else 501), \
+                mock.patch.object(os, 'getuid', return_value=501), \
+                mock.patch.object(procinfo, 'start_ticks', side_effect=str), \
+                mock.patch.object(procinfo, 'environ', side_effect=environ):
+            self.assertEqual(_tagged('/private'), [(10, '10')])
+
+    def test_tag_scan_skips_a_pid_reused_after_the_first_check(self):
+        with mock.patch.object(procinfo, 'pids', return_value=[10]), \
+                mock.patch.object(procinfo, 'uid', return_value=os.getuid()), \
+                mock.patch.object(procinfo, 'start_ticks', return_value='200'), \
+                mock.patch(f'{__name__}._raw_environ', side_effect=[b'TMUX_TMPDIR=/private\0', b'HOME=/other\0']):
+            self.assertEqual(_tagged('/private'), [])
 
     def test_snapshot_follows_parent_links_and_skips_a_vanished_process(self):
         stat = {10: ['S', '1'], 11: ['S', '10'], 12: ['S', '11'], 13: ['S', '10'], 20: ['S', '1']}
@@ -923,25 +967,33 @@ while True:
                                  [executable, '-N', '-S', private.socket, '-f', '/dev/null', 'new-session', '-d'])
 
     def assert_stopped(self, servers, removed=()):
+        # Call it after the watcher finished: a stop reply, or watcher_output() at EOF.
         folders = [folder for folder, _ in servers] + list(removed)
         pids = [pid for _, pid in servers]
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if not any(os.path.exists(f'/proc/{pid}') for pid in pids) and not any(map(os.path.exists, folders)):
-                break
-            time.sleep(.02)
         self.assertEqual([pid for pid in pids if os.path.exists(f'/proc/{pid}')], [], 'The watcher must reap its child.')
         self.assertEqual([folder for folder in folders if os.path.exists(folder)], [])
 
+    def watcher_output(self, stderr, timeout):
+        # The runner's watcher inherits its stderr. EOF comes when the watcher stopped every server and exited (B1803).
+        output, deadline = bytearray(), time.monotonic() + timeout
+        while (remaining := deadline - time.monotonic()) > 0 and select.select([stderr], [], [], remaining)[0]:
+            if not (block := os.read(stderr.fileno(), 4096)):
+                return output.decode(errors='replace')
+            output.extend(block)
+        self.fail(f'The runner or its watcher did not exit within {timeout} s: {output.decode(errors="replace")}')
+
     def run_killed(self, code, *args, pass_fds=()):
-        with (self.folder() / 'stderr').open('w+') as log:
-            child = subprocess.run([sys.executable, '-c', code, HERE, *map(os.fspath, args)], env=_tmux_env(),
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
-                                   start_new_session=True, pass_fds=pass_fds, timeout=30)
-            log.seek(0)
-            if child.returncode == 77:
-                self.skipTest(log.read())
-            self.assertEqual(child.returncode, -signal.SIGKILL, log.read())
+        child = subprocess.Popen([sys.executable, '-c', code, HERE, *map(os.fspath, args)], env=_tmux_env(),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                 start_new_session=True, pass_fds=pass_fds)
+        self.addCleanup(child.stderr.close)
+        self.addCleanup(child.wait, 5)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        log = self.watcher_output(child.stderr, 40)
+        child.wait(5)
+        if child.returncode == 77:
+            self.skipTest(log)
+        self.assertEqual(child.returncode, -signal.SIGKILL, log)
 
     @unittest.skipUnless(shutil.which(paths.TMUX), 'tmux is not installed')
     def test_watcher_stops_servers_of_a_process_group_killed_by_timeout(self):
@@ -986,12 +1038,11 @@ Path(sys.argv[2]).write_text(json.dumps([[private.folder, private.pid]]))
 os._exit(0)
 """
         child = subprocess.Popen([sys.executable, '-c', code, HERE, str(record)], env=_tmux_env(),
-                                 stdin=subprocess.DEVNULL)
+                                 stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(child.stderr.close)
         self.addCleanup(child.wait, 20)
-        deadline = time.monotonic() + 20
-        while procinfo.stat_fields(child.pid)[0] != 'Z' and time.monotonic() < deadline:
-            time.sleep(.02)
-        self.assertEqual(procinfo.stat_fields(child.pid)[0], 'Z')
+        log = self.watcher_output(child.stderr, 30)
+        self.assertEqual(procinfo.stat_fields(child.pid)[0], 'Z', log)
         self.assert_stopped(json.loads(record.read_text()))
         self.assertEqual(procinfo.stat_fields(child.pid)[0], 'Z')
 

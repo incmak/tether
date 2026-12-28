@@ -77,7 +77,7 @@ def _claude_ok(groups):
                 continue
             for index, arg in enumerate(args):
                 if (index and args[index - 1] != sys.executable
-                        and not re.fullmatch(r'python(?:\d+(?:\.\d+)*)?', Path(args[index - 1]).name)):
+                        and not re.fullmatch(r'python(?:\d+(?:\.\d+)*t?)?', Path(args[index - 1]).name)):
                     continue
                 if Path(arg).parts[-2:] == ('server', 'claude_hooks.py'):
                     return True

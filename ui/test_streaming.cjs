@@ -25,15 +25,23 @@ async function main() {
     addEventListener(name, fn) { events.set(name, fn) },
     removeEventListener(name) { events.delete(name) },
   }
-  const output = { exports: {} }, windowMock = { EventSource: Stream }
-  runInNewContext(ts.transpileModule(readFileSync('src/hooks.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, {
-    exports: output.exports,
-    require: name => name === 'react' ? react : { errorText: error => error.message, normalizeBridge: value => value },
-    document, window: windowMock, EventSource: Stream, AbortController,
-    Date: { now: () => clock },
-    setTimeout(fn) { timers.set(++nextTimer, fn); return nextTimer },
-    clearTimeout(id) { timers.delete(id) },
-  })
+  const source = ts.transpileModule(readFileSync('src/hooks.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
+  // A fresh module for each page: the stream count (B27) belongs to the page.
+  const load = (protocol = 'https:', nextHopProtocol = 'h2') => {
+    const output = { exports: {} }
+    runInNewContext(source, {
+      exports: output.exports,
+      require: name => name === 'react' ? react : { errorText: error => error.message, normalizeBridge: value => value },
+      document, window: windowMock, EventSource: Stream, AbortController,
+      location: { protocol }, performance: { getEntriesByType: () => [{ nextHopProtocol }] },
+      Date: { now: () => clock },
+      setTimeout(fn) { timers.set(++nextTimer, fn); return nextTimer },
+      clearTimeout(id) { timers.delete(id) },
+    })
+    return output
+  }
+  const windowMock = { EventSource: Stream }
+  const output = load()
   const flush = async () => { for (let n = 0; n < 8; n++) await Promise.resolve() }
   const tick = async () => {
     clock += 1500
@@ -211,5 +219,33 @@ async function main() {
   assert.equal(calls, callCount + 2)
   cleanup(); assert.equal(timers.size, 0)
   console.log('SSE hook: push, fallback, reconnect, idle, visibility, stall and cleanup passed')
+  // B27: on HTTP/1.x a page keeps at most 2 streams. A third pane polls, and takes a stream when one closes.
+  windowMock.EventSource = Stream
+  const runAll = async () => { clock += 1500; const due = [...timers.values()]; timers.clear(); for (const fn of due) await fn(); await flush() }
+  for (const [protocol, hop, cap] of [['http:', '', 2], ['https:', 'http/1.1', 2], ['https:', 'h2', 3], ['https:', '', 3]]) {
+    const page = load(protocol, hop), stops = [], fetched = [0, 0, 0], first = streams.length
+    for (const at of [0, 1, 2]) {
+      page.exports.usePolling(async () => { fetched[at]++; return { version: `v${at}` } }, 1500, `stream?session=%25${at}`)
+      stops.push(effect()); await flush()
+    }
+    const label = `${protocol} ${hop || 'no protocol'}`
+    assert.equal(streams.length - first, cap, `${label}: ${cap} streams`)
+    if (cap === 2) {
+      for (const at of [0, 1]) streams[first + at].onmessage({ data: `{"version":"v${at}"}` })
+      await runAll(); await runAll()
+      assert.deepEqual(fetched, [1, 1, 3], `${label}: the pane with no stream polls; the live ones do not`)
+      stops[0](); assert.equal(streams[first].closed, true)
+      await runAll()
+      assert.equal(streams.length - first, 3, `${label}: a closed stream frees its slot`)
+      assert.equal(streams.at(-1).url, '/mobile/api/stream?session=%252')
+      streams.at(-1).close(); streams.at(-1).readyState = 2  // the browser gave up on it (an error reply)
+      stops.push(stops[0]); stops[0] = () => {}
+      page.exports.usePolling(async () => ({}), 1500, 'stream?session=%253'); stops.push(effect()); await flush()
+      assert.equal(streams.at(-1).url, '/mobile/api/stream?session=%253', `${label}: a stream closed by the browser frees its slot`)
+    }
+    for (const stop of stops) stop()
+    assert.equal(timers.size, 0)
+  }
+  console.log('SSE hook B27: at most 2 streams per page on HTTP/1.x; others poll and take a freed slot')
 }
 main().catch(error => { console.error(error); process.exitCode = 1 })

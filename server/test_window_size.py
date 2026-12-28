@@ -71,6 +71,53 @@ class WindowSizeTests(unittest.TestCase):
                                     'set-option', '-wu', '-t', '@1', 'window-size', ';',
                                     'set-option', '-wu', '-t', '@1', window_size.OWNED])
 
+    def test_repair_of_many_windows_splits_writes_under_the_tmux_limit(self):
+        # B1798: with the registry cleared, one write for 200 windows was over 16 KB and tmux refused it every scan.
+        windows = {f'@{n}': f'%{n}' for n in range(1000, 1200)}
+        calls = []
+        def run(argv, **kwargs):
+            calls.append(argv[1:])
+            if sum(len(arg.encode()) + 1 for arg in argv) > 16384:
+                return subprocess.CompletedProcess(argv, 1, '', 'command too long\n')
+            out = ('\n'.join(f'$1\t{w}\t80\t24\tlatest\t\t\t{p}|\t' for w, p in windows.items())
+                   if argv[1] == 'list-windows' else '')
+            return subprocess.CompletedProcess(argv, 0, out, '')
+        entries = [{'id': pane, 'agent': 'claude'} for pane in windows.values()]
+        self.assertTrue(window_size.apply(run, entries=entries))
+        writes = calls[2:]
+        self.assertGreater(len(writes), 1)
+        self.assertTrue(all(sum(len(arg) + 1 for arg in argv) <= window_size.BATCH for argv in writes))
+        self.assertEqual(writes[0][:3], ['set-option', '-g', window_size.REGISTRY])
+        flat = [arg for argv in writes for arg in argv]
+        self.assertEqual(flat.count('resize-window'), len(windows))
+        self.assertEqual(flat.count(window_size.OWNED), len(windows))
+
+    def test_failure_is_logged_with_its_reason_at_most_every_ten_minutes(self):
+        refused = lambda argv, **kw: subprocess.CompletedProcess(argv, 1, '', 'no server running\n')
+        clock = iter([1000.0, 1100.0, 1700.0])
+        with patch.object(window_size, '_failure', ['', 0.0]), \
+                patch.object(window_size.logging, 'warning') as warning:
+            for _ in range(3):
+                self.assertFalse(window_size.apply(refused))
+                window_size.log_failure(lambda: next(clock))
+        self.assertEqual(warning.call_count, 2)
+        self.assertEqual(warning.call_args.args[1], 'list-windows: no server running')
+
+    def test_private_tmux_restores_two_hundred_agent_windows(self):
+        from test_tmux_isolation import private_tmux
+        tmux = private_tmux(self, 'b1798-')
+        self.assertEqual(tmux.tmux('new-session', '-d', '-s', 'agents', '-x', '80', '-y', '24', 'sleep 600').returncode, 0)
+        for _ in range(199):
+            self.assertEqual(tmux.tmux('new-window', '-d', '-t', 'agents', 'sleep 600').returncode, 0)
+        panes = tmux.tmux('list-panes', '-a', '-F', '#{pane_id}').stdout.split()
+        self.assertEqual(len(panes), 200)
+        with patch.object(window_size, 'DEADLINE', 10):
+            self.assertTrue(window_size.apply(tmux.run, entries=[{'id': p, 'agent': 'claude'} for p in panes]))
+        self.assertEqual(tmux.tmux('show', '-gqv', window_size.REGISTRY).stdout.strip(), ','.join(sorted(panes)))
+        sizes = tmux.tmux('list-windows', '-a', '-F',
+                          f'#{{window_width}}x#{{window_height}} #{{window-size}} #{{{window_size.OWNED}}}').stdout.split('\n')
+        self.assertEqual(set(sizes) - {''}, {'120x40 manual 1'})
+
     def test_uninstall_removes_only_owned_hooks_and_window_options(self):
         calls = []
         def run(argv, **kwargs):

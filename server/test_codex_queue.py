@@ -370,6 +370,22 @@ class PullBackTests(unittest.TestCase):
                                      upper + separator + TAIL)
                     self.assertEqual(self.send_keys(run), ['S-Left', *keys, 'C-e', 'C-u'])
 
+    def test_a_shell_command_comes_back_with_its_marker(self):
+        # Codex draws the "!" as the marker (B1287). These are the real screens of one pull-back during a turn: C-u
+        # leaves an empty shell box, so one more key leaves shell mode.
+        def screen(name):
+            return (FIXTURES.parent / 'codex_0.177.3_shell_mode' / f'{name}_120col.ansi').read_text(encoding='utf-8')
+
+        pulled = screen('shell_pulled_busy')
+        run = self.run_tmux(screen('queued'), pulled, pulled, screen('shell_empty_busy'), screen('pulled_empty'))
+        self.assertEqual(codex_queue.pull_back(self.entry, '!echo queued-one', 1, run, Mock()), '!echo queued-one')
+        self.assertEqual(self.send_keys(run), ['S-Left', 'C-e', 'C-u', 'BSpace'])
+        # The row checks count columns, so a longer command stays in the box.
+        run = self.run_tmux(screen('queued_two_lines'), screen('shell_pulled_two_lines_busy'))
+        with self.assertRaises(terminal_input.DraftKept):
+            codex_queue.pull_back(self.entry, '!echo a\necho b', 1, run, Mock())
+        self.assertEqual(self.send_keys(run), ['S-Left'])
+
     def test_checks_each_key_and_restores_a_draft_with_mixed_breaks(self):
         rows = [NEAR_EDGE, TAIL, 'last line']
         before, after, empty, start = self.synthetic_pull(rows)

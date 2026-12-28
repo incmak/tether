@@ -72,6 +72,24 @@ class UnittestIsolationTest(unittest.TestCase):
             with self.subTest(folder=folder, module=module):
                 self.run_with_fake_home(folder, '-m', 'unittest', '-q', module)
 
+    def test_an_unmocked_tmux_call_cannot_reach_the_user_tmux_server(self):
+        # B1752: a test without its stub tmux ran window_size.py uninstall on the user's server.
+        self.assertNotIn('TMUX', os.environ)
+        self.assertNotIn('TMUX_PANE', os.environ)
+        sockets = Path(os.environ['TMUX_TMPDIR'])
+        self.assertTrue(sockets.is_relative_to(Path(unittest_environment._store.name)))
+
+    def test_a_run_from_a_direct_claude_tab_drops_the_tab_variables(self):
+        # B1936: TETHER_CLAUDE_DIRECT from a direct tab turned the ask_bridge hook off in its tests.
+        import claude_acp
+        added = {key for key, value in claude_acp.env().items() if os.environ.get(key) != value}
+        self.assertLessEqual(added, set(unittest_environment.DIRECT_TAB_ENV))
+        script = 'import json, os, sys, unittest_isolated; print(json.dumps([k for k in sys.argv[1:] if k in os.environ]))'
+        result = subprocess.run(
+            [sys.executable, '-c', script, *unittest_environment.DIRECT_TAB_ENV], cwd=ROOT / 'server',
+            env=dict(os.environ, **claude_acp.env()), capture_output=True, text=True, timeout=60, check=True)
+        self.assertEqual(json.loads(result.stdout), [])
+
     def test_loader_isolates_before_tests_run(self):
         for folder, module in STANDALONE_MODULES:
             with self.subTest(folder=folder, module=module):

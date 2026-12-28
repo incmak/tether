@@ -142,7 +142,7 @@ def _status_blockers(status):
     if status.get('state') == 'Working':
         yield 'busy'
     hold = helper_close.background_work_hold(status)
-    if hold == 'unreadable':
+    if hold in ('unreadable', 'unsent'):
         yield 'busy'
     elif hold == 'background':
         yield 'tasks'

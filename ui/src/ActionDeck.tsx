@@ -248,6 +248,7 @@ export function ActionDeck({ api, items, sessions, review, onOpen, onClose, onUp
       </p>
       <h3 className="deck-tab">{name}</h3>
       <p className="deck-question">{ask.next || (card.state ? `${pane.state === 'Approval' ? 'A permission prompt' : 'A prompt'} waits in this tab. Open the tab to answer it.` : 'Open the tab to see what it needs.')}</p>
+      {pane.not_checked?.trim() && <p className="deck-nc"><b>Not checked:</b> {pane.not_checked}</p>}
       {showWholeApproval && approval?.text && <pre className="deck-code">{approval.text}</pre>}
 
       {hasInlineApproval && inbox && <div className="deck-choices" role="group" aria-label="Approval actions">
@@ -310,7 +311,7 @@ export function ActionDeck({ api, items, sessions, review, onOpen, onClose, onUp
 
 function ContextPackBar({ pack }: { pack: ContextPack }) {
   const peerCount = pack.collision?.peers.length ?? 0
-  return <div className="deck-context" aria-label="Situational context">
+  return <div className="deck-context" role="group" aria-label="Situational context">
     <div className="deck-context-line">
       <span className="deck-lineage">{pack.mission} <span aria-hidden="true">›</span> {pack.slice}</span>
       {pack.branch && <code className="deck-branch">{pack.branch}</code>}

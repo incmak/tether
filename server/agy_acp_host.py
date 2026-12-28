@@ -64,12 +64,15 @@ import uuid
 import acp_jsonrpc
 from acp_jsonrpc import Closed, RpcError
 import claude_acp
+import codex_acp
 import paths
 import procinfo
 
 PROTOCOL_VERSION = 1
 MAX_LINE = 1 << 20
 MAX_PROMPT_CHARS = 100_000
+MAX_QUEUE = 20  # messages that may wait for the turn to end
+QUEUE_BYTES = 256 << 10  # their size as JSON: the snapshot must fit one socket message
 EVENT_BUFFER = 2000
 EVENT_BYTES = 8 << 20
 MAX_UPDATE_BYTES = 256 << 10
@@ -104,13 +107,13 @@ SUN_PATH_MAX = 107
 PR_SET_CHILD_SUBREAPER = 36
 SO_PEERPIDFD = getattr(socket, 'SO_PEERPIDFD', 77)
 PANE = re.compile(r'%\d+')
-PYTHON = re.compile(r'python3(\.\d+)?')
+PYTHON = re.compile(r'python3(\.\d+t?)?')  # t: a free-threaded build, such as python3.14t
 CONTROL = re.compile(r'[\x00-\x1f\x7f-\x9f]')
 HINT = 'This tab takes input in Tether chat.'
 REFUSED = 'This socket serves Tether only.'
 NOT_TRUSTED = ('Antigravity does not trust {cwd}. Open the folder in an Antigravity terminal tab and trust it '
                'there first. Tether does not change folder trust.')
-CONFIG_ORDER = ('model', 'thought_level', 'effort', 'mode')
+CONFIG_ORDER = ('model', 'thought_level', 'effort', 'reasoning_effort', 'mode')
 REQUIRED_CONFIG = ('mode',)  # a mode that agy refuses stops the start; model and effort only warn
 REQUEST_METHODS = frozenset({'session/request_permission', 'elicitation/create'})  # ACP methods that must arrive as requests (with id)
 NOTIFICATION_METHODS = frozenset({'session/update'})  # ACP methods that must arrive as notifications (without id)
@@ -153,6 +156,8 @@ class _CrashTimer(threading.Timer):
 AUTO_TURN = 'the agent started a turn by itself'  # why a queued prompt was not written
 INTERNAL = 'internal'  # authority of the host itself: shutdown, Ctrl-C in the pane
 STARTUP = 'startup'  # authority of the start: refused once a signal comes
+QUEUED = 'queued'  # authority of a queued message: its caller passed the peer check when Tether took the message
+HOST_AUTHORITY = (INTERNAL, STARTUP, QUEUED)  # every other authority is a Client
 
 
 class StartError(Exception):
@@ -485,6 +490,13 @@ def _slim(value, limit=MAX_UPDATE_BYTES):
     return small
 
 
+def _edit_diffs(content):
+    """The file changes of an edit, cut short enough for an approval card: every path (up to 50), the first 3 texts."""
+    diffs = [d for d in content if isinstance(d, dict) and d.get('type') == 'diff' and isinstance(d.get('path'), str)]
+    return [{'type': 'diff', 'path': d['path'][:1024], **({k: d[k][:700] for k in ('oldText', 'newText') if isinstance(d.get(k), str)}
+                                                          if i < 3 else {})} for i, d in enumerate(diffs[:50])]
+
+
 def _complete_option(option):
     """True for a config option that names itself, its current value, and every choice, the current one among them."""
     if not isinstance(option, dict) or not isinstance(option.get('id'), str):
@@ -727,8 +739,9 @@ class Host:
 
     def __init__(self, *, cwd, pane, agy_argv, gate, runtime_dir, resume=None, config=(), settings=None, out=None,
                  stdin_fd=0, clock=time.time, monotonic=time.monotonic, exit_fn=os._exit, agent='antigravity'):
-        self.agent = agent  # 'antigravity' or 'claude': the ACP program behind this tab. Names below say "agy" for both.
-        self.name, self.prog = ('Claude', 'Claude') if agent == 'claude' else ('Antigravity', 'agy')
+        self.agent = agent  # 'antigravity', 'claude' or 'codex': the ACP program of this tab. Names below say "agy" for all.
+        self.adapted = agent in ('claude', 'codex')  # an adapter runs the agent below it; both speak the same extensions
+        self.name, self.prog = {'claude': ('Claude', 'Claude'), 'codex': ('Codex', 'Codex')}.get(agent, ('Antigravity', 'agy'))
         self.cwd = os.path.realpath(cwd)  # trust and agy both use the resolved folder, never a symlink spelling
         self.pane = pane
         self.agy_argv = list(agy_argv)
@@ -752,9 +765,12 @@ class Host:
         self.modes = None
         self.turn = None  # {'token', 'started_at', 'sent', 'cancelling'}
         self.pending = {}  # request id -> entry; each entry names the turn it belongs to
+        self.queue = []  # messages sent while the agent worked (B1930); see _queue_prompt
         self.last_turn = None  # how the last turn ended: {'token', 'stop_reason', 'error', 'ended_at'} (B1477)
         self.poisoned = set()  # (type, id) of request ids that agy sent twice in this turn
         self.tool_titles = {}
+        self.call_turns = {}  # toolCallId -> the turn that started it: Stop ends the commands of one turn only
+        self.edit_diffs = {}  # toolCallId -> _edit_diffs: Codex names no change in its approval request
         self._auto = None  # id of the turn that Claude started by itself and that still runs (B1774)
         self._commands = {}  # pid -> start time: processes that ran below Claude when the host began to stop it
         self.tasks = {}  # asyncTaskId -> {'id', 'kind', 'name', 'started_at', 'can_stop'}: Claude's background work
@@ -807,8 +823,8 @@ class Host:
         self.pane_log.write(f"{time.strftime('%H:%M:%S')} {CONTROL.sub(' ', str(text))}\n")
 
     def _note_commands(self):
-        """Remember what runs below Claude now: once Claude has exited, its commands are no longer below it."""
-        if self.agent == 'claude' and self.agy is not None and not self._agy_reaped:
+        """Remember what runs below the agent now: once it has exited, its commands are no longer below it."""
+        if self.adapted and self.agy is not None and not self._agy_reaped:
             self._commands.update(claude_acp.commands_below(self.agy.pid))
 
     def _kill_agy_now(self):
@@ -908,7 +924,11 @@ class Host:
             'modes': self.modes, 'pending': [self.public_pending(e) for e in self.pending.values()],
             'tasks': [dict(task) for task in self.tasks.values()],
             'seq': self.seq, 'last_turn': dict(self.last_turn) if self.last_turn else None,
+            'queue': self.public_queue(),  # Tether also reads from this key that the host can queue
         }
+
+    def public_queue(self):
+        return [dict(entry) for entry in self.queue]
 
     # the loop ------------------------------------------------------------------------------------------------------
     @property
@@ -993,6 +1013,7 @@ class Host:
             ready = [(key.data, mask) for key, mask in events if mask & selectors.EVENT_READ]
         self._busy = False
         self._read_phase(ready, accept=True)
+        self._send_next()
         for _ in range(2):
             if self.conn is None:
                 break
@@ -1230,9 +1251,16 @@ class Host:
             self._shutdown = reason
 
     # start ---------------------------------------------------------------------------------------------------------
+    def _agent_env(self):
+        if self.agent == 'claude':
+            return claude_acp.env()
+        return codex_acp.env(self.pane, self.cwd, resume=self.resume_id is not None) if self.agent == 'codex' else None
+
     def _check_trust(self):
         if self.agent == 'claude':
             known, text = claude_acp.trusted(self.cwd, self.settings), claude_acp.NOT_TRUSTED
+        elif self.agent == 'codex':
+            known, text = codex_acp.trusted(self.cwd), codex_acp.NOT_TRUSTED
         else:
             known, text = trusted(self.cwd, self.settings), NOT_TRUSTED
         if not known:
@@ -1259,7 +1287,7 @@ class Host:
             try:
                 self.agy = subprocess.Popen(self.agy_argv, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=stderr, start_new_session=True, bufsize=0,
-                                            env=claude_acp.env() if self.agent == 'claude' else None)
+                                            env=self._agent_env())
             except OSError as exc:
                 raise StartError(f'Could not start {self.prog}: {exc.strerror or exc}') from exc
             self._agy_pid = self.agy.pid
@@ -1280,6 +1308,7 @@ class Host:
         self.sel.register(self.listener, selectors.EVENT_READ, ('listener', None))
         self._watch_stdin()
         self.set_state('working' if self.turn is not None else 'idle')  # a resumed Claude may have started a turn
+        self._load_queue()
         self._write_ready()
         self.say(f'ready: session {self.session_id}. {HINT}')
 
@@ -1400,7 +1429,7 @@ class Host:
     def _initialize(self):
         capabilities = {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False,
                         'elicitation': {'form': {}}}
-        if self.agent == 'claude':
+        if self.adapted:
             capabilities['_meta'] = claude_acp.CLIENT_META
         result = self._call('initialize', {
             'protocolVersion': PROTOCOL_VERSION,
@@ -1444,6 +1473,8 @@ class Host:
         if not isinstance(result, dict):
             raise StartError(f'{self.prog} sent a {method} result that is not an object. Tether did not use it.')
         session_id = result.get('sessionId')
+        if self.agent == 'codex' and method == 'session/resume' and 'sessionId' not in result:
+            session_id = self.resume_id  # codex-acp follows ACP: a resume answers this one id, or fails
         if self.resume_id is not None and session_id != self.resume_id:
             # a resume or load that names no session, or another one, is no proof that the asked one is open
             if session_id is None:
@@ -1463,16 +1494,16 @@ class Host:
         """Set config after new or resume. agy does not keep model, effort or mode across resume (probe 1).
 
         A mode that agy refuses, or does not report back, stops the start: the tab must not run in another mode than
-        the one asked for. A model or effort that agy refuses only warns, in the pane and as an event. A Claude tab
-        has no pane text to warn in, so there every setting must be confirmed. Effort is skipped for a Claude model
+        the one asked for. A model or effort that agy refuses only warns, in the pane and as an event. A Claude or
+        Codex tab has no pane text to warn in, so there every setting must be confirmed. Effort is skipped for a model
         that has none.
         """
         if self.agent == 'claude' and 'model' in wanted:
             wanted = dict(wanted, model=claude_acp.offered_model(self.config_options, wanted['model']))
         order = [key for key in CONFIG_ORDER if key in wanted] + [key for key in wanted if key not in CONFIG_ORDER]
         for config_id in order:
-            if self.agent == 'claude' and config_id == 'effort' and not any(
-                    isinstance(o, dict) and o.get('id') == 'effort' for o in self.config_options):
+            if self.adapted and config_id in ('effort', 'reasoning_effort') and not any(
+                    isinstance(o, dict) and o.get('id') == config_id for o in self.config_options):
                 continue
             box = {}
             try:
@@ -1484,7 +1515,7 @@ class Host:
                 if box['done'] is not None:
                     raise box['done']
             except OpError as exc:
-                if self.agent == 'claude' or config_id in REQUIRED_CONFIG or exc.code in ('closing', 'gone', 'session_ended'):
+                if self.adapted or config_id in REQUIRED_CONFIG or exc.code in ('closing', 'gone', 'session_ended'):
                     raise StartError(f'Could not set {config_id} to {wanted[config_id]}: {exc.message}') from exc
                 self.say(f'could not set {config_id}: {exc.message}')
                 self.emit({'type': 'warning', 'config_id': config_id, 'value': wanted[config_id],
@@ -1499,6 +1530,11 @@ class Host:
         path = self.runtime_dir / f'{self.instance}.ready.json'
         data = json.dumps({'instance': self.instance, 'pid': os.getpid(), 'pane': self.pane,
                            'socket': os.fspath(self.socket_path), 'session_id': self.session_id, 'agent': self.agent})
+        self.ready_path, self.ready_id = path, self._write_file(path, data)
+
+    @staticmethod
+    def _write_file(path, data):
+        """Write a private file through a new temp file. Returns its (device, inode)."""
         tmp = path.with_name(f'.{path.name}.{secrets.token_hex(8)}.tmp')
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
@@ -1513,20 +1549,20 @@ class Host:
             except OSError:
                 pass
             raise
-        self.ready_path, self.ready_id = path, (info.st_dev, info.st_ino)
+        return info.st_dev, info.st_ino
 
     # the commit point ----------------------------------------------------------------------------------------------
     def _write_refusal(self, auth, hold=True):
         """Why a write with this authority may not go out now; None when it may; HOLD (only when ``hold``) when it
         must wait for input to be applied first. Run right before each write, never cached.
         INTERNAL: the host itself (shutdown, Ctrl-C in the pane): only a live stream is needed.
-        STARTUP: the start: also no close and no signal.
+        STARTUP and QUEUED: the start, and a queued message: also no close and no signal.
         A Client: also the client is connected and not refused, and its peer passes a check now. The check reads
         /proc and can take time, so the signals, shutdown and the inputs are read again after it.
         """
         if self._session_ended is not None:
             return 'session_ended'
-        client = auth if auth is not INTERNAL and auth is not STARTUP else None
+        client = None if auth in HOST_AUTHORITY else auth
         if client is not None and (client.dropped or client.refused or client.hung_up()):
             return 'refused'
         if self.conn is None or self.conn.closed or self._agy_gone:
@@ -1570,7 +1606,7 @@ class Host:
 
     def _verify(self, auth):
         """Check an external caller now. Raises OpError('refused')."""
-        if auth is INTERNAL or auth is STARTUP:
+        if auth in HOST_AUTHORITY:
             return
         if auth.dropped or auth.refused:
             self._revoke(auth)
@@ -1719,7 +1755,10 @@ class Host:
             self._respond(rid, {'outcome': {'outcome': 'cancelled'}})
             note = f'answered an approval request "cancelled": its answer would be longer than {acp_jsonrpc.PIPE_BUF} bytes'
         else:
-            tool_call = _slim(params['toolCall'])
+            tool_call = params['toolCall']
+            if not tool_call.get('content') and (diffs := self.edit_diffs.get(tool_call['toolCallId'])):
+                tool_call = {**tool_call, 'content': diffs}
+            tool_call = _slim(tool_call)
             entry = {'kind': 'permission', 'approval_id': secrets.token_hex(16), 'request_id': rid,
                      'tool_call_id': params['toolCall']['toolCallId'], 'tool_call': tool_call,
                      'options': _slim_options(params['options']), 'received_at': self.clock(), 'turn': turn['token'],
@@ -1751,7 +1790,7 @@ class Host:
             return
         kind = update.get('sessionUpdate')
         call_id = update.get('toolCallId')
-        note = self._async_task(kind, update) if self.agent == 'claude' else None
+        note = self._async_task(kind, update) if self.adapted else None
         if kind == 'config_option_update':
             # only a complete list replaces the known choices; a queued setting whose choice is gone is then dropped
             # at write time (set_config's check)
@@ -1765,7 +1804,15 @@ class Host:
                 self.tool_titles[call_id] = title
                 while len(self.tool_titles) > MAX_TOOL_TITLES:
                     self.tool_titles.pop(next(iter(self.tool_titles)))
+                if self.agent == 'codex' and self.turn is not None:
+                    self.call_turns.setdefault(call_id, self.turn['token'])
+                    while len(self.call_turns) > MAX_TOOL_TITLES:
+                        self.call_turns.pop(next(iter(self.call_turns)))
                 note = f'tool: {title}'
+                if update.get('kind') == 'edit' and isinstance(update.get('content'), list):
+                    self.edit_diffs[call_id] = _edit_diffs(update['content'])
+                    while len(self.edit_diffs) > MAX_PENDING:
+                        self.edit_diffs.pop(next(iter(self.edit_diffs)))
             if update.get('status') in ('completed', 'failed'):
                 # the tool ended: revoke approvals before emitting the update event
                 self._tool_ended(call_id)
@@ -1793,6 +1840,8 @@ class Host:
                 self.tasks[task_id] = {'id': task_id, 'kind': _text(update.get('taskType'), 'task')[:40],
                                        'name': _text(update.get('name'), 'Background work')[:200],
                                        'started_at': self.clock(), 'can_stop': update.get('canStop') is not False}
+                if started_in := self.call_turns.get(update.get('toolCallId')):
+                    self.tasks[task_id]['turn'] = started_in
         elif kind == 'async_task_state_update' and update.get('state') not in ('running', 'pending'):
             if task_id == self._auto:
                 self._auto = None
@@ -1934,8 +1983,13 @@ class Host:
         if len(text) > MAX_PROMPT_CHARS:
             raise OpError('invalid', f'The prompt is longer than {MAX_PROMPT_CHARS} characters.')
         self._check_open()
-        if self.state != 'idle' or self.turn is not None:
+        if self.state != 'idle' or self.turn is not None or self._next_queued() is not None:
+            if request.get('queue') is True:
+                return self._queue_prompt(text, auth)
             raise OpError('busy', f'{self.name} is working. Stop it or wait for the turn to end.')
+        return self._send_prompt(text, auth, reply)
+
+    def _send_prompt(self, text, auth, reply):
         turn = {'token': uuid.uuid4().hex, 'started_at': self.clock(), 'sent': False, 'cancelling': False}
         reply = self._track_op(reply)
 
@@ -2002,6 +2056,134 @@ class Host:
             self._open_ops.discard(reply)
             raise OpError('gone', f'{self.prog} has stopped.') from None
         return PENDING
+
+    # the message queue ---------------------------------------------------------------------------------------------
+    # A message sent while a turn runs waits here, and the host sends it when the turn ends (B1930). The agent never
+    # sees a waiting message, so Cancel is exact and the message goes out once. An entry is 'held' after Stop, a
+    # failed send or a host restart: the host never sends a held entry; it waits until the user takes it back.
+    def _next_queued(self):
+        return next((entry for entry in self.queue if not entry['held']), None)
+
+    def _queue_prompt(self, text, auth):
+        self._commit(auth)
+        entry = {'id': uuid.uuid4().hex, 'text': text, 'time': self.clock(), 'held': False, 'sending': False,
+                 'unsure': False}
+        if len(self.queue) >= MAX_QUEUE or _size(self.queue + [entry]) > QUEUE_BYTES:
+            raise OpError('full', 'Too much text waits in the queue. Cancel a queued message or wait for the turn to end.')
+        self.queue.append(entry)
+        if not self._save_queue():
+            self.queue.remove(entry)
+            raise OpError('failed', 'Tether could not save the queued message, so it did not take it.')
+        self._emit_queue()
+        return {'queued': True, 'id': entry['id']}
+
+    def _emit_queue(self):
+        self.emit({'type': 'queue', 'queue': self.public_queue()})
+
+    def _send_next(self):
+        """Send the first queued message when nothing runs. Each pump calls this after it applied all input."""
+        entry = self._next_queued()
+        if entry is None or self.state != 'idle' or self.turn is not None or self._auto or self.pending \
+                or not self._open():
+            return
+
+        def sent(result=None, error=None):
+            if error is None:
+                self.queue.remove(entry)
+            else:  # not one whole line reached the agent. 'busy': it started a turn by itself, so try again after it
+                entry.update(sending=False, held=entry['held'] or error.code != 'busy')
+            self._save_queue()
+            self._emit_queue()
+
+        entry['sending'] = True
+        if not self._save_queue():  # after a crash, the old file would say that this message was never sent
+            entry['sending'] = False
+            self._hold_queue()
+            return
+        # a host that dies from here on cannot tell whether the agent has the message
+        try:
+            self._send_prompt(entry['text'], QUEUED, sent)
+        except OpError as exc:
+            sent(error=exc)
+
+    def _hold_queue(self):
+        """Stop: no message that waits now is sent any more."""
+        if self._next_queued() is None:
+            return
+        for entry in self.queue:
+            entry['held'] = True
+        self._save_queue()
+        self._emit_queue()
+
+    def unqueue(self, request, auth):
+        """Take back one message by id, or with ``held`` every message that will not be sent. Returns its text."""
+        self._check_session(request)
+        self._commit(auth)
+        if request.get('held') is True:
+            taken = [entry for entry in self.queue if entry['held'] and not entry['sending']]
+        else:
+            taken = [entry for entry in self.queue if entry['id'] == request.get('message')]
+            if not taken:
+                raise OpError('stale', 'This message is no longer in the queue.')
+            if taken[0]['sending']:
+                raise OpError('busy', f'{self.name} is receiving this message now.')
+        if taken:
+            self.queue = [entry for entry in self.queue if entry not in taken]
+            self._save_queue()
+            self._emit_queue()
+        return {'text': '\n\n'.join(entry['text'] for entry in taken), 'unsure': any(entry['unsure'] for entry in taken)}
+
+    def _queue_path(self):
+        return self.runtime_dir / f'{self.instance}.queue.json'
+
+    def _save_queue(self):
+        """Keep the queue in this instance's own file, so a host that dies loses no message. False when it failed."""
+        path = self._queue_path()
+        try:
+            if self.queue:
+                self._write_file(path, json.dumps({
+                    'session_id': self.session_id, 'pid': os.getpid(), 'start': self._start_ticks(os.getpid()),
+                    'queue': self.queue}))
+            else:
+                path.unlink(missing_ok=True)
+            return True
+        except OSError as exc:
+            self.say(f'could not save the message queue: {exc}')
+            return False
+
+    @staticmethod
+    def _start_ticks(pid):
+        try:
+            return str(procinfo.start_ticks(pid))
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def _load_queue(self):
+        """Take over the messages that an earlier host of this session left when it stopped. They are held: the user
+        decides, because the conversation may have moved on."""
+        found = []
+        for path in sorted(self.runtime_dir.glob('*.queue.json')):
+            try:
+                data = json.loads(path.read_text())
+                entries = [{'id': str(e['id']), 'text': str(e['text']), 'time': float(e['time']), 'held': True,
+                            'sending': False, 'unsure': bool(e['unsure'] or e['sending'])} for e in data['queue']]
+                running = self._start_ticks(int(data['pid']))
+                if data['session_id'] != self.session_id or running is not None and data['start'] in (None, running):
+                    continue  # another conversation, or a host that still runs
+                if len(self.queue) + len(entries) > MAX_QUEUE or _size(self.queue + entries) > QUEUE_BYTES:
+                    continue
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            self.queue += entries
+            found.append(path)
+        if not found:
+            return
+        self.queue.sort(key=lambda entry: entry['time'])
+        if self._save_queue():
+            for path in found:
+                path.unlink(missing_ok=True)
+        self.say(f'{len(self.queue)} queued message(s) were not sent before the restart')
+        self._emit_queue()
 
     def answer(self, request, auth, reply):
         """Answer one approval. It counts only once agy's pipe has the whole answer, and only if, when its first byte
@@ -2182,6 +2364,7 @@ class Host:
         if need_delivery:
             turn['cancelling'] = True
         claimed = self._take_pending(list(self.pending.values()))
+        self._hold_queue()
         if need_delivery:
             new_delivery = {
                 'turn': turn, 'state': 'queued', 'callers': 0, 'waiters': [], 'frame': None,
@@ -2375,12 +2558,12 @@ class Host:
         return PENDING
 
     def stop_task(self, task_id, auth, reply):
-        """Stop one background command of Claude; the turn goes on (B1788). Only a task that this host lists and that
+        """Stop one background command of Claude or Codex; the turn goes on (B1788). Only a task that this host lists and that
         the adapter can stop. It succeeds only when the adapter confirms the stop. A task has one open request at a
         time, so a late answer never adds up. reply(result=None, error=None) runs once."""
         self._check_open()
         task = self.tasks.get(task_id)
-        if self.agent != 'claude' or task is None:
+        if not self.adapted or task is None:
             raise OpError('stale', 'That task is not running.')
         if not task['can_stop']:
             raise OpError('unsupported', f'{self.name} cannot stop this task over a direct connection.')
@@ -2456,6 +2639,8 @@ class Host:
             return self.snapshot()
         if op == 'prompt':
             return self.prompt(request, client, reply)
+        if op == 'unqueue':
+            return self.unqueue(request, client)
         if op == 'answer':
             return self.answer(request, client, reply)
         if op == 'answer_elicitation':
@@ -2477,6 +2662,8 @@ class Host:
             self._check_session(request)
             self._check_open()
             self._commit(client)
+            if request.get('only_idle') and self.queue:
+                raise OpError('busy', 'A queued message waits in this tab. Cancel it or let it go out first.')
             if request.get('only_idle') and not self._idle():
                 raise OpError('busy', f'{self.name} is working. Wait until it finishes.')
             self._shutdown = 'close'
@@ -3208,12 +3395,12 @@ def _acp_agy_argv(agy, *, credential=None, full_auto=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Host one Antigravity or Claude tab driven over ACP.')
+    parser = argparse.ArgumentParser(description='Host one Antigravity, Claude or Codex tab driven over ACP.')
     parser.add_argument('--cwd', required=True)
     parser.add_argument('--resume', help='ACP session id (the agy conversation id) to resume')
     parser.add_argument('--config', action='append', help='KEY=VALUE, e.g. model=gemini-4-neon; repeatable')
     parser.add_argument('--pane', default=os.environ.get('TMUX_PANE'))
-    parser.add_argument('--agent', choices=('antigravity', 'claude'), default='antigravity')
+    parser.add_argument('--agent', choices=('antigravity', 'claude', 'codex'), default='antigravity')
     parser.add_argument('--agy', help='agy binary (default: the one Tether finds)')
     parser.add_argument('--credential', choices=('vertex',), default=None,
                         help='Antigravity credential route (default: Google sign-in)')
@@ -3233,6 +3420,11 @@ def main(argv=None):
             return 2
         if args.full_auto:
             config['mode'] = claude_acp.FULL_AUTO_MODE
+    elif args.agent == 'codex':
+        agy_argv = codex_acp.argv()
+        if not agy_argv:
+            print(codex_acp.NOT_INSTALLED, file=sys.stderr)
+            return 2
     else:
         agy_argv = _acp_agy_argv(args.agy, credential=args.credential, full_auto=args.full_auto)
     if not agy_argv:

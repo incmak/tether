@@ -122,6 +122,13 @@ def fingerprints():
                                                    # B1679's captures of a warning one space after the hints:
                                                    # test_codex_one_space checks them.
                                                    'codex_0.177.3_one_space', 'codex_0.180.0_one_space',
+                                                   # B1694's captures of the hint row while a reply streams:
+                                                   # test_codex_streaming checks them.
+                                                   'codex_0.177.3_streaming', 'codex_0.180.0_streaming',
+                                                   # B1815's screens during a /goal: test_codex_goal checks them.
+                                                   'codex_0.177.3_goal', 'codex_0.180.0_goal',
+                                                   # B1817's Plan mode screens during a turn: test_codex_plan_streaming checks them.
+                                                   'codex_0.177.3_plan_streaming', 'codex_0.180.0_plan_streaming',
                                                    # B1699's Plan mode captures: test_codex_plan_mode checks them.
                                                    'codex_0.177.3_plan_mode', 'codex_0.180.0_plan_mode',
                                                    # B1170's Codex 0.144.1 trust card (synthesised from its snapshot):
@@ -207,10 +214,15 @@ def fingerprints():
                                                    # B1382's agy 1.6.4 command choosers: test_agy_command_request checks
                                                    # them.
                                                    'antigravity_1.6.4_command',
+                                                   # B1288's agy 1.6.4 "!" drafts: test_agy_shell_mode checks them.
+                                                   'antigravity_1.6.4_shell_mode',
                                                    # B159's usage-limit menus: test_usage_limit_menu checks them.
                                                    'claude_2.1.358_usage_limit',
                                                    # B1334's /permissions menu: test_codex_key_binding checks it.
                                                    'codex_0.177.3_permissions',
+                                                   # B1287's shell command drafts: test_codex_shell_mode checks them.
+                                                   'codex_0.172.0_shell_mode',
+                                                   'codex_0.177.3_shell_mode',
                                                    # B1566's linked worktree trust cards: test_claude_screen_parsers
                                                    # checks them.
                                                    'claude_2.1.358_trust'))

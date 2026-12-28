@@ -4,6 +4,7 @@ import json
 import os
 from io import BytesIO
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -14,6 +15,7 @@ import agy_acp
 import ask_bridge
 import audit
 import claude_acp
+import codex_acp
 import paths
 import project_launch
 import restart_tab
@@ -21,6 +23,7 @@ import server
 import sleep_tabs
 import subagent_stop
 import test_agy_acp_host as hosts
+import test_agy_acp_wiring as wiring
 
 THREAD = '12345678-1234-1234-1234-123456789abc'
 OPTIONS = [{'id': 'model', 'currentValue': 'opus', 'options': [{'value': 'opus', 'name': 'Opus'}]},
@@ -166,6 +169,7 @@ class SwitchTests(unittest.TestCase):
         self.patch(claude_acp, 'refusal', return_value='')
         self.patch(restart_tab.sleep_state, 'check_thread_owner')
         self.patch(restart_tab.sleep_state, 'check_thread')
+        self.real_idle = restart_tab._require_idle
         self.idle = self.patch(restart_tab, '_require_idle')
         self.patch(restart_tab, '_folder', return_value='/srv/work')
         self.patch(restart_tab, 'default_shell', return_value='/bin/sh')
@@ -225,8 +229,12 @@ class SwitchTests(unittest.TestCase):
         self.assertTrue(self.done[2].endswith('--model opus --effort high --permission-mode plan'), self.done[2])
 
     def test_the_mode_is_always_named(self):
-        self.assertTrue(restart_tab._terminal_command(THREAD, 'default', None, 'default').endswith(
+        self.assertTrue(restart_tab._terminal_command('claude', THREAD, 'default', None, 'default').endswith(
             f'{THREAD} --permission-mode default'))
+        for mode, flags in codex_acp.MODE_FLAGS.items():
+            with self.subTest(mode=mode):
+                command = shlex.split(restart_tab._terminal_command('codex', THREAD, None, None, mode))
+                self.assertEqual(command[-len(flags):], list(flags))
 
     def test_a_direct_tab_without_a_known_mode_is_left_alone(self):
         self.entry.update(agent_channel='acp', acp_instance='d' * 32)
@@ -252,6 +260,13 @@ class SwitchTests(unittest.TestCase):
         self.idle.side_effect = [None, restart_tab.Refused(409, 'busy')]
         self.assertEqual(self.refused('acp'), 'busy')
 
+    def test_an_unsent_message_stops_the_switch_to_terminal(self):
+        self.entry.update(agent_channel='acp', acp_instance='d' * 32)
+        self.idle.side_effect = self.real_idle
+        with patch.object(restart_tab.terminal_input, 'verify'), \
+                patch.object(restart_tab.terminal_input, 'live_status', return_value={'state': 'Idle', 'closeHold': 'unsent'}):
+            self.assertEqual(self.refused('tui'), 'A message in this tab was not sent. Take it back first.')
+
     def test_refusals_change_nothing(self):
         self.assertEqual(self.refused('tui'), 'This tab already uses that connection.')
         self.trust.side_effect = ValueError('not trusted')
@@ -263,8 +278,8 @@ class SwitchTests(unittest.TestCase):
         self.idle.side_effect = None
         self.entry['pending_conversation'] = True
         self.assertIn('another chat', self.refused('acp'))
-        self.entry['agent'] = 'codex'
-        self.assertIn('Only Claude', self.refused('acp'))
+        self.entry['agent'] = 'antigravity'
+        self.assertIn('Only Claude and Codex tabs', self.refused('acp'))
         self.entry.update(agent='claude', pending_conversation=False, agent_channel='acp')
         with patch.object(agy_acp.POOL, 'connect', return_value=None):
             self.assertIn('could not reach', self.refused('tui'))
@@ -316,15 +331,34 @@ class RouteTests(unittest.TestCase):
                 patch.object(server.pane_transition, 'check'), patch.object(agy_acp, 'stop_turn') as stop, \
                 patch.object(server.subprocess, 'run') as run:
             body = {'session': '%7', 'thread': THREAD}
-            for path in sorted(server.CLAUDE_SCREEN_WRITES):
-                with self.subTest(path=path):
-                    self.assertEqual(self.post(path, body), (409, {'error': agy_acp.CLAUDE_SCREEN_WRITE_REFUSED}))
-            self.assertEqual(self.post('/mobile/api/key', dict(body, key='Enter')), (409, {'error': agy_acp.CLAUDE_SCREEN_WRITE_REFUSED}))
+            refused = (409, {'error': agy_acp.SWITCH_SCREEN_WRITE_REFUSED})
+            for agent in ('codex', 'claude'):
+                self.config['agent'] = agent
+                for path in sorted(server.CLAUDE_SCREEN_WRITES):
+                    with self.subTest(agent=agent, path=path):
+                        self.assertEqual(self.post(path, body), refused)
+                self.assertEqual(self.post('/mobile/api/key', dict(body, key='Enter')), refused)
             stop.assert_not_called()
             self.assertEqual(self.post('/mobile/api/key', dict(body, key='Escape', stop=True, turn='t1'))[0], 200)
             stop.assert_called_once_with(self.config, turn='t1')
         self.assertFalse([call for call in run.call_args_list if 'send-keys' in call.args[0]])
 
+    def test_queued_messages_come_back_by_id_and_on_stop(self):
+        body = {'session': '%7', 'thread': THREAD}
+        for agent in ('claude', 'codex', 'antigravity'):
+            self.config['agent'] = agent
+            with self.subTest(agent=agent), patch.object(server, 'current_sessions', return_value=[self.config]), \
+                    patch.object(server, 'settings', return_value=self.config), \
+                    patch.object(server.pane_transition, 'check'), patch.object(agy_acp, 'stop_turn'), \
+                    patch.object(agy_acp, 'take_unsent', return_value={'restored': 'later'}), \
+                    patch.object(agy_acp, 'unqueue', return_value={'text': 'later', 'unsure': False}) as unqueue:
+                self.assertEqual(self.post('/mobile/api/unqueue', dict(body, id='q1')), (200, {'text': 'later'}))
+                unqueue.assert_called_once_with(self.config, id='q1')
+                self.assertEqual(self.post('/mobile/api/unqueue', body)[0], 409)  # a page from before the queue
+                unqueue.side_effect = agy_acp.HostStale('This message is no longer in the queue.')
+                self.assertEqual(self.post('/mobile/api/unqueue', dict(body, id='q1'))[0], 409)
+                self.assertEqual(self.post('/mobile/api/key', dict(body, key='Escape', stop=True, turn='t1')),
+                                 (200, {'accepted': True, 'restored': 'later'}))
 
     def test_stop_on_a_background_task_reaches_the_host(self):
         body = {'session': '%7', 'thread': THREAD, 'id': 'b1'}
@@ -334,6 +368,63 @@ class RouteTests(unittest.TestCase):
                 patch.object(server.subagent_stop, 'stop', return_value={'ok': True, 'state': 'stopped'}) as stop:
             self.assertEqual(self.post('/mobile/api/subagent-stop', body), (200, {'ok': True, 'state': 'stopped'}))
         self.assertEqual(stop.call_args.args[:2], (self.config, 'b1'))
+
+
+class StartingTests(unittest.TestCase):
+    """A direct tab whose host does not answer yet, or has no session id yet, still opens as a normal chat (B1921)."""
+
+    READS = ('footer', 'live', 'subagents', 'search?q=x')
+    LOOKUPS = ('subagent?id=a1', 'subagent-task?id=b1', 'tool?id=t1', 'tool-image?id=t1', 'message-image?key=k1')
+
+    def setUp(self):
+        self.enterContext(patch.object(server.auth, 'MODE', 'token'))
+        self.enterContext(patch.object(server.auth, 'token', return_value='test-token'))
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.pool = agy_acp.HostPool()
+        self.addCleanup(self.pool.close_all)
+        self.enterContext(patch.object(agy_acp, 'POOL', self.pool))
+        self.enterContext(patch.object(paths, 'acp_runtime', return_value=self.folder))
+
+    def entry(self, agent):
+        base = {'id': '%7', 'tmux_session': 'main', 'label': 'main', 'position': '0.0', 'cwd': '/tmp', 'pane_pid': 1, 'pane_start': '1'}
+        return dict(base, **agy_acp.discover_pane('%7', pool=self.pool, runtime_dir=self.folder, agent=agent))
+
+    def get(self, entry, path):
+        handler = server.Handler.__new__(server.Handler)
+        handler.path = f'/mobile/api/{path}{"&" if "?" in path else "?"}session=%257'
+        handler.command, handler.client_address, handler.close_connection = 'GET', ('127.0.0.1', 0), False
+        handler.headers = {'Host': 'phone.test', 'Cookie': server.auth.COOKIE + '=' + server.auth.session_value()}
+        handler.respond = Mock()
+        with patch.object(server, 'sessions', return_value=[entry]), patch.object(server, 'settings', return_value=entry):
+            handler.do_GET()
+        handler.respond.assert_called_once()
+        return handler.respond.call_args.args[:2]
+
+    def check(self, agent, connected):
+        entry = self.entry(agent)
+        self.assertEqual('acp_instance' in entry, connected)
+        self.assertNotIn('transcript', entry)
+        status, chat = self.get(entry, 'chat')
+        self.assertEqual(status, 200)
+        self.assertEqual({key: chat[key] for key in ('messages', 'thread', 'agent', 'writable', 'session', 'agent_channel')},
+                         {'messages': [], 'thread': None, 'agent': agent, 'writable': False, 'session': '%7', 'agent_channel': 'acp'})
+        self.assertNotIn('unsupported', chat)
+        for path in self.READS:
+            with self.subTest(agent=agent, connected=connected, path=path):
+                self.assertEqual(self.get(entry, path)[0], 200)
+        for path in self.LOOKUPS:  # nothing to find yet: a refusal, not a dropped connection
+            with self.subTest(agent=agent, connected=connected, path=path):
+                self.assertIn('error', self.get(entry, path)[1])
+
+    def test_a_host_that_does_not_answer_yet(self):
+        for agent in agy_acp.ADAPTED:
+            self.check(agent, connected=False)
+
+    def test_a_host_without_a_session_id_yet(self):
+        host = wiring._FakeHostServer(self.folder, pane='%7', session_id=None)
+        self.addCleanup(host.close)
+        for agent in agy_acp.ADAPTED:
+            self.check(agent, connected=True)
 
 
 class StopTaskTests(unittest.TestCase):

@@ -1,6 +1,7 @@
 """Sweep Done tasks using continuous idle, activity and view observations."""
 import subprocess
 import sys
+import threading
 import time
 
 import backlog_release
@@ -17,9 +18,11 @@ class Closer:
         self.now = now
         self.timers = {}
         self.generation = 0
+        self._reset_lock = threading.Lock()
 
     def reset(self):
-        self.generation += 1
+        with self._reset_lock:
+            self.generation += 1
 
     def _signature(self, pane, tree, backlog, user_prompt_at, activity, viewed):
         members = [pane, *sorted(tree.children(pane))]

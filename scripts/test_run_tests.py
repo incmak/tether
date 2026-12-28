@@ -232,6 +232,86 @@ def load_tests(loader, tests, pattern):
         self.assertIn('FAILED (errors=1)', out)
         self.assertIn('run: test IDs differ (missing: test_unscheduled_b510.T.test_ok; extra: none)', out)
 
+    def many_tests(self, count, body='pass'):
+        return 'import unittest\n\nclass T(unittest.TestCase):\n' + ''.join(
+            f'    def test_{number:03}(self):\n        {body}\n' for number in range(count))
+
+    def test_parallel_runs_each_test_of_a_split_module_once(self):
+        log = "open('ran', 'a').write(f'{self.id()} {__import__(\"os\").getpid()}\\n')"
+        count = 2 * run_tests.PART_TESTS + 1
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            code, out = self.run_folder({'test_many.py': self.many_tests(count, log)}, '--jobs', '2', folder=folder)
+            self.assertEqual(code, 0, out)
+            self.assertIn(f'Ran {count} tests in 1 modules', out)
+            rows = [line.split() for line in (folder / 'ran').read_text().splitlines()]
+        self.assertEqual(sorted(name for name, _ in rows), [f'test_many.T.test_{n:03}' for n in range(count)])
+        self.assertEqual(len({pid for _, pid in rows}), 3)
+
+    def test_parallel_reports_a_failure_and_a_timeout_in_a_split_module(self):
+        source = self.many_tests(run_tests.PART_TESTS + 1)
+        failing = source + '\n    def test_zzz(self):\n        self.fail("real")\n'
+        code, out = self.run_folder({'test_many.py': failing}, '--jobs', '2', '--label-flaky')
+        self.assertEqual(code, 1, out)
+        self.assertIn('--- test_many (part 2 of 2) ---', out)
+        self.assertRegex(out, r'failed\s+test_many\.T\.test_zzz')
+        hanging = source + '\n    def test_zzz(self):\n        __import__("threading").Event().wait()\n'
+        env = dict(os.environ, TETHER_TEST_MODULE_SECONDS='1')
+        code, out = self.run_folder({'test_many.py': hanging}, '--jobs', '2', env=env)
+        self.assertEqual(code, 1, out)
+        self.assertIn('test_many (part 2 of 2): timed out after 1 s', out)
+
+    def test_parts_cover_every_test_once_in_order(self):
+        for count in (1, 50, 51, 647):
+            for parts in (1, 2, 7, 13):
+                tests = list(range(count))
+                self.assertEqual([test for part in range(parts) for test in run_tests.part_of(tests, part, parts)], tests)
+
+    def test_parallel_whole_run_detects_a_part_that_was_never_scheduled(self):
+        module_parts = run_tests.module_parts
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / 'test_many_b1877.py').write_text(self.many_tests(run_tests.PART_TESTS + 1))
+            stream = io.StringIO()
+            cwd = Path.cwd()
+            with patch.object(run_tests, 'module_parts', lambda *args: list(module_parts(*args))[1:]), \
+                    patch.dict(sys.modules), patch.object(sys, 'path', sys.path.copy()), \
+                    patch.object(sys, 'stderr', stream):
+                try:
+                    code = run_tests.main([str(folder), '--jobs', '2'])
+                finally:
+                    os.chdir(cwd)
+        self.assertEqual(code, 1, stream.getvalue())
+        self.assertIn('run: test IDs differ (missing: test_many_b1877.T.test_000', stream.getvalue())
+
+    def test_a_busy_machine_gets_fewer_jobs(self):
+        for load, own, allowed in ((0, 0, 12), (44, 12, 12), (92, 12, 4), (76, 12, 6), (900, 0, 2)):
+            with self.subTest(load=load, own=own):
+                self.assertEqual(run_tests.jobs_for_load(12, load, own, 32), allowed)
+        self.assertEqual(run_tests.jobs_for_load(1, 900, 0, 32), 1)
+
+    def test_a_job_waits_while_the_machine_is_busy_and_starts_when_another_ends(self):
+        workers = run_tests.ModuleWorkers(3)
+        with patch.object(os, 'getloadavg', return_value=(1000, 0, 0)), patch.object(os, 'cpu_count', return_value=4):
+            workers.acquire()
+            workers.acquire()
+            waiting = threading.Event()
+            waited = workers.slots.wait
+
+            def wait(timeout):
+                waiting.set()
+                return waited(timeout)
+
+            with patch.object(workers.slots, 'wait', wait):
+                third = threading.Thread(target=workers.acquire)
+                third.start()
+                self.assertTrue(waiting.wait(10))
+                self.assertEqual(workers.running, 2)
+                workers.release()
+                third.join(10)
+        self.assertFalse(third.is_alive())
+        self.assertEqual((workers.running, workers.fewest), (2, 2))
+
     def test_group_modules_rejects_an_untagged_discovery_suite(self):
         child = unittest.TestSuite([RunTests('test_all_pass')])
         with self.assertRaisesRegex(ValueError, 'could not identify the module for discovery suite 1'):

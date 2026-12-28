@@ -40,13 +40,13 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 interface TaskModel { id: string; label: string }
 // No antigravity key: agy is not installed, or the list came from an older server.
 // antigravity_loading: the server is reading `agy models` for the current sign-in; the list may grow soon.
-type TaskModels = Record<'claude' | 'codex', TaskModel[]> & { antigravity?: TaskModel[]; antigravity_loading?: boolean; claude_direct?: boolean }
+type TaskModels = Record<'claude' | 'codex', TaskModel[]> & { antigravity?: TaskModel[]; antigravity_loading?: boolean; claude_direct?: boolean; codex_direct?: boolean }
 // The model list comes from the server (claude aliases, the Codex model cache). Keep the last list for an instant first paint.
 // The Antigravity list belongs to the server's current sign-in, which may have changed: keep only that agy is there.
 const cachedTaskModels = (): TaskModels | null => {
   try {
     const saved = JSON.parse(localStorage.getItem('tether.newTask.models') ?? 'null') as TaskModels | null
-    return saved && { claude: saved.claude, codex: saved.codex, claude_direct: saved.claude_direct, ...(saved.antigravity ? { antigravity: [] } : {}) }
+    return saved && { claude: saved.claude, codex: saved.codex, claude_direct: saved.claude_direct, codex_direct: saved.codex_direct, ...(saved.antigravity ? { antigravity: [] } : {}) }
   } catch { return null }
 }
 const lastModel = (agent: Worker) => { try { return localStorage.getItem(`tether.newTask.model.${agent}`) ?? '' } catch { return '' } }
@@ -121,9 +121,9 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
   const lostText = agyLost ? 'Antigravity is not available on this server now. Choose another agent.' : ''
   const worker: Worker = agent === 'shell' ? 'claude' : agent
   const shell = agent === 'shell'
-  // Claude without a terminal screen (server/claude_acp.py). The choice is remembered like the agent and the model.
+  // Claude or Codex without a terminal screen (server/claude_acp.py, server/codex_acp.py). The choice is remembered like the agent and the model.
   const [directPick, setDirectPick] = useState(lastDirect)
-  const canDirect = kind !== 'session' && agent === 'claude' && !!models?.claude_direct
+  const canDirect = kind !== 'session' && (agent === 'claude' && !!models?.claude_direct || agent === 'codex' && !!models?.codex_direct)
   const [reviewPick, setReview] = useState<Review>('off')
   const review: Review = reviewPick
   // '' = the agent's own default. A remembered model that left the list falls back to the default.
@@ -161,8 +161,8 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
     const load = (tries: number) => api<TaskModels>('task-models', {}, abort.signal).then(result => {
       setModels(result)
       try {
-        const { claude, codex, antigravity, claude_direct } = result
-        localStorage.setItem('tether.newTask.models', JSON.stringify({ claude, codex, claude_direct, ...(antigravity ? { antigravity: [] } : {}) }))
+        const { claude, codex, antigravity, claude_direct, codex_direct } = result
+        localStorage.setItem('tether.newTask.models', JSON.stringify({ claude, codex, claude_direct, codex_direct, ...(antigravity ? { antigravity: [] } : {}) }))
       } catch { /* private mode */ }
       if (result.antigravity_loading && tries > 0) timer = window.setTimeout(() => load(tries - 1), 2500)
     }).catch(() => { /* keep the cached list; Default always works */ })

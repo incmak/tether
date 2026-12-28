@@ -10,7 +10,7 @@ The agent stays in tmux when you leave your desk.
 - Answer approval and folder-trust prompts with their real options.
 - Switch between agent sessions and shell tabs.
 - Attach photos and files, select models, and view usage reports.
-- Use `!command` for shell commands in the session's folder.
+- Use `!command` for shell commands in the session's folder (Claude Code and Codex).
 - Keep one backlog across all sessions that you, Claude Code and Codex can all add to.
 - Use dictation and push notifications where supported.
 
@@ -67,7 +67,7 @@ See the [Claude Code marketplace docs](https://code.claude.com/docs/en/plugin-ma
 The setup skills install the latest stable release by default. To prepare a release without a checkout:
 
 ```sh
-curl -fL https://raw.githubusercontent.com/incmak/tether/v0.3.0/integrations/claude/tether/skills/setup/bootstrap.py -o tether-bootstrap.py
+curl -fL https://raw.githubusercontent.com/incmak/tether/v0.4.0/integrations/claude/tether/skills/setup/bootstrap.py -o tether-bootstrap.py
 python3 tether-bootstrap.py
 python3 ~/.local/share/tether/current/install.py --plan --json --no-build-ui
 python3 ~/.local/share/tether/current/install.py --apply --json --no-build-ui
@@ -95,6 +95,7 @@ Ports occupied by other users count as taken.
 The units are `tether.service`, `tether-terminal.service`, and `tether-voice.service`; optional units exist only when enabled.
 `install.py` gives `tether.service` `CPUWeight=1000`.
 For an existing install, run `systemctl --user set-property tether.service CPUWeight=1000` to apply and save the weight without a restart.
+The service also gives the tmux server this weight when the server is alone in its systemd scope and still has the default weight.
 Existing `mobile-tmux*.service` units stay untouched unless you add `--replace-legacy`, which disables and stops them.
 The old `server/deploy/install.py` entry point still works.
 To run without a service, use `python3 server/server.py` after the UI build.
@@ -140,6 +141,9 @@ App Store app's bundled CLI. If Tether cannot run the CLI, add the Serve name to
 
 For a trusted LAN, `MOBILE_TMUX_HOST=0.0.0.0` allows token access over the network.
 Plain HTTP sends the token and chat without encryption. Push notifications and home-screen installation need HTTPS.
+Plain HTTP is also slower with many chats open. Over HTTP/1.1 a browser opens at most 6 connections to one server,
+for all its tabs together. So each Tether window keeps a live connection for 2 chats, and the other chats it shows
+check for news every few seconds. An HTTPS front that speaks HTTP/2, such as Tailscale Serve, has no such limit.
 On a phone or tablet, open `/chat/` and use “Add to Home Screen” where the browser supports it.
 
 ### Tailscale Serve sign-in
@@ -271,11 +275,13 @@ Set `MOBILE_TMUX_DEV_PREVIEW_PORTS` to change the pool (`7700-7704`), or to `off
 ## Commit gate
 
 Install the Git commit gate from the worktree with `python3 server/commit_gate.py install-hook`. It checks the final
-`Verified:` line for Claude, Codex and terminal commits, using the mode in Settings › Commit & merge. If you already have your
+`Verified:` line for Claude, Codex, Antigravity and terminal commits, using the mode in Settings › Commit & merge. If you already have your
 own `commit-msg` hook, the installer gives you a line to add before the hook exits with status 0. Add
 `--uninstall` to remove the Tether hooks. Both forms let the commit through if the gate takes more than 10 seconds.
 The installer also adds `post-commit` and `post-merge` hooks. They record each landed commit, so a review can
 still find it after `git gc` rewrites the reflog.
+For an agent's cherry-pick, rebase or `commit --no-verify`, which skip `commit-msg`, that record also names the
+conversation, so the review request names the right commit and worktree. A merge or a fast-forward does not name it.
 For the line in your own hook, the helper uses `python3` unless you set `TETHER_PYTHON`.
 
 ## Review gate
@@ -454,6 +460,28 @@ For advanced service settings, add `Environment=NAME=value` to a systemd user ov
 | `MOBILE_TMUX_CONFIG` | `~/.config/mobile-tmux` | Access token and push keys. |
 | `MOBILE_TMUX_TMUX` | Found on `PATH` | Path to the tmux executable. |
 | `TMUX_CHAT_DIST` | `<repo>/ui/dist` | Override the React UI build folder. |
+| `TETHER_CHILD_PYTHON` | The server's Python | Python that hooks, saved commands and helper programs use when the server itself runs on another one. |
+
+### Many open tabs: free-threaded Python
+
+With about 100 open tabs or more, Python's interpreter lock becomes the limit: background checks and page requests wait for each other.
+A free-threaded Python 3.14 build runs them at the same time. The code and the data files stay the same.
+
+1. Install a free-threaded CPython 3.14 in its own folder. Name the program `python3.14`, not `python3.14t`: Antigravity tabs started before this version accept only that name. Use a real file or a hard link, not a symbolic link to `python3.14t`.
+2. If you use push, install its packages for that build. A compiled package without free-threading support turns the lock on again.
+3. Keep your system Python as `TETHER_CHILD_PYTHON`, so hooks and saved commands do not change. Give the path that they already use: a different path changes every saved command.
+4. Add a systemd user override for `tether.service`, then run `systemctl --user daemon-reload` and restart the service:
+
+```ini
+[Service]
+ExecStart=
+ExecStart="/path/to/python3.14" "/path/to/tether/server/server.py"
+Environment="TETHER_CHILD_PYTHON=/usr/bin/python3"
+Environment="PYTHON_THREAD_INHERIT_CONTEXT=0"
+```
+
+The service log shows one `Server Python` line at each start. It must say `interpreter lock off`.
+To go back, remove the override, reload and restart.
 
 ## Live mode workers
 

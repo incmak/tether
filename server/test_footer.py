@@ -553,6 +553,12 @@ class ModeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'not offered'):
             self.run_cycle(cycle, 0, 'auto')
 
+    def test_missing_plan_mode_names_the_plan_command(self):
+        # The real cycle of a Claude 2.1.358 session where /plan opens a sidebar (B1558).
+        cycle = [{'mode': mode, 'mode_row': mode} for mode in ('⏸ manual mode on', '⏵⏵ accept edits on', '⏵⏵ auto mode on')]
+        with self.assertRaisesRegex(RuntimeError, '^Send /plan and your task instead.*no Plan mode to switch to'):
+            self.run_cycle(cycle, 0, 'plan')
+
     def test_claude_337_mode_screens(self):
         for name, mode in (('manual', 'default'), ('accept_edits', 'accept'), ('plan', 'plan'), ('auto', 'auto')):
             for width in (120, 60):

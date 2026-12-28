@@ -94,13 +94,12 @@ export function VerificationCard({
     <section className="ff-panel vc-panel" aria-labelledby={headingId}>
       <div className="ff-panel-head">
         <h3 id={headingId}>Reviews &amp; verification</h3>
-        {notChecked ? (
-          <span className="vc-pill is-danger">Not checked</span>
-        ) : tc?.reviews_gate && tc.reviews_gate !== 'none' ? (
+        {tc?.reviews_gate && tc.reviews_gate !== 'none' && (
           <span className={`vc-pill is-${reviewBadgeTone(tc.reviews_gate)}`}>
             {tc.reviews_label || verdictLabel(tc.reviews_gate)}
           </span>
-        ) : null}
+        )}
+        {notChecked && <span className="vc-pill is-danger">Not checked</span>}
       </div>
       {stale && receipt && (
         <p className="vc-muted">Could not refresh; showing last check.</p>
@@ -225,7 +224,7 @@ export function VerificationCard({
         </div>
 
         {notChecked && (
-          <div className="vc-not-checked" role="alert">
+          <div className="vc-not-checked">
             <AlertTriangle size={14} className="vc-nc-icon" aria-hidden="true" />
             <div className="vc-nc-body">
               <b>Not checked</b>

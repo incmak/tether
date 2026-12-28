@@ -451,6 +451,7 @@ class AgentTabsTests(unittest.TestCase):
     def test_an_acp_start_is_not_checked_again(self):
         self.running.return_value = None
         with patch.object(agent_tabs, 'START_WAIT', 0), \
+                patch.object(delegate.antigravity_provider, 'status', return_value={'agy_installed': True}), \
                 patch.object(delegate, 'start', return_value=('%15', 'Task')) as start:
             status, _ = self.request({'action': 'start', 'agent': 'antigravity', 'channel': 'acp', 'message': 'Go'})
         self.assertEqual(status, 201)

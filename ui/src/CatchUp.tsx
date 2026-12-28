@@ -2,7 +2,7 @@
 // or the session), broken outcomes, stalled/looping working tabs, active file collisions, then turns that finished
 // since you looked, then healthy working tabs behind one button.
 import { useId, useState } from 'react'
-import { AlertTriangle, Check, CheckCheck, ChevronDown, ChevronRight, GalleryVerticalEnd, GitMerge, ListChecks } from 'lucide-react'
+import { AlertTriangle, Check, CheckCheck, ChevronRight, GalleryVerticalEnd, GitMerge, ListChecks } from 'lucide-react'
 import type { BrokenOutcome, CollisionGroup, Pane } from './api'
 import type { Prefs } from './prefs'
 import { SortButton } from './Attention'
@@ -92,7 +92,7 @@ export function CatchUp({
         {waiting > 1 && <SortButton order={prefs.waitingOrder ?? 'oldest'} onOrder={waitingOrder => update(() => ({ waitingOrder }))} />}
         {onDeck && asks > 0 && <button type="button" className="icon-button waiting-sort" aria-label="Answer one by one" title="Answer one by one" onClick={onDeck}><GalleryVerticalEnd size={15} aria-hidden="true" /></button>}
       </h2>
-      {shownGoals.map(goal => <GoalBlock key={goal.key} goal={goal} now={now} selected={selected} nameOf={nameOf} onOpen={onOpen} />)}
+      {shownGoals.map(goal => <GoalBlock key={goal.key} goal={goal} now={now} selected={selected} paneById={paneById} openReviews={openReviews} setOpenReviews={setOpenReviews} nameOf={nameOf} onOpen={onOpen} />)}
       {brokenOutcomes.length > 0 && <ul className="catchup-rows catchup-outcomes">
         {brokenOutcomes.map(item => <li key={item.id} className="catchup-outcome">
           <AlertTriangle size={14} className="catchup-outcome-icon" aria-hidden="true" />
@@ -130,9 +130,7 @@ export function CatchUp({
         {unread.length > 0 && <button type="button" className="icon-button waiting-sort" aria-label="Mark all finished as read" title="Mark all as read" onClick={markRead}><CheckCheck size={15} aria-hidden="true" /></button>}
       </h2>
       <ul className="catchup-rows">{shownFinished.map(pane => {
-        const rs = pane.review_summary
-        const nc = pane.not_checked?.trim()
-        const hasReviewInfo = Boolean(rs || nc)
+        const hasReviewInfo = reviewParts(pane).length > 0
         const sessionName = sessions.find(session => session.id === pane.tmux_session)?.name
         if (!hasReviewInfo) {
           return <li key={pane.id}><button type="button" className="catchup-row" aria-current={pane.id === selected ? 'page' : undefined} onClick={() => { setKept({ id: pane.id, finished: pane.finished ?? 0 }); onOpen(pane) }}>
@@ -143,46 +141,15 @@ export function CatchUp({
           </button></li>
         }
         const expanded = Boolean(openReviews[pane.id])
-        const detailId = `${ids.finished}-rev-${pane.id.replace(/[^a-zA-Z0-9_-]/g, '')}`
-        return <li key={pane.id} className="catchup-finished-has-review">
+        return <li key={pane.id} className="catchup-has-review-line">
           <button type="button" className="catchup-row" aria-current={pane.id === selected ? 'page' : undefined} onClick={() => { setKept({ id: pane.id, finished: pane.finished ?? 0 }); onOpen(pane) }}>
             <span className="catchup-dot done" aria-hidden="true" />
             <span className="catchup-tab"><span className="catchup-name">{nameOf(pane)}</span><ContextMark warning={contextWarning(pane)} /></span>
             <span className="catchup-age"><span className="visually-hidden">finished </span>{age(pane.finished ?? now, now)}</span>
             <span className="catchup-next">{sessionName}</span>
           </button>
-          <div className="catchup-rev-bar">
-            {rs?.label && <span className={`catchup-rev-chip is-${reviewBadgeTone(rs.status)}`}>{rs.label}</span>}
-            {nc && <span className="catchup-rev-chip is-danger">Not checked</span>}
-            <button
-              type="button"
-              className="catchup-rev-toggle"
-              aria-expanded={expanded}
-              aria-controls={detailId}
-              onClick={() => setOpenReviews(prev => ({ ...prev, [pane.id]: !prev[pane.id] }))}
-            >
-              <span>{expanded ? 'Hide details' : 'Details'}</span>
-              {expanded ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
-            </button>
-          </div>
-          {expanded && <div id={detailId} className="catchup-rev-details">
-            {nc && <p className="catchup-rev-nc"><b>Not checked:</b> {nc}</p>}
-            {rs && rs.reviewers.length > 0 && <ul className="catchup-rev-list">
-              {rs.reviewers.map(rev => {
-                const target = paneById.get(rev.pane)
-                const tone = reviewBadgeTone(rev.verdict)
-                return <li key={rev.pane || `${rev.agent}:${rev.name}`} className="catchup-rev-item">
-                  <span className="catchup-rev-agent">{rev.agent}</span>
-                  {target ? (
-                    <button type="button" className="catchup-rev-link" onClick={() => onOpen(target)}>{rev.name || rev.pane}</button>
-                  ) : (
-                    <span className="catchup-rev-name">{rev.name || rev.pane}</span>
-                  )}
-                  <span className={`catchup-rev-chip is-${tone}`}>{rev.label || verdictLabel(rev.verdict)}</span>
-                </li>
-              })}
-            </ul>}
-          </div>}
+          <ReviewBar pane={pane} name={nameOf(pane)} expanded={expanded} paneById={paneById}
+            onToggle={() => setOpenReviews(prev => ({ ...prev, [pane.id]: !prev[pane.id] }))} onOpen={onOpen} />
         </li>
       })}</ul>
       {hidden > 0 && <button type="button" className="catchup-more" aria-expanded={allFinished} onClick={() => setAllFinished(!allFinished)}>{allFinished ? 'Show fewer' : `+${hidden} more`}</button>}
@@ -212,8 +179,97 @@ export function CatchUp({
   </div>
 }
 
+// "N linked" (waiting) says nothing you can act on, so it does not earn a control.
+const reviewParts = (pane: Pane) => [
+  pane.review_summary && pane.review_summary.status !== 'waiting' ? pane.review_summary.label : '',
+  pane.not_checked?.trim() ? 'Not checked' : '',
+].filter(Boolean)
+
+function ReviewBar({
+  pane,
+  name,
+  compact = false,
+  expanded,
+  paneById,
+  onToggle,
+  onOpen,
+}: {
+  pane: Pane
+  name: string
+  compact?: boolean
+  expanded: boolean
+  paneById: Map<string, Pane>
+  onToggle: () => void
+  onOpen: (pane: Pane) => void
+}) {
+  const detailId = useId()
+  const rs = pane.review_summary
+  const nc = pane.not_checked?.trim()
+  const summary = reviewParts(pane).join(' · ')
+  const canExpand = Boolean(nc || (rs && rs.reviewers.length > 0))
+  if (!summary || !canExpand) return null
+  const alert = Boolean(rs && reviewBadgeTone(rs.status) === 'danger')
+  return <>
+    <button
+      type="button"
+      className={`catchup-rev-toggle${alert ? ' is-danger' : ''}`}
+      title={summary}
+      aria-expanded={expanded}
+      aria-controls={expanded ? detailId : undefined}
+      aria-label={`${summary}, review details for ${name}`}
+      onClick={onToggle}
+    >
+      {alert && <AlertTriangle size={13} aria-hidden="true" />}
+      {!compact && <span>{summary}</span>}
+      <ChevronRight size={14} className="chevron" aria-hidden="true" />
+    </button>
+    {expanded && <div id={detailId} className="catchup-rev-details">
+      {nc && <p className="catchup-rev-nc"><b>Not checked:</b> {nc}</p>}
+      {rs && rs.reviewers.length > 0 && <ul className="catchup-rev-list">
+        {rs.reviewers.map(rev => {
+          const target = paneById.get(rev.pane)
+          const tone = reviewBadgeTone(rev.verdict)
+          const revLabel = rev.label || verdictLabel(rev.verdict)
+          return <li key={rev.pane || `${rev.agent}:${rev.name}`} className="catchup-rev-item">
+            <span className="catchup-rev-agent">{rev.agent}</span>
+            {target ? (
+              <button
+                type="button"
+                className="catchup-rev-link"
+                aria-label={`Open ${rev.agent} reviewer ${rev.name || rev.pane}, ${revLabel}`}
+                onClick={() => onOpen(target)}
+              >{rev.name || rev.pane}</button>
+            ) : (
+              <span className="catchup-rev-name">{rev.name || rev.pane}</span>
+            )}
+            <span className={`catchup-rev-chip is-${tone}`}>{revLabel}</span>
+          </li>
+        })}
+      </ul>}
+    </div>}
+  </>
+}
+
 // One goal: its name (and its session, for a stack), then each tab that waits, with the ask and its age.
-function GoalBlock({ goal, now, selected, nameOf, onOpen }: { goal: Goal; now: number; selected?: string; nameOf: (pane: Pane) => string; onOpen: (pane: Pane) => void }) {
+function GoalBlock({
+  goal,
+  now,
+  selected,
+  paneById,
+  openReviews,
+  setOpenReviews,
+  nameOf,
+  onOpen,
+}: {
+  goal: Goal
+  now: number
+  selected?: string
+  paneById: Map<string, Pane>
+  openReviews: Record<string, boolean>
+  setOpenReviews: React.Dispatch<React.SetStateAction<Record<string, boolean>>>
+  nameOf: (pane: Pane) => string
+  onOpen: (pane: Pane) => void
+}) {
   const id = useId()
   return <section className="catchup-goal" aria-labelledby={id}>
     <h3 className="catchup-goal-head" id={id}><span className="catchup-goal-name">{goal.name}</span>{goal.stack && <span className="catchup-goal-session"><span className="visually-hidden">, stack in </span>{goal.session}</span>}<span className="catchup-goal-count">{goal.panes.length}<span className="visually-hidden"> waiting</span></span></h3>
@@ -221,13 +277,21 @@ function GoalBlock({ goal, now, selected, nameOf, onOpen }: { goal: Goal; now: n
       const since = waitedSince(pane), waited = age(since, now), name = nameOf(pane), urgent = !!pane.ask?.urgent
       const next = pane.ask?.next || (pane.state === 'Approval' ? 'Approval' : 'Question')
       const context = contextWarning(pane)
-      return <li key={pane.id}><button type="button" className="catchup-row" aria-current={pane.id === selected ? 'page' : undefined}
-        aria-label={`${urgent ? 'Urgent: ' : ''}${name}${context ? `, ${context.label}` : ''}, waited ${waited}. ${next}`} onClick={() => onOpen(pane)}>
-        <span className={`catchup-dot need${pane.ask?.opened ? ' opened' : ''}${urgent ? ' urgent' : ''}`} aria-hidden="true" />
-        <span className="catchup-tab"><span className="catchup-name">{name}</span><ContextMark warning={context} /></span>
-        <span className={since && now - since >= LATE ? 'catchup-age late' : 'catchup-age'}>{waited}</span>
-        <span className="catchup-next" title={next}>{next}</span>
-      </button></li>
+      const parts = reviewParts(pane)
+      const canExpand = Boolean(pane.not_checked?.trim() || (pane.review_summary && pane.review_summary.reviewers.length > 0))
+      const hasReviewInfo = parts.length > 0 && canExpand
+      const rowExtra = hasReviewInfo ? `. ${parts.join(', ')}` : ''
+      return <li key={pane.id} className={hasReviewInfo ? 'catchup-has-review' : undefined}>
+        <button type="button" className="catchup-row" aria-current={pane.id === selected ? 'page' : undefined}
+          aria-label={`${urgent ? 'Urgent: ' : ''}${name}${context ? `, ${context.label}` : ''}, waited ${waited}. ${next}${rowExtra}`} onClick={() => onOpen(pane)}>
+          <span className={`catchup-dot need${pane.ask?.opened ? ' opened' : ''}${urgent ? ' urgent' : ''}`} aria-hidden="true" />
+          <span className="catchup-tab"><span className="catchup-name">{name}</span><ContextMark warning={context} /></span>
+          <span className={since && now - since >= LATE ? 'catchup-age late' : 'catchup-age'}>{waited}</span>
+          <span className="catchup-next" title={next}>{next}</span>
+        </button>
+        {hasReviewInfo && <ReviewBar pane={pane} name={name} compact expanded={Boolean(openReviews[pane.id])} paneById={paneById}
+          onToggle={() => setOpenReviews(prev => ({ ...prev, [pane.id]: !prev[pane.id] }))} onOpen={onOpen} />}
+      </li>
     })}</ul>
   </section>
 }

@@ -7,7 +7,8 @@ import './CodexRuns.css'
 export type CodexRunState = 'starting' | 'running' | 'stalled' | 'done' | 'failed'
 export interface CodexRunStep { at: number; kind: 'tool' | 'message' | 'thinking'; text: string }
 export interface CodexRun { id: string; pid: number; started: number; cwd: string; prompt: string; steps: CodexRunStep[]; state: CodexRunState; last_activity: number; final: string | null }
-export interface CodexRuns { pane: string; running: number; runs: CodexRun[] }
+// scanning: the server's first process scan has not finished; the runs are not known yet.
+export interface CodexRuns { pane: string; running: number; runs: CodexRun[]; scanning?: boolean }
 
 const LIVE: CodexRunState[] = ['starting', 'running', 'stalled']
 const STATE_LABEL: Record<CodexRunState, string> = { starting: 'Starting', running: 'Running', stalled: 'Stalled', done: 'Done', failed: 'Failed' }
@@ -26,6 +27,7 @@ export function useCodexRuns(api: Api, pane: string, enabled: boolean) {
       if (document.hidden) return
       api<CodexRuns>(`codex-runs?session=${encodeURIComponent(pane)}`, undefined, controller.signal).then(result => {
         if (stopped) return
+        if (result.scanning) { timer = setTimeout(read, 3000); return }  // keep what is shown until the scan ends
         setValue(result.pane === pane ? result : null)
         timer = setTimeout(read, result.runs.some(run => LIVE.includes(run.state)) ? 3000 : 15000)
       }, () => { if (!stopped) timer = setTimeout(read, 15000) })

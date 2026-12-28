@@ -103,10 +103,11 @@ def _parse(path, force=False):
     try:
         stat = path.stat()
         key = (str(path), stat.st_size, stat.st_mtime_ns)
-        cached = _parsed.get(str(path))
-        if not force and cached and cached[0] == key:
-            _parsed.move_to_end(str(path))
-            return cached[1]
+        with _lock:
+            cached = _parsed.get(str(path))
+            if not force and cached and cached[0] == key:
+                _parsed.move_to_end(str(path))
+                return cached[1]
         with path.open('rb') as stream:
             head = stream.read(HEAD)
             offset = max(0, stat.st_size - TAIL)
@@ -167,10 +168,11 @@ def _parse(path, force=False):
                         any(value['steps'][-1][key] != step[key] for key in ('kind', 'text'))):
                     value['steps'].append(step)
                     value['steps'] = value['steps'][-6:]
-    _parsed[str(path)] = (key, value)
-    _parsed.move_to_end(str(path))
-    while len(_parsed) > 128:
-        _parsed.popitem(last=False)
+    with _lock:
+        _parsed[str(path)] = (key, value)
+        _parsed.move_to_end(str(path))
+        while len(_parsed) > 128:
+            _parsed.popitem(last=False)
     return value
 
 
@@ -303,7 +305,13 @@ def get(handler, choose):
             cached = _fresh(pid, time.time())
             runs = copy.deepcopy(cached['answer']) if cached else None
         if runs is None:
-            codex_level.PROCESSES.read()  # can scan /proc for seconds: never under _lock
+            try:
+                codex_level.PROCESSES.read()  # can scan /proc for seconds: never under _lock
+            except TimeoutError:
+                # The first scan after a restart can outlast the wait on a busy host. Say so: the browser keeps what it
+                # shows and asks again soon, where a 503 read as an error and an empty list as "no runs" (B1809).
+                handler.respond(200, {'pane': config['id'], 'running': 0, 'runs': [], 'scanning': True})
+                return
             with _lock:
                 # Take the newest table here. An older one could end a run that a newer one already showed.
                 runs = runs_for_pane(pid, codex_level.PROCESSES.procs, now=time.time())

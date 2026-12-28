@@ -470,6 +470,11 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(reader.call_count, 2)
         self.assertFalse(subagents._key_locks)
 
+    def assert_read(self, results, expected, path):
+        # The read itself moves the access time, so compare the fields that identify a version of the file.
+        key = lambda info: (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+        self.assertEqual([(value, key(info)) for value, info in results], [(expected, key(path.stat()))])
+
     def start_blocked_big_read(self):
         path = self.root / 'big'
         path.write_bytes(b'a' * 11 if subagents.BIG_READ < 11 else b'a' * (subagents.BIG_READ + 1))
@@ -488,7 +493,7 @@ class SubagentTests(unittest.TestCase):
             release.set()
             thread.join(timeout=5)
             self.assertFalse(thread.is_alive())
-            self.assertEqual(results, [(path.read_bytes(), path.stat())])
+            self.assert_read(results, path.read_bytes(), path)
 
         self.addCleanup(finish)
         self.assertTrue(entered.wait(5))
@@ -536,7 +541,7 @@ class SubagentTests(unittest.TestCase):
             thread.join(timeout=5)
         self.assertFalse(thread.is_alive())
         self.assertTrue(reader_entered.is_set())
-        self.assertEqual(results, [(b'b' * 12, path.stat())])
+        self.assert_read(results, b'b' * 12, path)
 
     def test_cached_small_task_scan_append_finishes_during_big_read(self):
         self.enterContext(patch.object(subagents, 'BIG_READ', 300))
@@ -597,7 +602,7 @@ class SubagentTests(unittest.TestCase):
         try:
             thread.join(timeout=5)
             self.assertFalse(thread.is_alive())
-            self.assertEqual(results, [(expected, path.stat())])
+            self.assert_read(results, expected, path)
         finally:
             release.set()
             thread.join(timeout=5)

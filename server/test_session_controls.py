@@ -2388,6 +2388,133 @@ class CacheCapTests(unittest.TestCase):
         self.assertEqual((len(data['messages']), data['earlier'], data['max_limit']), (100, 5200, 2000))
         self.assertNotIn('dropped', data)
 
+    def older(self, config, *args, **kwargs):
+        with patch.object(server, 'live_status', return_value={'state': 'Idle', 'approval': None}):
+            return server.older_payload(config, *args, **kwargs)
+
+    def mixed(self, count):
+        """Prompts, replies and runs of tool calls of uneven length, one record per second."""
+        import json
+        path, rows = self.folder / 't.jsonl', []
+        for i in range(count):
+            stamp = '2026-01-01T%02d:%02d:%02dZ' % (i // 3600, i // 60 % 60, i % 60)
+            if i % 11 in (0, 6):
+                rows.append({'type': 'user', 'timestamp': stamp, 'message': {'role': 'user', 'content': 'ask %d' % i}})
+            elif i % 11 in (5, 10):
+                rows.append({'type': 'assistant', 'timestamp': stamp, 'message': {'role': 'assistant', 'content': 'reply %d' % i}})
+            else:
+                rows.append({'type': 'assistant', 'timestamp': stamp, 'message': {'role': 'assistant', 'content': [
+                    {'type': 'tool_use', 'id': 'tool%d' % i, 'name': 'Bash', 'input': {'command': 'echo %d' % i}}]}})
+        path.write_text('\n'.join(json.dumps(row) for row in rows) + '\n')
+        return {'agent': 'claude', 'transcript': str(path), 'thread': 'none', 'id': 'x', 'writable': True}
+
+    def walk(self, config, limit):
+        data = server.marked_snapshot(config)
+        early, rows = server.split_archived(data)
+        rows, sizes = list(rows), []
+        while True:
+            page = self.older(config, data.get('thread'), rows[0]['id'], limit)
+            self.assertLessEqual(len(page['messages']), limit)
+            rows = page['messages'] + rows
+            sizes.append(page['earlier'])
+            if not page['earlier']:
+                return data, rows, sizes
+
+    def test_older_pages_give_every_row_once_in_the_order_of_an_uncut_chat(self):
+        config = self.mixed(900)
+        for limit in (1, 7, 60, 200):
+            data, rows, sizes = self.walk(config, limit)
+            self.assertGreater(data['dropped'], 100)
+            self.assertEqual(sizes, sorted(sizes, reverse=True))
+        self.history.forget()
+        with patch.object(self.history, 'KEEP_MESSAGES', 10 ** 6):
+            self.assertEqual(rows, server.marked_snapshot(config)['messages'])
+
+    def test_a_page_of_very_long_messages_is_shorter_but_loses_none(self):
+        config = self.mixed(900)
+        _, whole, _ = self.walk(config, 60)
+        with patch.object(server, 'OLDER_CHARS', 60):
+            _, rows, sizes = self.walk(config, 60)
+        self.assertEqual(rows, whole)
+        with patch.object(server, 'OLDER_CHARS', 1):
+            data = server.marked_snapshot(config)
+            page = self.older(config, data.get('thread'), whole[-1]['id'])
+        self.assertEqual(page['messages'], [whole[-2]])
+
+    def test_older_rows_reach_back_to_one_row_and_refuse_another_chat(self):
+        config = self.mixed(900)
+        data, rows, _ = self.walk(config, 200)
+        first = server.split_archived(data)[1][0]['id']
+        ids = [row['id'] for row in rows]
+        page = self.older(config, data.get('thread'), first, until=ids[30])
+        self.assertEqual([row['id'] for row in page['messages']], ids[20:ids.index(first)])
+        self.assertEqual(page['earlier'], 20)
+        self.assertIsNone(self.older(config, 'another', first))
+        self.assertIsNone(self.older(config, data.get('thread'), 'gone'))
+        self.assertIsNone(self.older(config, data.get('thread'), first, until='gone'))
+        self.assertEqual(self.older(config, data.get('thread'), ids[0])['messages'], [])
+
+    def codex(self, count):
+        import json
+        path = self.folder / 'codex.jsonl'
+        path.write_text('\n'.join(json.dumps({'timestamp': '2026-01-01T%02d:%02d:%02dZ' % (i // 3600, i // 60 % 60, i % 60), 'type': 'response_item', 'payload': {
+            'type': 'message', 'role': 'assistant' if i % 2 else 'user',
+            'content': [{'type': 'output_text' if i % 2 else 'input_text', 'text': 'message %d' % i}]}}) for i in range(count)) + '\n')
+        return {'agent': 'codex', 'transcript': str(path), 'thread': 'none', 'id': 'x', 'writable': True}
+
+    def test_an_older_page_never_reads_the_terminal(self):
+        def refuse(*_args, **_options):
+            raise AssertionError('read the terminal')
+        for config in (self.mixed(900), self.codex(900)):
+            for extra in ({'process_start': 1}, {'process_start': 1, 'agent_channel': 'acp'}):
+                entry = dict(config, **extra)
+                with self.subTest(agent=entry['agent'], extra=extra), patch.object(server.terminal_replies, 'capture_banner'), \
+                     patch.object(server, 'capture', return_value=''), patch.object(server, 'capture_screen', return_value=''):
+                    first = server.split_archived(server.marked_snapshot(entry))[1][0]['id']
+                with patch.object(server.terminal_replies, 'capture_banner', refuse), patch.object(server, 'capture', refuse), \
+                     patch.object(server, 'capture_screen', refuse), patch.object(server, 'codex_metrics', refuse):
+                    page = self.older(entry, 'none', first)
+                self.assertEqual(len(page['messages']), 60)
+                self.assertGreater(page['earlier'], 0)
+
+    def test_a_sleeping_chat_has_older_pages(self):
+        for config in (self.mixed(900), self.codex(900)):
+            with self.subTest(agent=config['agent']), patch.object(server.sleep_state, 'read_entry', return_value=config), \
+                 patch.object(server.sleep_state, 'public', return_value={}), patch.object(server, 'capture', side_effect=AssertionError):
+                entry = {'id': 'x', 'agent': config['agent'], 'sleeping': {'thread': 'none'}, 'thread': 'none'}
+                first = server.split_archived(server.marked_snapshot(entry))[1][0]['id']
+                self.assertEqual(len(self.older(entry, 'none', first)['messages']), 60)
+
+    def test_an_archived_row_without_a_time_does_not_stop_older_pages(self):
+        config = self.mixed(900)
+        note = {'id': 'continuation:1:0', 'role': 'user', 'text': 'from the chat before'}  # save_link keeps a missing time missing
+        with patch.object(server.continuations, 'decorate', lambda _entry, data: dict(data, messages=[note, *data['messages']])):
+            data = server.marked_snapshot(config)
+            rows, earlier = server.split_archived(data)[1], 1
+            while earlier:
+                page = self.older(config, 'none', rows[0]['id'])
+                rows, earlier = page['messages'] + rows, page['earlier']
+        self.assertEqual([row['id'] for row in rows][0], note['id'])
+        self.assertEqual(len({row['id'] for row in rows}), len(rows))
+
+    def test_a_shell_result_from_before_the_kept_rows_takes_its_place_by_time(self):
+        config = self.mixed(900)
+        note = {'id': 'shell:1', 'role': 'assistant', 'kind': 'notice', 'text': 'ran', 'time': '2026-01-01T00:03:20.5Z'}
+        with patch.object(server.shell_log, 'merge', lambda pane, messages: server.activity.insert_by_time(messages, [note])), \
+             patch.object(server, 'live_status', return_value={'state': 'Idle', 'approval': None}):
+            payload = server.chat_payload(config, False, 2000)
+            self.assertNotIn('archive', payload)
+            self.assertNotEqual(payload['messages'][0]['id'], 'shell:1')
+            rows, earlier = payload['messages'], payload['earlier']
+            total = len(rows) + earlier
+            while earlier:
+                page = server.older_payload(config, payload.get('thread'), rows[0]['id'], 60)
+                rows, earlier = page['messages'] + rows, page['earlier']
+        self.assertEqual(len(rows), total)
+        at = [row['id'] for row in rows].index('shell:1')
+        self.assertLessEqual(rows[at - 1]['time'], '2026-01-01T00:03:20Z')
+        self.assertGreater(rows[at + 1]['time'], '2026-01-01T00:03:20Z')
+
     def test_codex_history_is_capped_the_same_way(self):
         import json
         path = self.folder / 'rollout.jsonl'

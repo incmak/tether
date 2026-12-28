@@ -394,6 +394,10 @@ class SleepTests(unittest.TestCase):
             timeout=5, check=True, capture_output=True, text=True)
         self.audits.assert_not_called()
 
+    def test_an_unsent_message_of_a_direct_tab_vetoes(self):
+        self.status['closeHold'] = 'unsent'
+        self.reason('confirm that it is idle')
+
     def test_unverified_identity_and_transcript_veto(self):
         self.verifies.side_effect = terminal_input.ConversationChanged('The agent restarted.')
         with patch.object(sleep_tabs, '_transcript', return_value=''):
@@ -1681,6 +1685,12 @@ cwd = "worker"
                 elif source == 'codex_0.180.0_spaced_model':  # B1668: each capture has its own folder.
                     width = 60 if file.stem.endswith('-60') else 120
                     cwd = f"/tmp/x9999-codex-{'01773' if '-0177-' in file.stem else '01800'}-w{width}/sample-project-folder"
+                elif source == 'codex_0.177.3_typed_model':  # B1345: the test tab's folder, scrubbed.
+                    cwd, repo = '~/src/example', 'example'
+                elif source == 'codex_0.177.3_shell_mode':  # B1287: the test tab's folder.
+                    cwd, repo = '~/work/sample/server', 'sample'
+                elif source == 'codex_0.172.0_shell_mode':
+                    cwd, repo = '~/work/sample', 'sample'
                 elif source.startswith('codex') and 'working' in source:
                     cwd = '~/.cache/b559p' if 'tip_kept' in file.stem else '~/proj'
                 facts = facts or (cwd, repo, 'main', width)
@@ -2794,11 +2804,17 @@ cwd = "worker"
 
 
 class PrivateTmuxSleepTests(unittest.TestCase):
+    # Ubuntu's /etc/zsh/zshrc runs compinit, which writes a completion dump into each new home. That takes seconds
+    # on a busy host and is not part of these tests.
+    ZSH_ENV = {'skip_global_compinit': '1'}
+
     def test_posix_wake_resumes_once_from_the_saved_folder(self):
         for shell in ('/bin/dash', '/bin/sh'):
-            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as home:
+            with self.subTest(shell=shell):
                 if not os.access(shell, os.X_OK):
                     self.skipTest(f'requires {shell}')
+                # Cleanups run in reverse order: the private tmux stops before its home is removed.
+                home = self.enterContext(tempfile.TemporaryDirectory())
                 folder = Path(home)
                 working = folder / """project 'single' "double" #1"""
                 working.mkdir()
@@ -2892,9 +2908,11 @@ class PrivateTmuxSleepTests(unittest.TestCase):
              "read --prompt-str 'Choose profile> ' answer"),
         )
         for name, rc, question, read in shell_questions:
-            with self.subTest(shell=name), tempfile.TemporaryDirectory() as home:
+            with self.subTest(shell=name):
                 if not shutil.which(name):
                     self.skipTest(f'requires {name}')
+                # Cleanups run in reverse order: the private tmux stops before its home is removed.
+                home = self.enterContext(tempfile.TemporaryDirectory())
                 folder = Path(home)
                 answer = folder / 'answer'
                 started = folder / 'started'
@@ -2910,7 +2928,7 @@ class PrivateTmuxSleepTests(unittest.TestCase):
                         f'if [ ! -f "$ZDOTDIR/answer" ]; then\n  {read}\n'
                         '  printf "%s" "$answer" > "$ZDOTDIR/answer"\nfi\n'
                         'claude() { printf "%s\\n" "$*" >> "$ZDOTDIR/started"; }\n')
-                tmux = private_tmux(self, 'twake-rc-', {'HOME': home, 'ZDOTDIR': home,
+                tmux = private_tmux(self, 'twake-rc-', {'HOME': home, 'ZDOTDIR': home, **self.ZSH_ENV,
                                                        'XDG_CONFIG_HOME': str(folder / '.config')})
                 created = tmux.tmux('new-session', '-d', '-x', '60', '-P', '-F', '#{pane_id}', *sleep_state.command())
                 created.check_returncode()
@@ -2976,66 +2994,65 @@ class PrivateTmuxSleepTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which('zsh') and shutil.which('bash'), 'requires zsh and bash')
     def test_wake_login_shell_loads_startup_files_and_resolves_alias(self):
-        with tempfile.TemporaryDirectory() as home:
-            folder = Path(home)
-            working = folder / """working 'project' "quoted" #1 $work;"""
-            working.mkdir()
-            rc = """alias claude='fake_claude'
-fake_claude() { printf '%s\n%s %s\n' "$PWD" "$1" "$2" >> "$ZDOTDIR/wake-result"; }
+        home = self.enterContext(tempfile.TemporaryDirectory())  # removed after the private tmux stops
+        folder = Path(home)
+        working = folder / """working 'project' "quoted" #1 $work;"""
+        working.mkdir()
+        rc = """alias claude='fake_claude'
+fake_claude() { printf '%s\n%s %s\n' "$PWD" "$1" "$2" >> "$WAKE_RESULT"; }
 PS1='host % '
 cd /
-cd() { printf 'cd function ran\n' >> "$ZDOTDIR/wake-result"; }
+cd() { printf 'cd function ran\n' >> "$WAKE_RESULT"; }
 """
-            (folder / '.zshrc').write_text(rc.replace('host % ', 'host %% '))
-            (folder / '.bash_profile').write_text(rc)
-            fish_config = folder / '.config' / 'fish' / 'config.fish'
-            fish_config.parent.mkdir(parents=True)
-            fish_config.write_text('function claude; printf "%s\\n%s %s\\n" "$PWD" $argv >> "$ZDOTDIR/wake-result"; end\n'
-                                   'cd /\n')
-            tmux = private_tmux(self, 'twake-', {'HOME': home, 'ZDOTDIR': home,
-                                                'XDG_CONFIG_HOME': str(folder / '.config')})
-            for name in ('zsh', 'bash', 'fish'):
-                with self.subTest(shell=name):
-                    if not shutil.which(name):
-                        self.skipTest(f'requires {name}')
-                    output = folder / 'wake-result'
-                    output.unlink(missing_ok=True)
-                    created = tmux.tmux('new-session', '-d', '-s', name, '-P', '-F', '#{pane_id}',
-                                       *sleep_state.command())
-                    created.check_returncode()
-                    pane = created.stdout.strip()
-                    sibling = tmux.tmux('split-window', '-d', '-t', pane, '-P', '-F', '#{pane_id}',
-                                        '/bin/cat', '-u')
-                    sibling.check_returncode()
-                    other = sibling.stdout.strip()
-                    tmux.tmux('send-keys', '-t', other, '-l', 'untouched draft').check_returncode()
+        (folder / '.zshrc').write_text(rc.replace('host % ', 'host %% '))
+        (folder / '.bash_profile').write_text(rc)
+        fish_config = folder / '.config' / 'fish' / 'config.fish'
+        fish_config.parent.mkdir(parents=True)
+        fish_config.write_text('function claude; printf "%s\\n%s %s\\n" "$PWD" $argv >> "$WAKE_RESULT"; end\n'
+                               'cd /\n')
+        tmux = private_tmux(self, 'twake-', {'HOME': home, 'ZDOTDIR': home, **self.ZSH_ENV,
+                                            'XDG_CONFIG_HOME': str(folder / '.config')})
+        for name in ('zsh', 'bash', 'fish'):
+            with self.subTest(shell=name):
+                if not shutil.which(name):
+                    self.skipTest(f'requires {name}')
+                output = folder / f'{name}-result'
+                created = tmux.tmux('new-session', '-d', '-s', name, '-e', f'WAKE_RESULT={output}', '-P', '-F',
+                                   '#{pane_id}', *sleep_state.command())
+                created.check_returncode()
+                pane = created.stdout.strip()
+                sibling = tmux.tmux('split-window', '-d', '-t', pane, '-P', '-F', '#{pane_id}',
+                                    '/bin/cat', '-u')
+                sibling.check_returncode()
+                other = sibling.stdout.strip()
+                tmux.tmux('send-keys', '-t', other, '-l', 'untouched draft').check_returncode()
 
-                    def sibling_frame():
-                        return tmux.tmux('capture-pane', '-p', '-t', other).stdout.rstrip()
+                def sibling_frame():
+                    return tmux.tmux('capture-pane', '-p', '-t', other).stdout.rstrip()
 
-                    self.assertTrue(sleep_tabs.restart_tab.wait_for(lambda _: sibling_frame() == 'untouched draft',
-                                                                   time.sleep, timeout=5))
-                    tmux.tmux('set-option', '-w', '-t', pane, 'synchronize-panes', 'on').check_returncode()
-                    tmux.tmux('set-option', '-t', name, 'default-shell', shutil.which(name)).check_returncode()
-                    raw = sleep_state.marker('claude', THREAD, None, str(working), {'slept_at': 1, 'freed_mb': 0})
-                    sleep_state.set_marker(tmux.run, pane, raw)
-                    pid, dead, _ = sleep_state.pane_state(tmux.run, pane)
-                    asleep = sleep_state.parse(raw)
-                    self.assertFalse(dead)
-                    self.assertTrue(sleep_tabs.restart_tab.wait_for(
-                        lambda _: sleep_state.is_placeholder(pid), time.sleep, timeout=5))
-                    entry = dict(id=pane, pane_pid=pid, pane_start=procinfo.start_ticks(pid), sleeping=asleep)
-                    result = sleep_tabs._start_wake(entry, pane, asleep, raw, run=tmux.run, cleanup_run=tmux.run,
-                                                    sleep=time.sleep, clock=time.monotonic,
-                                                    deadline=time.monotonic() + 5)
-                    shell_pid, start = result[2]
-                    self.assertTrue(sleep_tabs.restart_tab.wait_for(
-                        lambda _: sleep_state.process_argv(shell_pid) == (shutil.which(name), '-l'),
-                        time.sleep, timeout=5))
-                    self.assertIsNotNone(sleep_state.read_wake_shell(tmux.run, pane, shell_pid, start, raw, asleep))
-                    self.assertEqual(output.read_text().splitlines(), [str(working), f'--resume {THREAD}'])
-                    self.assertEqual(sibling_frame(), 'untouched draft')
-                    self.assertEqual(sleep_tabs.restart_tab._pane_format(tmux.run, pane, '#{pane_input_off}'), '0')
+                self.assertTrue(sleep_tabs.restart_tab.wait_for(lambda _: sibling_frame() == 'untouched draft',
+                                                               time.sleep, timeout=5))
+                tmux.tmux('set-option', '-w', '-t', pane, 'synchronize-panes', 'on').check_returncode()
+                tmux.tmux('set-option', '-t', name, 'default-shell', shutil.which(name)).check_returncode()
+                raw = sleep_state.marker('claude', THREAD, None, str(working), {'slept_at': 1, 'freed_mb': 0})
+                sleep_state.set_marker(tmux.run, pane, raw)
+                pid, dead, _ = sleep_state.pane_state(tmux.run, pane)
+                asleep = sleep_state.parse(raw)
+                self.assertFalse(dead)
+                self.assertTrue(sleep_tabs.restart_tab.wait_for(
+                    lambda _: sleep_state.is_placeholder(pid), time.sleep, timeout=5))
+                entry = dict(id=pane, pane_pid=pid, pane_start=procinfo.start_ticks(pid), sleeping=asleep)
+                result = sleep_tabs._start_wake(entry, pane, asleep, raw, run=tmux.run, cleanup_run=tmux.run,
+                                                sleep=time.sleep, clock=time.monotonic,
+                                                deadline=time.monotonic() + 5)
+                shell_pid, start = result[2]
+                self.assertTrue(sleep_tabs.restart_tab.wait_for(
+                    lambda _: sleep_state.process_argv(shell_pid) == (shutil.which(name), '-l'),
+                    time.sleep, timeout=5))
+                self.assertIsNotNone(sleep_state.read_wake_shell(tmux.run, pane, shell_pid, start, raw, asleep))
+                self.assertEqual(output.read_text().splitlines(), [str(working), f'--resume {THREAD}'])
+                self.assertEqual(sibling_frame(), 'untouched draft')
+                self.assertEqual(sleep_tabs.restart_tab._pane_format(tmux.run, pane, '#{pane_input_off}'), '0')
 
 
 class SleepReadTests(unittest.TestCase):

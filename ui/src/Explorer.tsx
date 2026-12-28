@@ -718,7 +718,14 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   // Keys in the list or grid: arrows move, Shift extends, letters jump to a name, Enter opens, Backspace goes up, Space checks, ⌘A selects all, Esc clears.
   const moveFocus = (path: string | undefined, mode: 'select' | 'extend' | 'focus' = 'select') => {
     if (!path) return
-    const find = () => listRef.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(path)}"]`)
+    // Look at the row's place first: a search through 5000 drawn rows takes 12 ms, and each key needs two (B1609).
+    const index = shownRows.findIndex(row => row.full === path)
+    const find = () => {
+      const list = listRef.current?.querySelector('.fx-block')?.parentElement
+      const block = [...list?.children ?? []].filter(node => node.classList.contains('fx-block'))[Math.floor(index / perBlock)]
+      const node = block?.children[index % perBlock]
+      return node instanceof HTMLElement && node.dataset.path === path ? node : listRef.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(path)}"]`)
+    }
     if (mode === 'select') { anchorRef.current = path; setSelected([path]) } else if (mode === 'extend') selectTo(path)
     // A row far down the list renders once it has the focus path.
     if (find()) setFocusPath(path); else flushSync(() => setFocusPath(path))
@@ -792,13 +799,12 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
         if (field && rootRef.current?.offsetParent) { event.preventDefault(); event.stopPropagation(); field.focus(); field.select() }
         return
       }
-      if (document.querySelector('dialog[open]')) return
       const alt = event.altKey && !event.ctrlKey && !event.metaKey
       const nav = isNavKey(event) ?? (alt ? isNavKey(event, false) : null)
       const name = alt && event.code === 'KeyD' && !event.shiftKey ? 'edit' : nav === 'back' ? 'back' : nav ? 'fwd' : ''
       const button = name ? rootRef.current?.querySelector<HTMLButtonElement>(`[data-nav="${name}"]`) : null
       // With no folder left to go to, the key goes to Tether's own Back and Forward. A held key stops here first.
-      if (!button?.offsetParent || (button.disabled && !event.repeat)) return
+      if (!button?.offsetParent || (button.disabled && !event.repeat) || document.querySelector('dialog[open]')) return
       event.preventDefault(); event.stopPropagation()
       button.click()
     }

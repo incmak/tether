@@ -34,7 +34,7 @@ _FORMAT_LITERAL = str.maketrans({'#': '#{a:35}', '}': '#}', ',': '#,'})
 # tmux 3.4 expands ~ at the start of a word even inside double quotes (B577 round 12); \~ is a literal ~.
 _TMUX_QUOTED = str.maketrans({'\\': r'\\', '"': r'\"', '$': r'\$', '~': r'\~', '\n': r'\n', '\r': r'\r'})
 SLEEP_FIELDS = ('slept_at', 'freed_mb')
-_PYTHON_NAME = re.compile(r'python3(?:\.\d+)?')
+_PYTHON_NAME = re.compile(r'python3(?:\.\d+t?)?')
 
 
 def placeholder_path(server_dir=Path(__file__).resolve().parent, home=None):

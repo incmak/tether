@@ -38,6 +38,8 @@ on the screen. The files keep that blank last row, so do not strip their end.
 - `late-arrow`: a pasted draft of 7 rows in a pane of 8 rows, before Codex drew the `↑`. `late-arrow-after`: with it.
 - `command-permissions`: `/permissions` before Enter.
 - `command-panel`, `command-permissions-panel`: after Enter, a panel takes the place of the composer.
+  At 40 columns the `/status` panel draws a compact last row with no word after `esc` (B1683).
+- `command-panel-link`: the same on a tab with a ChatGPT sign-in, which adds `u usage` with a terminal link.
 - `command-unknown-after`: after Enter on `/foo bar`, Codex puts the text back.
 - `picture-text`, `picture-mention`, `picture-lines`, `picture-long`, `picture-wrap`: a draft with uploaded pictures
   and text, before Enter (B1675). With a picture attached Codex draws no hint row, so the status block is the last row.

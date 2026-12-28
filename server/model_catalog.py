@@ -15,8 +15,8 @@ import paths
 
 # Here and not in delegate: the prompt hook reads these, and delegate loads terminal_input and more (B1656).
 CLAUDE_MODELS = [('fable', 'Fable'), ('opus', 'Opus'), ('sonnet', 'Sonnet'), ('haiku', 'Haiku'),
-                 ('claude-fable-5-2', 'Fable 5.2'), ('claude-opus-5-5', 'Opus 5.5'), ('claude-sonnet-5-5', 'Sonnet 5.5'),
-                 ('claude-haiku-5-5', 'Haiku 5.5')]
+                 ('claude-fable-5-2', 'Fable 5.2'), ('claude-opus-5-6', 'Opus 5.6'), ('claude-opus-5-5', 'Opus 5.5'),
+                 ('claude-sonnet-5-6', 'Sonnet 5.6'), ('claude-sonnet-5-5', 'Sonnet 5.5'), ('claude-haiku-5-5', 'Haiku 5.5')]
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 ALIASES = ('fable', 'opus', 'sonnet', 'haiku')
 FAMILIES = ALIASES

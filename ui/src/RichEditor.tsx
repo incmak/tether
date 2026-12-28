@@ -114,7 +114,6 @@ export default function RichEditor({ initial, path, handleRef, onDirty, onSave }
   useLayoutEffect(() => { latest.current = { onDirty, onSave } })
   // Normalisation plugins change the doc without changing the Markdown text.
   const cleanMarkdown = useRef<string | null>(null)
-  const dirty = useRef(false)
   const dirtyTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const editor = useEditor({
     extensions: richExtensions().extensions,
@@ -135,8 +134,8 @@ export default function RichEditor({ initial, path, handleRef, onDirty, onSave }
         dirtyTimer.current = null
         // An editor can update before its mount effect stores the clean Markdown; it has no edits yet.
         if (cleanMarkdown.current === null) return
-        const next = markdownOf(e) !== cleanMarkdown.current
-        if (next !== dirty.current) { dirty.current = next; latest.current.onDirty(next) }
+        // Report also when nothing changed since the last report: the viewer can have asked dirty() in between.
+        latest.current.onDirty(markdownOf(e) !== cleanMarkdown.current)
       }, 150)
     },
   })
@@ -148,8 +147,7 @@ export default function RichEditor({ initial, path, handleRef, onDirty, onSave }
       saved: text => {
         cleanMarkdown.current = text
         if (dirtyTimer.current !== null) { clearTimeout(dirtyTimer.current); dirtyTimer.current = null }
-        dirty.current = markdownOf(editor) !== text
-        latest.current.onDirty(dirty.current)
+        latest.current.onDirty(markdownOf(editor) !== text)
       },
     }
     return () => {

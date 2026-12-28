@@ -1,4 +1,5 @@
 """Validate and launch a task in a new window beside its source chat."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -18,6 +19,7 @@ import helper_close
 import helper_tabs
 import injected_prompts
 import model_catalog
+import pane_transition
 import paths
 import review_links
 import review_scope
@@ -219,11 +221,10 @@ def validate(body, entries, models=None):
     if channel is not None:
         if channel not in ('tui', 'acp'):
             raise ValueError('Choose tui or acp for channel.')
-        if channel == 'acp' and agent == 'codex':
-            raise ValueError('The acp channel is only supported for Claude and Antigravity.')
-        if channel == 'acp' and agent == 'claude':
+        if channel == 'acp' and agent in ('claude', 'codex'):
             import claude_acp
-            if why := claude_acp.refusal():
+            import codex_acp
+            if why := (claude_acp if agent == 'claude' else codex_acp).refusal():
                 raise ValueError(why)
     _check_effort(agent, body.get('model'), body.get('effort'))
     review = normalize_review(body.get('review', False))
@@ -496,12 +497,29 @@ def launch_command(entry, agent, path, name, *, context=False, profile=None, mod
     return command + f' "$(cat {shlex.quote(str(path))})"'
 
 
+@contextmanager
+def starting(pane, send_lock):
+    """Wait for a new host without the send lock: that takes up to 28 s, and every chat send waits for the lock (B1796).
+    The lease keeps other writes away from this pane meanwhile."""
+    if send_lock is None:
+        yield
+        return
+    import agy_acp
+    lease = pane_transition.claim(pane, pane_transition.STARTING, agy_acp.START_TOTAL_TIMEOUT + 10)
+    try:
+        with send_lock.released():
+            yield
+    finally:
+        lease.release()
+
+
 def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=None, worktree=None, owner=None, group=None,
           name=None, by_user=False, detached=False, entries=None, worktree_handle=None, deadline=None,
-          launch_info=None):
+          launch_info=None, send_lock=None):
     """recent: returns source messages when context or a new reviewer needs them. name: the tab name (auto_stacks.py).
     group: None = the source tab's group; "" = Unstacked; a group id = that group (set before the launch command).
-    by_user marks the tab as user-placed so auto stacks leave it alone."""
+    by_user marks the tab as user-placed so auto stacks leave it alone.
+    send_lock: the held SendLock. A direct start releases it while the new host gets ready."""
     # Call after validate, under the server's send lock. Only the new pane receives input.
     agent = body['agent']
     review = normalize_review(body.get('review', False))
@@ -520,9 +538,12 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
                    or (agent == 'antigravity' and credential == antigravity_provider.VERTEX)):
         raise ValueError('Vertex AI test tabs cannot join review links.')
     _check_launch_model(agent, body.get('model'), credential, entries=entries, run=run)
-    acp = agent in ('claude', 'antigravity') and body.get('channel') == 'acp'
+    acp = body.get('channel') == 'acp'
     if acp:
         import agy_acp
+        if profile:
+            import codex_acp
+            raise ValueError(codex_acp.PLAN_ONLY)
         if credential not in (None, antigravity_provider.VERTEX):
             raise ValueError(agy_acp.UNSUPPORTED_CREDENTIAL)
         agy_acp.require_trusted(folder, credential=credential, agent=agent)
@@ -573,7 +594,7 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         import agy_acp
         start_head = review_scope.head(folder) if review == 'source' else None
         agy_acp.record_project_revision(pane, run=run)
-        acp_full_auto, fallback_notice = False, None  # Claude starts in the mode its own settings give, as in a terminal
+        acp_full_auto, fallback_notice = False, None  # Claude and Codex start in the mode their own settings give
         if agent == 'antigravity':
             want_full_auto = agy_full_auto()
             sandbox = terminal_input._sandbox_decision(credential, want_full_auto)
@@ -595,12 +616,13 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
             ready_budget = min(agy_acp.START_READY_TIMEOUT, start_deadline - time.monotonic())
             if ready_budget <= 0:
                 raise agy_acp.HostError(f'{agy_acp.start_name(agent)} start timed out while waiting for readiness.')
-            sess = agy_acp.wait_ready(pane, timeout=ready_budget, run=run, agent=agent)
-            prompt_budget = min(agy_acp.START_PROMPT_TIMEOUT, start_deadline - time.monotonic())
-            if prompt_budget <= 0:
-                raise agy_acp.HostError(f'{agy_acp.start_name(agent)} start timed out before sending the initial prompt.')
-            snap = sess.snapshot()
-            reply = sess.call('prompt', timeout=prompt_budget, session=snap['session_id'], text=prompt)
+            with starting(pane, send_lock):
+                sess = agy_acp.wait_ready(pane, timeout=ready_budget, run=run, agent=agent)
+                prompt_budget = min(agy_acp.START_PROMPT_TIMEOUT, start_deadline - time.monotonic())
+                if prompt_budget <= 0:
+                    raise agy_acp.HostError(f'{agy_acp.start_name(agent)} start timed out before sending the initial prompt.')
+                snap = sess.snapshot()
+                reply = sess.call('prompt', timeout=prompt_budget, session=snap['session_id'], text=prompt)
             if not isinstance(reply, dict) or reply.get('ok') is not True:
                 raise RuntimeError((reply.get('error') if isinstance(reply, dict) else None)
                                    or f'Could not send initial prompt to {agy_acp.start_name(agent)} host.')

@@ -340,6 +340,19 @@ class RunsTests(unittest.TestCase):
         handler.respond.assert_called_once_with(200, {'pane': '%1', 'running': 0, 'runs': []})
         processes.assert_not_called()
 
+    def test_http_route_during_first_scan_answers_scanning_not_503(self):
+        # B1809: after a restart another request's first /proc scan outlasted WAIT_SECONDS; the route answered 503.
+        handler = self.handler()
+        table = codex_runs.codex_level.PROCESSES
+        table._scanning, table.WAIT_SECONDS = True, 0.05
+        with patch.object(server, 'choose', return_value={'id': '%1', 'pane_pid': 100}), \
+                patch.object(codex_runs.codex_level, 'processes') as processes, \
+                patch.object(codex_runs, 'runs_for_pane') as runs_for_pane:
+            handler.do_GET()
+        handler.respond.assert_called_once_with(200, {'pane': '%1', 'running': 0, 'runs': [], 'scanning': True})
+        processes.assert_not_called()
+        runs_for_pane.assert_not_called()
+
     def test_http_count_includes_starting_and_stalled_and_excludes_ended(self):
         handler = self.handler()
         runs = [{'state': state} for state in ('running', 'stalled', 'starting', 'done', 'failed')]

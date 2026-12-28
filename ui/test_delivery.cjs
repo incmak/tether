@@ -130,6 +130,28 @@ test('a message in the queue of the agent has arrived', async () => {
   assert.equal((await timed(() => sendMessage(api, same))).error, undefined)
 })
 
+test('a message in the form of a shell result is plain text in Antigravity only', async () => {
+  // B1894: Claude and Codex show "!ls" in this form after it ran. Antigravity has no shell mode for a sent message.
+  const result = '! ` ls `\n\n```text\nREADME.md\n```'
+  for (const [agent, message, found] of [['antigravity', result, true], ['antigravity', '!ls', false], ['claude', '!ls', true], ['codex', '!ls', true]]) {
+    const { api } = server({ message: pressed, chat: () => ({ thread: 't', agent, state: 'Idle', messages: [said(result)] }) })
+    const { error } = await timed(() => sendMessage(api, { ...body(), message }))
+    assert.equal(error?.message, found ? undefined : DELIVERY_UNKNOWN, `${agent}: ${message}`)
+  }
+})
+
+test('a /plan command that Claude stores as a "Plan:" prompt has arrived', async () => {
+  // Claude 2.1.358 with the plan sidebar (B1558). Without it, the chat keeps "/plan TEXT".
+  for (const [text, found] of [['Plan: fix the login bug', true], ['/plan fix the login bug', true], ['Plan: fix the logout bug', false]]) {
+    // In the transcript, or back in the queue of Claude after the turn before it.
+    for (const chat of [() => ({ state: 'Idle', messages: [said(text)] }), () => ({ state: 'Idle', messages: [], queued: [{ text, time: null }] })]) {
+      const { api } = server({ message: pressed, chat: () => ({ thread: 't', ...chat() }) })
+      const { error } = await timed(() => sendMessage(api, { ...body(), message: '/plan  fix the login bug' }))
+      assert.equal(error?.message, found ? undefined : DELIVERY_UNKNOWN, text)
+    }
+  }
+})
+
 test('sendMessage says "Delivery unknown" when the chat never shows it', async () => {
   for (const [name, state, thread, low, high] of [['the agent stopped', 'Idle', 't', 10000, 13000], ['a long turn', 'Working', 't', 60000, 63000], ['another chat', 'Working', 'other', 0, 1000]]) {
     const same = body()

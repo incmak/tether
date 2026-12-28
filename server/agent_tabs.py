@@ -396,8 +396,6 @@ def _start_request(body, caller):
     if channel is not None:
         if channel not in ('tui', 'acp'):
             raise ValueError('Choose tui or acp for --channel.')
-        if channel == 'acp' and request['agent'] == 'codex':
-            raise ValueError('--channel acp is only supported with --agent claude or antigravity.')
         request['channel'] = channel
     return request
 
@@ -645,6 +643,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
     reread = reread or (lambda entries, panes: sessions())
     # lock guards this request once (server.py passes a bound pane_write). send_lock is the Lock behind it: work that
     # outlives the request, such as close --self, takes it later with acquire(). Without one, lock is that Lock.
+    waits = {} if send_lock is None else {'send_lock': send_lock}  # a direct start releases it while the host starts
     send_lock = lock if send_lock is None else send_lock
     arrived = time.monotonic()
     action = body.get('action')
@@ -730,7 +729,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                                             cwd=made['path'], worktree=made['branch'],
                                             owner=owner, group=group,
                                             name=title,
-                                            **({'deadline': acp_deadline} if acp_deadline is not None else {}),
+                                            **({'deadline': acp_deadline, **waits} if acp_deadline is not None else {}),
                                             **({'entries': fresh, 'worktree_handle': made, 'launch_info': launch_info}
                                                if request['agent'] == 'antigravity' else {}))
         audit.record('tab.start', f"Started tab {name} ({request['agent']})", pane=pane)
@@ -798,7 +797,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                                             run=run, recent=lambda: snapshot(caller).get('messages') or [],
                                             cwd=body.get('cwd'), owner=owner,
                                             group=group, name=title,
-                                            **({'deadline': acp_deadline} if acp_deadline is not None else {}),
+                                            **({'deadline': acp_deadline, **waits} if acp_deadline is not None else {}),
                                             **({'entries': entries, 'launch_info': launch_info}
                                                if request['agent'] == 'antigravity' else {}))
             audit.record('tab.start', f"Started tab {name} ({request['agent']})", pane=pane)

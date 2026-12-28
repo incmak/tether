@@ -41,8 +41,8 @@ async function main() {
   runInNewContext(compile([
     declaration(source.statements, 'footerCache'), declaration(source.statements, 'footerKey'), declaration(source.statements, 'cacheFooter'),
     'globalThis.cache = footerCache; globalThis.key = footerKey;',
-    `globalThis.start = () => { ${effect} };`, onKey, 'globalThis.press = headsUpKey;',
-    `globalThis.select = (pane, data, claudeFooter, activePane) => { ${declaration(chat.body.statements, 'footerId')} ${declaration(chat.body.statements, 'footer')} return footer; };`,
+    `globalThis.start = () => { ${declaration(chat.body.statements, 'codexDirect')}\n${effect} };`, onKey, 'globalThis.press = headsUpKey;',
+    `globalThis.select = (pane, data, claudeFooter, activePane) => { ${['footerId', 'codexDirect', 'footer'].map(name => declaration(chat.body.statements, name)).join('\n')}\nreturn footer; };`,
   ].join('\n')), context)
   context.footerId = context.key('%fixture', 'thread-1')
   context.start()
@@ -117,6 +117,18 @@ async function main() {
   cleanup(); events.dispatchEvent(new Event('visibilitychange'))
   assert.equal(calls.length, 14)
   assert.equal(polls.size, 0)
+
+  // A terminal Codex tab's footer comes with the chat. A direct Codex tab reads it like Claude's (B1822).
+  const codexFooter = { status: 'from chat' }, codexState = { key: context.footerId, value: good }
+  context.activePane = { agent: 'codex' }; context.start()
+  assert.equal(calls.length, 14)
+  assert.equal(context.select(context.pane, { ...context.data, footer: codexFooter }, codexState, context.activePane), codexFooter)
+  context.activePane = { agent: 'codex', agent_channel: 'acp' }; context.start()
+  assert.equal(calls.length, 15)
+  assert.equal(context.select(context.pane, { ...context.data, footer: codexFooter }, codexState, context.activePane), good)
+  cleanup(); calls[14].resolve(good); await flush()
+  assert.equal(polls.size, 0)
+  console.log('UI B1822: only a direct Codex tab reads and shows the live footer')
 
   const apiOutput = { exports: {} }
   let ok = true, valid = false, bodyError
