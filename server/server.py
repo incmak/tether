@@ -148,6 +148,7 @@ import urgent_ping
 import file_thumbs
 import files
 import office_addon
+import old_hosts
 import auth
 import needs
 import select
@@ -8161,6 +8162,9 @@ if __name__ == '__main__':
     task_sources.start()
     threading.Thread(target=tmux_names.watch, daemon=True).start()  # tmux renames flow back into pane names
     threading.Thread(target=watch_auto_resume, daemon=True).start()
+    old_hosts.Watcher(entries=current_sessions, lock=SEND_LOCK, draft=_chat_draft, changed=forget_sessions,
+                      update=lambda entry, entries, **kw: restart_tab.update_host(
+                          entry, discover(settings(), subprocess.run, repair_zoom=False), **kw)).start()  # B1944
     groups.HOLD = auto_resume.restoring  # no auto stack dissolves while saved tabs come back
     self_close.resume(subprocess.run, shared_status, sessions=current_sessions, lock=SEND_LOCK,
                       fresh=agent_tabs.self_close_fresh_status)

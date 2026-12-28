@@ -35,6 +35,7 @@ import agy_acp_host
 import antigravity_provider
 import claude_acp
 import codex_acp
+import held_messages
 import paths
 import procinfo
 import shell_log
@@ -1273,7 +1274,35 @@ def chat_queue(entry, *, pool=None):
     return [{'id': e['id'], 'text': shell_log.strip_folder_note(e['text']), 'kind': 'queued',
              'time': datetime.fromtimestamp(e['time'], timezone.utc).isoformat().replace('+00:00', 'Z'),
              **({'held': True} if e.get('held') else {}), **({'unsure': True} if e.get('unsure') else {})}
-            for e in queue_entries(snap)]
+            for e in queue_entries(snap) + _shown_held(entry, snap)]
+
+
+def _shown_held(entry, snap):
+    try:
+        return tab_held(entry, snap)
+    except RuntimeError:
+        return []  # unreadable: nothing to show; sends, Stop and closing refuse (tab_held)
+
+
+def tab_held(entry, snap):
+    """The messages Tether keeps for this tab's conversation because its host could not queue them (B1944). An entry
+    for another host start is held: it is never sent to a host that did not refuse it. RuntimeError when Tether cannot
+    read them: a caller then must not send, close or report the tab finished."""
+    thread = entry.get('thread') or snap.get('session_id')
+    return [dict(e, held=e['held'] or e['instance'] != snap.get('instance'))
+            for e in held_messages.entries(entry['id']) if e['session'] == thread]
+
+
+def _with_held(entry, snap, status):
+    """A tab with a message that Tether keeps is not idle: it sends the message now, or the person decides on it."""
+    try:
+        held = tab_held(entry, snap)
+    except RuntimeError:  # unknown: a kept message may wait, so the tab does not close by itself
+        return dict(status, closeHold=status.get('closeHold') or 'unsent')
+    if not held or status.get('state') != 'Idle':
+        return status
+    status = dict(status, closeHold=status.get('closeHold') or 'unsent')
+    return dict(status, state='Working') if any(not e['held'] for e in held) else status
 
 
 def build_status(snap):
@@ -1420,7 +1449,8 @@ def live_status(entry, *, fresh=True, pool=None, run=None):
     sess = pool.connect(entry['id'], expected_instance=entry.get('acp_instance'), allowed_pids=allowed)
     if sess is None:
         return {'state': 'Unavailable', 'approval': None}
-    return build_status(sess.snapshot(fresh=fresh))
+    snap = sess.snapshot(fresh=fresh)
+    return _with_held(entry, snap, build_status(snap))
 
 
 def finished_at(entry, *, pool=None):
@@ -1433,8 +1463,12 @@ def finished_at(entry, *, pool=None):
         return None
     snap = sess.snapshot(fresh=True)
     ended = snap.get('last_turn')
+    try:
+        held = tab_held(entry, snap)
+    except RuntimeError:
+        return None  # a kept message may wait
     if (snap.get('state') != 'idle' or snap.get('turn') or snap.get('pending') or queue_entries(snap)
-            or not isinstance(ended, dict)
+            or held or not isinstance(ended, dict)
             or ended.get('stop_reason') != 'end_turn' or ended.get('error')):
         return None
     at = ended.get('ended_at')
@@ -1517,9 +1551,13 @@ def send_prompt(entry, message, *, proof=None, idle_only=False, pool=None, run=N
                 proof['delivered'] = True
             return 'submitted'
     sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
-    if idle_only and (snap.get('state') != 'idle' or snap.get('turn') is not None or _next_queued(snap)):
-        raise RuntimeError(f'{agent_name(entry)} is working. Wait for the turn to end.')
     can_queue = 'queue' in snap
+    # A message that Tether keeps for a host that cannot queue goes out first (B1944).
+    waiting = not can_queue and any(not e['held'] for e in tab_held(entry, snap))
+    if idle_only and (snap.get('state') != 'idle' or snap.get('turn') is not None or _next_queued(snap) or waiting):
+        raise RuntimeError(f'{agent_name(entry)} is working. Wait for the turn to end.')
+    if waiting:
+        return _keep(entry, snap, message, proof)
     reply = sess.call('prompt', timeout=15.0, session=snap['session_id'], text=message,
                       **({'queue': True} if can_queue and not idle_only else {}))
     if reply is None or reply.get('code') == 'outcome_unknown':  # None: a reply raced the deadline
@@ -1529,20 +1567,38 @@ def send_prompt(entry, message, *, proof=None, idle_only=False, pool=None, run=N
         msg = (reply.get('error') if isinstance(reply, dict) else None) or f'Could not send prompt to {agent_name(entry)}.'
         if code == 'stale':
             raise HostStale(msg)
-        if code == 'busy' and not can_queue:
-            msg += ' This tab started before direct tabs could queue messages: restart it when it is idle.'
+        if code == 'busy' and not can_queue and not idle_only:
+            return _keep(entry, snap, message, proof)
         raise RuntimeError(msg)
     if proof is not None:
         proof['delivered'] = True
     return 'queued' if (reply.get('result') or {}).get('queued') else 'submitted'
 
 
+def _keep(entry, snap, message, proof):
+    """A host that started before hosts could queue refused the message: Tether keeps it and sends it when the turn
+    ends (B1944). A message it cannot keep is refused."""
+    held_messages.add(entry['id'], snap['instance'], snap['session_id'], message)
+    if proof is not None:
+        proof['delivered'] = True
+    return 'queued'
+
+
 def unqueue(entry, *, id=None, held=False, pool=None, run=None):
     """Take back one waiting message by id, or every message that will not be sent (``held``). Returns
-    {'text', 'unsure'}. The host gives each message out once."""
+    {'text', 'unsure'}. The host, or Tether for a host that cannot queue, gives each message out once."""
+    if isinstance(id, str) and id.startswith('tether-'):
+        thread = entry.get('thread')
+        _sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)  # the live chat decides, or nothing
+        live = snap.get('session_id')
+        if not live or (thread and live != thread):
+            raise HostStale('This tab now shows another chat. Reload it.')
+        if (taken := held_messages.take(entry['id'], id, session=live)) is None:
+            raise HostStale('This message is no longer in the queue.')
+        return taken
     sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
     if 'queue' not in snap:
-        return {'text': '', 'unsure': False}
+        return held_messages.take(entry['id'], session=snap.get('session_id')) if held else {'text': '', 'unsure': False}
     reply = sess.call('unqueue', timeout=15.0, session=snap['session_id'], **({'held': True} if held else {'message': id}))
     if not isinstance(reply, dict) or reply.get('ok') is not True:
         msg = (reply.get('error') if isinstance(reply, dict) else None) or 'Could not take the message back.'
@@ -1555,11 +1611,62 @@ def take_unsent(entry, **options):
     does not give them now, or when one may already have reached the agent."""
     try:
         _sess, snap = _require_session(entry, fresh=True, **options)
+        if 'queue' not in snap:
+            held_messages.hold_all(entry['id'])
+            snap = dict(snap, queue=tab_held(entry, snap))  # what Tether keeps for this host (B1944)
         if not queue_entries(snap) or any(e.get('unsure') for e in queue_entries(snap)):
             return {}
         return {'restored': unqueue(entry, held=True, **options)['text']}
     except (HostError, RuntimeError):
         return {}
+
+
+_UNREACHED = {}  # pane -> deliveries in a row that could not reach the host
+
+
+def deliver_held(entry, *, pool=None, run=None):
+    """Send the first message that Tether keeps for a host that cannot queue (B1944), once its turn has ended and
+    nothing waits for an answer. The caller holds SEND_LOCK. Like the host queue, a send that may have reached the agent
+    is never repeated: the message is then held, and the person decides."""
+    pane = entry['id']
+    waiting = [e for e in held_messages.entries(pane) if not e['held']]
+    if not waiting:
+        return None
+    try:
+        sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
+        _UNREACHED.pop(pane, None)
+    except HostStale:
+        held_messages.hold_all(pane)  # the conversation changed: a message never goes to another one
+        return 'held'
+    except HostError:
+        _UNREACHED[pane] = _UNREACHED.get(pane, 0) + 1
+        if _UNREACHED[pane] >= 30:  # about 30 s: the host has gone
+            _UNREACHED.pop(pane, None)
+            held_messages.hold_all(pane)
+            return 'held'
+        return None
+    first = waiting[0]
+    if 'queue' in snap or first['instance'] != snap.get('instance') or first['session'] != snap.get('session_id'):
+        held_messages.hold_all(pane)  # another host start than the one that refused it
+        return 'held'
+    if snap.get('state') != 'idle' or snap.get('turn') is not None or snap.get('pending'):
+        return None
+    if not held_messages.update(pane, first['id'], sending=True):
+        held_messages.update(pane, first['id'], sending=False, held=True)  # a crash now would hide that it was sent
+        return 'held'
+    try:
+        reply = sess.call('prompt', timeout=15.0, session=snap['session_id'], text=first['text'])
+    except (OSError, TimeoutError, RuntimeError):
+        reply = None
+    if isinstance(reply, dict) and reply.get('ok') is True:
+        held_messages.remove(pane, first['id'])
+        return 'sent'
+    code = reply.get('code') if isinstance(reply, dict) else None
+    if code == 'busy':  # the agent started a turn by itself: send after it
+        held_messages.update(pane, first['id'], sending=False)
+        return None
+    held_messages.update(pane, first['id'], sending=False, held=True, unsure=code in (None, 'outcome_unknown'))
+    return 'held'
 
 
 def stop_turn(entry, *, turn=None, pool=None, run=None):
@@ -1572,6 +1679,9 @@ def stop_turn(entry, *, turn=None, pool=None, run=None):
         raise HostStale(f'{agent_name(entry)} is not running a turn.')
     if live_turn['token'] != turn:
         raise HostStale('That turn has already ended.')
+    # As the host does with its queue: after Stop nothing is sent by itself, also after a server restart.
+    if not held_messages.hold_all(entry['id']):
+        raise RuntimeError('Tether could not save the queued messages, so it did not stop the turn. Try again.')
     reply = sess.call('cancel', timeout=15.0, session=snap['session_id'], turn=turn)
     if not isinstance(reply, dict) or reply.get('ok') is not True:
         code = reply.get('code') if isinstance(reply, dict) else 'error'
