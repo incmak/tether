@@ -58,7 +58,9 @@ assert.ok(current, 'v0.3.0 entry must be found')
 assert.equal(current.version, 'v0.3.0')
 assert.equal(rn.findRelease(manifest, '0.2.0'), null, 'missing older version must not fall back to v0.3.0')
 assert.equal(rn.findRelease(manifest, 'v0.3.1'), null, 'missing newer version must not fall back to v0.3.0')
-assert.equal(rn.findRelease(manifest)?.version, 'v0.3.0', 'omitted version returns latest')
+assert.equal(rn.findRelease(manifest)?.version, 'v0.4.0', 'omitted version returns latest')
+assert.ok(rn.findRelease(manifest, '0.4.0').highlights.length >= 3, 'v0.4.0 should have highlights')
+assert.equal(rn.parseReleaseMarkdown('v0.4.0', fs.readFileSync(path.join(REPO, 'docs/releases/v0.4.0.md'), 'utf8'), 'https://github.com/incmak/tether/releases/tag/v0.4.0').highlights.length, 4)
 assert.ok(current.highlights.length >= 3, 'v0.3.0 should have highlights')
 let shotCount = 0
 for (const h of current.highlights) {
