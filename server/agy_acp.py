@@ -574,6 +574,8 @@ class HostSession:
                 ]
             elif kind == 'queue' and isinstance(event.get('queue'), list):
                 self._snapshot['queue'] = deepcopy(event['queue'])
+                if isinstance(event.get('taken'), list):
+                    self._snapshot['taken'] = list(event['taken'])
             elif kind == 'config' and isinstance(event.get('config_options'), list):
                 self._snapshot['config_options'] = deepcopy(event['config_options'])
             elif kind == 'update' and isinstance(event.get('update'), dict):
@@ -1264,16 +1266,19 @@ def _next_queued(snap):
 
 
 def chat_queue(entry, *, pool=None):
-    """The waiting messages of a direct tab, as chat queue entries."""
+    """The waiting messages of a direct tab, as chat queue entries, and the ids of those taken back unsent (B1942).
+    A host that started before B1942 gives no ids: the list is then empty."""
     sess = (pool or POOL).connect(entry['id'], expected_instance=entry.get('acp_instance'))
     snap = sess.snapshot() if sess is not None and not sess.closed else {}
     if not snap or entry.get('thread') and snap.get('session_id') != entry['thread']:
-        return []
+        return [], []
     # kind: the text keeps a leading "!", as in a Codex queue (queueMatch.ts). The page never shows the folder note.
-    return [{'id': e['id'], 'text': shell_log.strip_folder_note(e['text']), 'kind': 'queued',
-             'time': datetime.fromtimestamp(e['time'], timezone.utc).isoformat().replace('+00:00', 'Z'),
-             **({'held': True} if e.get('held') else {}), **({'unsure': True} if e.get('unsure') else {})}
-            for e in queue_entries(snap)]
+    queued = [{'id': e['id'], 'text': shell_log.strip_folder_note(e['text']), 'kind': 'queued',
+               'time': datetime.fromtimestamp(e['time'], timezone.utc).isoformat().replace('+00:00', 'Z'),
+               **({'held': True} if e.get('held') else {}), **({'unsure': True} if e.get('unsure') else {})}
+              for e in queue_entries(snap)]
+    taken = snap.get('taken')
+    return queued, [t for t in taken if isinstance(t, str)] if isinstance(taken, list) else []
 
 
 def build_status(snap):

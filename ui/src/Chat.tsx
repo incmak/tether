@@ -100,7 +100,7 @@ import { CodexTrustCard } from './CodexTrust'
 import { useCodexTrust } from './codexTrustState'
 import { HOLD_MS } from './gesture'
 import { keepTypingFocus } from './keyboardState'
-import { foreignQueued, matchQueued, sameCommand, type QueueEntry } from './queueMatch'
+import { foreignQueued, matchQueued, matchQueuedById, sameCommand, type QueueEntry } from './queueMatch'
 import { arrivals, COPY_MARGIN, DELIVERY_CHECK, FOLDER_NOTE, HOOK_WAIT, inEntered, newSendId, replyLost, slashCommand, squash } from './delivery'
 import { restoreReadingAnchor, takeReadingAnchor } from './readingAnchor'
 import type { ReadingAnchor } from './readingAnchor'
@@ -246,7 +246,7 @@ const AGY_MODES: Record<string, string> = { auto: 'Auto', 'accept-edits': 'Accep
 const CODEX_MODES: Record<string, string> = { 'read-only': 'Read only', 'workspace-write': 'Ask first', agent: 'Auto review', 'agent-full-access': 'Full access', plan: 'Plan' }
 const modeKey = (mode?: string | null) => (['accept', 'plan', 'auto', 'bypass'].find(key => (mode ?? '').toLowerCase().includes(key)) ?? 'default')
 // What the terminal is waiting for, as a drawer above the message box: the question, then each real option.
-interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; sentAt?: number; checkUntil?: number; unconfirmed?: boolean; sendId?: string; postedAt?: number; resend?: boolean; resent?: boolean; terminal?: { lastId: string | null; unconfirmed?: boolean } }
+interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; sentAt?: number; checkUntil?: number; unconfirmed?: boolean; sendId?: string; postedAt?: number; resend?: boolean; resent?: boolean; queueId?: string; terminal?: { lastId: string | null; unconfirmed?: boolean } }
 // Ordinary queue entries expire. Keep uncertain sends and recovered text until they are resolved.
 const PENDING_KEY = 'tether.pending'
 const PENDING_TTL = 1800000
@@ -1116,7 +1116,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const checking = queued.filter(item => item.checkUntil !== undefined || item.resend).length
   // Match the server preview to local bubbles. Show the remaining entries in screen order.
   const localWaiting = queued.filter(isWaiting)
-  const { foreign, matches: localMatches } = matchQueued(data?.queued ?? [], localWaiting)
+  const { foreign, matches: localMatches } = matchQueuedById(data?.queued ?? [], localWaiting)
   const queueMatches = new Map(localWaiting.map((item, index) => [item.id, localMatches[index]]))
   // A direct tab's host holds the queue and gives each entry back by its id (B1930). Show its entries, and only the local
   // bubbles that are not among them.
@@ -1208,6 +1208,19 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         return [item]
       })
     } else left = pending.filter(item => !item.terminal || keepPending(item))
+    // B1942: a direct tab's bubble keeps the id of the host entry it matched. When another device takes that entry back
+    // unsent, the host names its id and the bubble goes. A sent entry is never named: its bubble waits for the transcript.
+    if (direct && data && (!data.session || data.session === pane.id)) {
+      const taken = new Set(data.queue_taken ?? [])
+      const waiting = left.filter(isWaiting)
+      const found = matchQueuedById(data.queued ?? [], waiting).matches
+      left = left.flatMap(item => {
+        if (!isWaiting(item)) return [item]
+        if (item.queueId !== undefined) return taken.has(item.queueId) ? [] : [item]
+        const id = found[waiting.indexOf(item)]?.id
+        return [typeof id === 'string' ? { ...item, queueId: id } : item]
+      })
+    }
     const unchanged = left.length === pending.length && left.every((item, index) => item === pending[index])
     setPending(list => list !== pending || unchanged ? list : left)
     if (needsRefresh) void refresh()
@@ -1222,7 +1235,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     if (!Number.isFinite(deadline)) return
     const timer = window.setTimeout(() => setRecheck(n => n + 1), Math.max(0, deadline - Date.now()))
     return () => window.clearTimeout(timer)
-  }, [data, received, transcript, pane.id, pending, recheck, refresh, setPending])
+  }, [data, received, transcript, pane.id, pending, recheck, refresh, setPending, direct])
   const readChat = useCallback(async () => {
     const fresh = await api<ChatData>(`chat?session=${encodeURIComponent(pane.id)}&limit=${limit}&sends=1`).catch(() => null)
     return fresh && Array.isArray(fresh.messages) ? cleanChat(fresh)! : null

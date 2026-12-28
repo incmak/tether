@@ -4483,7 +4483,8 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
         else:
             state['state'] = 'Working'
     if not asleep and agy_acp.is_acp(config):
-        data = dict(data, queued=agy_acp.chat_queue(config))  # the host holds the queue, not the agent (B1930)
+        queued, taken = agy_acp.chat_queue(config)  # the host holds the queue, not the agent (B1930)
+        data = dict(data, queued=queued, queue_taken=taken)
     elif config['agent'] == 'claude':
         transcript = config.get('transcript')
         queued = data.get('queued', ())

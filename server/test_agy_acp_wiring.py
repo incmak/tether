@@ -108,6 +108,7 @@ class _FakeHostServer:
         self.config_options = json.loads(json.dumps(CONFIG_OPTIONS))
         self.received = []
         self.queue = None  # a list: this host can queue messages (B1930)
+        self.taken = None  # a list: this host names the messages taken back (B1942)
         self.last_turn = None
         self.lose_prompt_reply = False  # take the prompt, then drop the connection without an answer
         self._stop = threading.Event()
@@ -145,6 +146,7 @@ class _FakeHostServer:
             'seq': len(self.received),
             'last_turn': self.last_turn,
             **({} if self.queue is None else {'queue': self.queue}),
+            **({} if self.taken is None else {'taken': self.taken}),
         }
 
     def _serve(self):
@@ -181,6 +183,8 @@ class _FakeHostServer:
                         taken = [e for e in self.queue if (e['held'] if req.get('held') else e['id'] == req.get('message'))]
                         if taken or req.get('held'):
                             self.queue = [e for e in self.queue if e not in taken]
+                            if self.taken is not None:
+                                self.taken += [e['id'] for e in taken]
                             reply = {'id': rid, 'ok': True, 'result': {'text': '\n\n'.join(e['text'] for e in taken),
                                                                        'unsure': any(e['unsure'] for e in taken)}}
                         else:
@@ -700,7 +704,7 @@ class QueueAdapterTests(unittest.TestCase):
 
     def queued(self):
         self.pool.connect('%42', expected_instance=self.host.instance).snapshot(fresh=True)
-        return agy_acp.chat_queue(self.entry, pool=self.pool)
+        return agy_acp.chat_queue(self.entry, pool=self.pool)[0]
 
     def test_a_message_sent_mid_turn_is_queued_and_taken_back_by_id(self):
         proof = {}
@@ -713,6 +717,17 @@ class QueueAdapterTests(unittest.TestCase):
         with self.assertRaises(agy_acp.HostStale):  # given out once
             agy_acp.unqueue(self.entry, id='q0', pool=self.pool)
         self.assertEqual([e['text'] for e in self.queued()], ['two'])
+
+    def test_the_chat_names_the_messages_taken_back(self):
+        agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
+        agy_acp.unqueue(self.entry, id='q0', pool=self.pool)
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(agy_acp.chat_queue(self.entry, pool=self.pool)[1], [])  # a host from before B1942
+        self.host.taken = []
+        agy_acp.send_prompt(self.entry, 'two', pool=self.pool)
+        agy_acp.unqueue(self.entry, id='q0', pool=self.pool)
+        self.queued()
+        self.assertEqual(agy_acp.chat_queue(self.entry, pool=self.pool), ([], ['q0']))
 
     def test_a_queue_of_another_conversation_is_not_shown(self):
         agy_acp.send_prompt(self.entry, 'one', pool=self.pool)

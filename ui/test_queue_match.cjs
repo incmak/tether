@@ -9,7 +9,7 @@ function load(file, modules) {
   new Function('module', 'exports', 'require', source)(module_, module_.exports, name => modules[name])
   return module_.exports
 }
-const { foreignQueued, matchQueued } = load('src/queueMatch.ts', { './uploadPaths': load('src/uploadPaths.ts', {}) })
+const { foreignQueued, matchQueued, matchQueuedById } = load('src/queueMatch.ts', { './uploadPaths': load('src/uploadPaths.ts', {}) })
 
 const entry = text => ({ text, time: null })
 const local = text => ({ text, key: text.replace(/\s+/g, ' ').trim().slice(0, 80) })
@@ -96,5 +96,13 @@ assert.deepEqual(shown(['[Image #4]', '[Image #5]'], [upload('a')]), ['[Image #5
 assert.deepEqual(shown(['[Image #4]'], [`look ${upload('a')}`]), ['[Image #4]'])
 assert.deepEqual(shown(['look [Image #4]'], [upload('a')]), ['look [Image #4]'])
 assert.deepEqual(shown(['[Image #4]'], ['/tmp/image.png']), ['[Image #4]'])
+
+// B1942: a direct-tab bubble that knows its entry id takes only that entry, even with equal texts.
+const a = { id: 'a', text: 'hi', time: null, kind: 'queued' }, b = { id: 'b', text: 'hi', time: null, kind: 'queued' }
+assert.deepEqual(matchQueuedById([a, b], [{ text: 'hi', queueId: 'b' }, { text: 'hi' }]), { foreign: [], matches: [b, a] })
+// Its entry has left the queue: it takes no other entry with the same text.
+assert.deepEqual(matchQueuedById([a], [{ text: 'hi', queueId: 'b' }]), { foreign: [a], matches: [undefined] })
+// Without ids it matches as matchQueued does.
+assert.deepEqual(matchQueuedById([a, b], [{ text: 'hi' }]), matchQueued([a, b], [{ text: 'hi' }]))
 
 console.log('ok test_queue_match')

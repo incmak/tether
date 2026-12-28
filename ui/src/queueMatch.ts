@@ -67,6 +67,17 @@ export function matchQueued<T extends QueueEntry>(entries: T[], local: { text: s
   return { foreign: entries.filter((_, index) => !used.has(index)), matches }
 }
 
+/** B1942: on a direct tab, a bubble that knows the id of its host entry takes only that entry, so two equal texts
+ *  never swap. When that entry has left the queue, the bubble matches nothing. The other bubbles match by text. */
+export function matchQueuedById<T extends QueueEntry>(entries: T[], local: { text: string; queueId?: string }[]): { foreign: T[]; matches: (T | undefined)[] } {
+  const known = new Set(local.flatMap(item => item.queueId === undefined ? [] : [item.queueId]))
+  const byText = matchQueued(entries.filter(entry => entry.id === undefined || !known.has(String(entry.id))), local.filter(item => item.queueId === undefined))
+  let next = 0
+  const matches = local.map(item => item.queueId === undefined ? byText.matches[next++] : entries.find(entry => entry.id === item.queueId))
+  const used = new Set(matches)
+  return { foreign: entries.filter(entry => !used.has(entry)), matches }
+}
+
 export function foreignQueued<T extends QueueEntry>(entries: T[], local: { text: string }[]): T[] {
   return matchQueued(entries, local).foreign
 }
