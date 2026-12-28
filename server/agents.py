@@ -302,7 +302,13 @@ def daemon_threads(connection, processes, strict=False):
             return None  # an unreadable daemon says nothing: no filter rather than a wrong one
         if loaded is None:
             loaded = set()
-        rollouts = [target for target in targets if Path(target).name.startswith('rollout-') and target.endswith('.jsonl')]
+        rollouts = []
+        for target in targets:
+            if Path(target).name.startswith('rollout-') and target.endswith('.jsonl'):
+                if row := _named_thread(connection, target):
+                    loaded.add(row[0])
+                else:
+                    rollouts.append(target)
         for index in range(0, len(rollouts), 500):
             batch = rollouts[index:index + 500]
             loaded.update(row[0] for row in connection.execute(
@@ -315,6 +321,7 @@ class _CodexConnection(sqlite3.Connection):
 
 
 _ROLLOUT_FILTER = "archived=0 AND source IN ('cli','vscode')"
+_ROLLOUT_ID = re.compile(r'-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$')
 _rollout_cache = (None, {})
 _rollout_lock = threading.Lock()
 
@@ -354,6 +361,14 @@ def _cached_rollouts(connection):
         return rows
 
 
+def _named_thread(connection, target):
+    """(id, rollout_path, listed) of the thread whose rollout this is, or None. Codex ends the file name with the thread id.
+    No index covers rollout_path: a search by path reads the whole table, which took 1.5 s from a busy disk (B1938)."""
+    named = _ROLLOUT_ID.search(target)
+    return named and connection.execute(
+        f'SELECT id,rollout_path,{_ROLLOUT_FILTER} FROM threads WHERE id=? AND rollout_path=?', (named[1], target)).fetchone()
+
+
 def open_rollout(connection, pid, *, strict=False):
     """The interactive thread whose rollout this process holds open. In-process Codex holds it; a client of the shared
     app-server daemon holds none, and several open rollouts say nothing."""
@@ -364,14 +379,20 @@ def open_rollout(connection, pid, *, strict=False):
         if strict:
             raise
         return None
-    if not targets:
-        return None
-    rows = _cached_rollouts(connection)
-    if rows is None:
-        candidates = {tuple(row) for target in targets if (row := connection.execute(
-            'SELECT id,rollout_path FROM threads WHERE rollout_path=? AND ' + _ROLLOUT_FILTER, (target,)).fetchone())}
-    else:
-        candidates = {rows[target] for target in targets if target in rows}
+    candidates, unnamed = set(), []
+    for target in targets:
+        if row := _named_thread(connection, target):
+            if row[2]:
+                candidates.add(tuple(row[:2]))
+        else:
+            unnamed.append(target)
+    if unnamed:
+        rows = _cached_rollouts(connection)
+        if rows is None:
+            candidates.update(tuple(row) for target in unnamed if (row := connection.execute(
+                'SELECT id,rollout_path FROM threads WHERE rollout_path=? AND ' + _ROLLOUT_FILTER, (target,)).fetchone()))
+        else:
+            candidates.update(rows[target] for target in unnamed if target in rows)
     return candidates.pop() if len(candidates) == 1 else None
 
 
