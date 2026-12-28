@@ -1573,6 +1573,7 @@ def settings():
 STATUS_CACHE = {}  # entry id -> (when, status, codex_fresh)
 STATUS_LOCK = threading.Lock()
 STATUS_PANE_LOCKS = {}
+FIRST_FRAMES = {}  # entry id -> the hold epoch from before load_screens captured it, for a pane with no status yet
 
 
 def read_screen_status(entry, *, on_screen=None, run=None):
@@ -1604,10 +1605,11 @@ def cached_status(entry, *, fresh=False):
                 codex_fresh = fresh_codex_screen(screen)
 
             on_screen = observe_banner if entry.get('agent') == 'codex' else None
-            quiet = quiet_frames.FRAMES.run(entry['id']) if status is not None and not fresh and not stale else None
+            before = FIRST_FRAMES.pop(entry['id'], None) if status is None else status
+            quiet = quiet_frames.FRAMES.run(entry['id']) if before is not None and not fresh and not stale else None
             try:
                 sampled = read_screen_status(entry, on_screen=on_screen, run=quiet)
-                if quiet and sampled.get('holdEpoch') != status.get('holdEpoch'):
+                if quiet and sampled.get('holdEpoch') != before.get('holdEpoch'):
                     sampled = read_screen_status(entry, on_screen=on_screen)  # a new epoch needs a screen read after it
                 status = auto_resume.overlay(entry, sampled)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):  # a pane that just closed must not fail the whole tab list
@@ -1756,7 +1758,7 @@ def watch_auto_resume():
 
 # These press keys on Claude's screen. A direct Claude tab has no such screen, so they are refused there.
 CLAUDE_SCREEN_WRITES = frozenset(f'/mobile/api/{name}' for name in (
-    'dialog', 'pick', 'type', 'unqueue', 'clear-draft'))
+    'dialog', 'pick', 'type', 'clear-draft'))
 # Writes that add, remove or rename tmux panes or sessions. After one succeeds, the next list must come from tmux,
 # so a page that refreshes right away sees the new pane (or no longer sees the closed one).
 TMUX_WRITES = {sleep_tabs.PATH, coordinator.PATH, quick_tab.START_PATH, quick_tab.MOVE_PATH, '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue', '/mobile/api/review-link', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/tab-channel', '/mobile/api/shell', '/mobile/api/session',
@@ -2013,7 +2015,7 @@ def build_listing():
         if 'task' in row and (digest := task_tree_answer.prompt_digest(by_id[row['id']], row,
                                                                        reply_turn=notification_reply_turn)):
             row['answer_digest'] = digest
-    task_tree.annotate_done(rows, by_id, options, task_user_prompt_at)
+    task_tree.annotate_done(rows, by_id, options, task_user_prompt_at, each=SESSION_ROW_POOL.map)
     listing = {'sessions': rows, 'default_thread': settings()['thread']}
     try:
         found_groups, unstacked_at = groups_read.result()
@@ -2108,6 +2110,14 @@ def sessions_listing():
             if future.done():
                 return future.result()  # The build can itself raise TimeoutError.
             return _late(earlier)
+
+
+def first_listing():
+    """Start the first list while the rest of the startup runs, so the first page does not wait for all of it (B1938)."""
+    try:
+        sessions_listing()
+    except Exception as exc:  # the next request builds it again
+        print(f'The first session list failed: {exc!r}', file=sys.stderr, flush=True)
 
 
 def etag_matches(header, tag):
@@ -2217,8 +2227,26 @@ def apply_brief_name(entry, name):
         return True
 
 
+def load_screens(entries):
+    """Read the screens of quiet panes together before their rows are built (B1938). A pane with no status yet gets the
+    hold epoch from before that capture, so cached_status can tell that a hold began after the screen was read."""
+    entries = [entry for entry in entries if entry.get('owner_pid') and entry.get('writable')
+               and entry.get('agent_channel') != agy_acp.CHANNEL]
+    bridge, before = ask_bridge.enabled(), {}
+    for entry in entries:
+        if entry['id'] not in STATUS_CACHE:
+            held = entry['agent'] == 'claude' and (bridge or ask_bridge.pending.held(entry['id']))
+            before[entry['id']] = {'holdEpoch': ask_bridge.pending.sample_epoch(entry)} if held else {}
+    captured = quiet_frames.FRAMES.load([entry['id'] for entry in entries], SESSION_ROW_POOL.map)
+    FIRST_FRAMES.update({pane: before[pane] for pane in captured if pane in before})
+
+
 def session_rows(entries):
     """Build session rows concurrently, preserving discovery order."""
+    try:
+        load_screens(entries)
+    except Exception:  # each row then reads its own screen
+        logging.getLogger(__name__).exception('Could not read the screens together.')
     return list(SESSION_ROW_POOL.map(session_row, entries))
 
 
@@ -4457,7 +4485,9 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
             data = dict(data, busy=False)  # the status already read agy's report and dropped a stale one (B1621)
         else:
             state['state'] = 'Working'
-    if config['agent'] == 'claude':
+    if not asleep and agy_acp.is_acp(config):
+        data = dict(data, queued=agy_acp.chat_queue(config))  # the host holds the queue, not the agent (B1930)
+    elif config['agent'] == 'claude':
         transcript = config.get('transcript')
         queued = data.get('queued', ())
         if state['state'] not in QUEUE_STATES:
@@ -4640,7 +4670,8 @@ def change_signature(config):
         if sess is not None:
             snap = sess.snapshot()
             acp_sig = (snap.get('instance'), snap.get('state'), snap.get('seq'),
-                       tuple(p.get('approval_id') for p in snap.get('pending', [])))
+                       tuple(p.get('approval_id') for p in snap.get('pending', [])),
+                       tuple((e.get('id'), e.get('held'), e.get('unsure')) for e in agy_acp.queue_entries(snap)))
     return (*parts, injected_prompts.revision(config), epoch, asleep, acp_sig)
 
 
@@ -7284,6 +7315,8 @@ class Handler(BaseHTTPRequestHandler):
                             self.respond(409, {'error': agy_acp.screen_write_refused(config)})
                             return
                         agy_acp.stop_turn(config, turn=body.get('turn'))
+                        self.respond(200, {'accepted': True, **agy_acp.take_unsent(config)})
+                        return
                     elif config['agent'] == 'claude':
                         screen_prompt = body.get('screenPrompt')
                         if body.get('card') is True:
@@ -7314,6 +7347,8 @@ class Handler(BaseHTTPRequestHandler):
                         from terminal_input import stop_antigravity
                         if config.get('agent_channel') == agy_acp.CHANNEL:
                             stop_antigravity(config, turn=body.get('turn'))
+                            self.respond(200, {'accepted': True, **agy_acp.take_unsent(config)})
+                            return
                         else:
                             stop_antigravity(config)
                     elif config.get('agent_channel') == agy_acp.CHANNEL:
@@ -7449,7 +7484,12 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     with SEND_LOCK, screen_write(config, body):
                         pane_transition.check(config['id'])
-                        if config['agent'] == 'codex':
+                        if agy_acp.is_acp(config):
+                            if not isinstance(body.get('id'), str):
+                                self.respond(409, {'error': 'Reload this page before you cancel a queued message.'})
+                                return
+                            text = agy_acp.unqueue(config, id=body['id'])['text']
+                        elif config['agent'] == 'codex':
                             text = codex_queue.pull_back(config, body.get('expect'), body.get('count'), started=started)
                         else:
                             text = unqueue(config)
@@ -8064,6 +8104,7 @@ if __name__ == '__main__':
     auth.check_startup(host)
     ask_bridge.pending.attach(paths.ASK_RESERVATIONS)  # before the first request: a live hook keeps its pane reserved
     http = TetherHTTPServer((host, port), Handler)
+    threading.Thread(target=first_listing, name='first-listing', daemon=True).start()
     print(child_python.described(), flush=True)
     login_flow.runner.sweep()
     browser_cdp.start(notify, agent_finder=lambda pane: next(

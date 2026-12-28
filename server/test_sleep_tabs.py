@@ -394,6 +394,10 @@ class SleepTests(unittest.TestCase):
             timeout=5, check=True, capture_output=True, text=True)
         self.audits.assert_not_called()
 
+    def test_an_unsent_message_of_a_direct_tab_vetoes(self):
+        self.status['closeHold'] = 'unsent'
+        self.reason('confirm that it is idle')
+
     def test_unverified_identity_and_transcript_veto(self):
         self.verifies.side_effect = terminal_input.ConversationChanged('The agent restarted.')
         with patch.object(sleep_tabs, '_transcript', return_value=''):
