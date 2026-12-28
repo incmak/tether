@@ -4563,15 +4563,9 @@ OLDER_PAGE = 60
 OLDER_CHARS = 200_000  # a page of very long messages stops here, so every page stays quick on a phone link
 
 
-def older_payload(config, thread, before, limit=OLDER_PAGE, until=None):
-    """The page of chat rows just before the row with id `before`, in the order chat_payload shows them (B1931).
-    A page has at most `limit` rows and about OLDER_CHARS of text.
-    With `until`, every row back to that id and a few before it. `earlier` counts the rows before the page.
-    None when the chat shows another conversation or no longer has the row: the client then starts over."""
-    data = marked_snapshot(config, screen=False)
-    if not isinstance(data.get('messages'), list) or (data.get('thread') or None) != (thread or None):
-        return None
-    data = continuations.decorate(config, dict(data, messages=shell_log.merge(config['id'], data['messages'])))
+def chat_parts(config, data):
+    """The chat rows of a decorated snapshot in parts: one per packed chunk (history.keep_tail), oldest first, then the
+    rows in memory. Returns (ids, rows): ids(at) is cheap, rows(at) unpacks part `at`. Part len(archive) is the rows in memory."""
     archive = data.get('archive') or []
     early, recent = split_archived(data)
     starts, placed = [], [[] for _ in archive]
@@ -4588,6 +4582,20 @@ def older_payload(config, thread, before, limit=OLDER_PAGE, until=None):
         if at == len(archive):
             return recent
         return activity.insert_by_time(injected_prompts.mark(entry, history.unpack(archive[at])), placed[at])
+    return ids, rows
+
+
+def older_payload(config, thread, before, limit=OLDER_PAGE, until=None):
+    """The page of chat rows just before the row with id `before`, in the order chat_payload shows them (B1931).
+    A page has at most `limit` rows and about OLDER_CHARS of text.
+    With `until`, every row back to that id and a few before it. `earlier` counts the rows before the page.
+    None when the chat shows another conversation or no longer has the row: the client then starts over."""
+    data = marked_snapshot(config, screen=False)
+    if not isinstance(data.get('messages'), list) or (data.get('thread') or None) != (thread or None):
+        return None
+    data = continuations.decorate(config, dict(data, messages=shell_log.merge(config['id'], data['messages'])))
+    archive = data.get('archive') or []
+    ids, rows = chat_parts(config, data)
 
     def index(messages, identifier):
         return next((at for at, row in enumerate(messages) if row.get('id') == identifier), None)
@@ -4644,7 +4652,11 @@ def search_payload(config, query, shell_mode=False):
     messages = data.get('messages')
     if not shell and isinstance(messages, list):
         messages = shell_log.merge(config['id'], messages)
-        messages = continuations.decorate(config, dict(data, messages=messages))['messages']
+        data = continuations.decorate(config, dict(data, messages=messages))
+        messages = data['messages']
+        if data.get('archive'):  # rows packed away by history.keep_tail are searched too; a pick opens them through older (B1940)
+            _, rows = chat_parts(config, data)
+            messages = [row for at in range(len(data['archive']) + 1) for row in rows(at)]
     result = dict(find_messages(messages, query), max_limit=MAX_WINDOW)
     if config.get('sleeping'):
         result.update(writable=False, sleeping=sleep_state.public(config))

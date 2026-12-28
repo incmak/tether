@@ -2515,6 +2515,27 @@ class CacheCapTests(unittest.TestCase):
         self.assertLessEqual(rows[at - 1]['time'], '2026-01-01T00:03:20Z')
         self.assertGreater(rows[at + 1]['time'], '2026-01-01T00:03:20Z')
 
+    def test_search_finds_packed_rows_and_a_pick_opens_them(self):
+        config = self.mixed(900)
+        note = {'id': 'shell:1', 'role': 'assistant', 'kind': 'notice', 'text': 'ran zebra 16', 'time': '2026-01-01T00:00:20.5Z'}
+        with patch.object(server.shell_log, 'merge', lambda pane, messages: server.activity.insert_by_time(messages, [note])), \
+             patch.object(server, 'live_status', return_value={'state': 'Idle', 'approval': None}):
+            data, rows, _ = self.walk(config, 200)
+            self.assertGreater(data['dropped'], 100)
+            want = [row['id'] for row in reversed(rows) if '16' in str(row.get('text') or '').lower()]
+            found = server.search_payload(config, '16')
+            self.assertEqual(([match['id'] for match in found['matches']], found['total']), (want[:60], len(want)))
+            found = server.search_payload(config, 'zebra')['matches']
+            self.assertEqual([match['id'] for match in found], ['shell:1'])
+            found = server.search_payload(config, 'reply 16')
+            oldest = found['matches'][-1]
+            self.assertLess(found['total'], 60)
+            self.assertEqual(oldest['id'], next(row['id'] for row in rows if row.get('text') == 'reply 16'))
+            first = server.split_archived(data)[1][0]['id']
+            self.assertLess([row['id'] for row in rows].index(oldest['id']), data['dropped'])  # a packed row
+            page = self.older(config, data.get('thread'), first, until=oldest['id'])
+            self.assertIn(oldest['id'], [row['id'] for row in page['messages']])
+
     def test_codex_history_is_capped_the_same_way(self):
         import json
         path = self.folder / 'rollout.jsonl'

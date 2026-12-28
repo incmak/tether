@@ -46,8 +46,8 @@ OFF = ('Off in the test Tether. To allow it, add the route to ALLOWED in '
 
 ALLOWED = {
     'GET': {
-        # Fixture panes, transcripts, captured screen, reply ratings and tab details.
-        'sessions', 'chat', 'older', 'footer', 'screen', 'feedback', 'tab-brief', 'tmux-sessions',
+        # Fixture panes, transcripts (chat, older pages, search), captured screen, reply ratings and tab details.
+        'sessions', 'chat', 'older', 'search', 'footer', 'screen', 'feedback', 'tab-brief', 'tmux-sessions',
         # Every chat page asks for these. They read the fixture transcript and home.
         # The catalog's `claude -p` probe is refused by the program allowlist; the catalog then lists files only.
         'subagents', 'catalog',
@@ -142,7 +142,7 @@ REFUSED = {
         'activity', 'activity/export', 'attention', 'attention/log', 'audit', 'auto-merge', 'autonomy', 'autonomy/setup',
         'claude-advisor', 'codex-level', 'codex-provider', 'commit-gate', 'groups/context',
         'history', 'history/hidden', 'live', 'projects/advisor-entry', 'projects/advisor-log',
-        'projects/note', 'search', 'side-shells', 'stream', 'subagent', 'subagent-task', 'subagent-tool', 'tool',
+        'projects/note', 'side-shells', 'stream', 'subagent', 'subagent-task', 'subagent-tool', 'tool',
         'task-tree/close-plan', 'urgent-calls',
     },
     # These can close a pane or session.
