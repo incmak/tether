@@ -111,18 +111,20 @@ def update(pane, ident, **fields):
 
 
 def hold_all(pane):
-    """Hold every message of this pane. False when the hold could not be saved: it then holds in memory only, and a
-    server restart before the next save would send the messages after all."""
+    """Hold every message of this pane. False when the hold could not be saved: nothing changed then."""
     with _LOCK:
         data = _load()
         if not any(not e['held'] for e in data.get(pane, ())):
             return True
+        before = [entry['held'] for entry in data[pane]]
         for entry in data[pane]:
             entry['held'] = True
         try:
             _save(data)
             return True
         except OSError:
+            for entry, held in zip(data[pane], before):  # memory says what the file says: a retry saves again
+                entry['held'] = held
             return False
 
 

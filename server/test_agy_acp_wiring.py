@@ -777,12 +777,38 @@ class QueueAdapterTests(unittest.TestCase):
                 agy_acp.unqueue(dict(self.entry, thread=thread), id=ident, pool=self.pool)
         self.assertEqual([e['text'] for e in held_messages.entries('%42')], ['one'])
 
+    def test_an_older_host_message_is_not_taken_back_without_the_live_chat(self):
+        self.host.queue = None
+        agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
+        ident = self.queued()[0]['id']
+        with mock.patch.object(agy_acp, '_require_session', side_effect=agy_acp.HostError('Direct host is not running')), \
+                self.assertRaises(agy_acp.HostError):
+            agy_acp.unqueue(self.entry, id=ident, pool=self.pool)
+        self.assertEqual([e['text'] for e in held_messages.entries('%42')], ['one'])
+
+    def test_an_unreadable_queue_file_sends_nothing_and_holds_the_close(self):
+        self.host.queue = None
+        agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
+        self.host.state, self.host.turn = 'idle', None
+        self.host.last_turn = {'stop_reason': 'end_turn', 'error': None, 'ended_at': 5.0}
+        prompts = sum(r['op'] == 'prompt' for r in self.host.received)
+        held_messages._CACHE.clear()
+        with mock.patch.object(Path, 'read_text', side_effect=OSError('busy')):
+            with self.assertRaises(RuntimeError):
+                agy_acp.send_prompt(self.entry, 'two', pool=self.pool)
+            self.assertEqual(sum(r['op'] == 'prompt' for r in self.host.received), prompts)  # never ahead of 'one'
+            self.assertEqual(agy_acp._with_held(self.entry, {}, {'state': 'Idle'})['closeHold'], 'unsent')
+            self.assertIsNone(agy_acp.finished_at(self.entry, pool=self.pool))
+            self.assertEqual(agy_acp.chat_queue(self.entry, pool=self.pool), [])
+        self.assertEqual([e['text'] for e in self.queued()], ['one'])
+
     def test_stop_does_not_run_when_the_hold_cannot_be_saved(self):
         self.host.queue = None
         agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
-        with mock.patch.object(held_messages, '_save', side_effect=OSError('disk full')), \
-                self.assertRaisesRegex(RuntimeError, 'did not stop'):
-            agy_acp.stop_turn(self.entry, turn='turn-1', pool=self.pool)
+        with mock.patch.object(held_messages, '_save', side_effect=OSError('disk full')):
+            for _ in range(2):  # a retry finds nothing saved either, and refuses again
+                with self.assertRaisesRegex(RuntimeError, 'did not stop'):
+                    agy_acp.stop_turn(self.entry, turn='turn-1', pool=self.pool)
         self.assertNotIn('cancel', [r['op'] for r in self.host.received])
         held_messages._CACHE.clear()  # a server restart: the turn still runs and its message still waits for it
         self.assertEqual(held_messages.waiting_panes(), ['%42'])

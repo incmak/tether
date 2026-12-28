@@ -1274,23 +1274,31 @@ def chat_queue(entry, *, pool=None):
     return [{'id': e['id'], 'text': shell_log.strip_folder_note(e['text']), 'kind': 'queued',
              'time': datetime.fromtimestamp(e['time'], timezone.utc).isoformat().replace('+00:00', 'Z'),
              **({'held': True} if e.get('held') else {}), **({'unsure': True} if e.get('unsure') else {})}
-            for e in queue_entries(snap) + tab_held(entry, snap)]
+            for e in queue_entries(snap) + _shown_held(entry, snap)]
+
+
+def _shown_held(entry, snap):
+    try:
+        return tab_held(entry, snap)
+    except RuntimeError:
+        return []  # unreadable: nothing to show; sends, Stop and closing refuse (tab_held)
 
 
 def tab_held(entry, snap):
     """The messages Tether keeps for this tab's conversation because its host could not queue them (B1944). An entry
-    for another host start is held: it is never sent to a host that did not refuse it."""
+    for another host start is held: it is never sent to a host that did not refuse it. RuntimeError when Tether cannot
+    read them: a caller then must not send, close or report the tab finished."""
     thread = entry.get('thread') or snap.get('session_id')
-    try:
-        kept = held_messages.entries(entry['id'])
-    except RuntimeError:
-        return []  # unreadable: nothing shows, and a new message is refused (held_messages.add)
-    return [dict(e, held=e['held'] or e['instance'] != snap.get('instance')) for e in kept if e['session'] == thread]
+    return [dict(e, held=e['held'] or e['instance'] != snap.get('instance'))
+            for e in held_messages.entries(entry['id']) if e['session'] == thread]
 
 
 def _with_held(entry, snap, status):
     """A tab with a message that Tether keeps is not idle: it sends the message now, or the person decides on it."""
-    held = tab_held(entry, snap)
+    try:
+        held = tab_held(entry, snap)
+    except RuntimeError:  # unknown: a kept message may wait, so the tab does not close by itself
+        return dict(status, closeHold=status.get('closeHold') or 'unsent')
     if not held or status.get('state') != 'Idle':
         return status
     status = dict(status, closeHold=status.get('closeHold') or 'unsent')
@@ -1455,8 +1463,12 @@ def finished_at(entry, *, pool=None):
         return None
     snap = sess.snapshot(fresh=True)
     ended = snap.get('last_turn')
+    try:
+        held = tab_held(entry, snap)
+    except RuntimeError:
+        return None  # a kept message may wait
     if (snap.get('state') != 'idle' or snap.get('turn') or snap.get('pending') or queue_entries(snap)
-            or tab_held(entry, snap) or not isinstance(ended, dict)
+            or held or not isinstance(ended, dict)
             or ended.get('stop_reason') != 'end_turn' or ended.get('error')):
         return None
     at = ended.get('ended_at')
@@ -1577,13 +1589,8 @@ def unqueue(entry, *, id=None, held=False, pool=None, run=None):
     {'text', 'unsure'}. The host, or Tether for a host that cannot queue, gives each message out once."""
     if isinstance(id, str) and id.startswith('tether-'):
         thread = entry.get('thread')
-        try:
-            _sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
-            live = snap.get('session_id')
-        except HostStale:
-            raise
-        except HostError:
-            live = thread  # no host: a kept message is never sent without it, and the tab's chat decides
+        _sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)  # the live chat decides, or nothing
+        live = snap.get('session_id')
         if not live or (thread and live != thread):
             raise HostStale('This tab now shows another chat. Reload it.')
         if (taken := held_messages.take(entry['id'], id, session=live)) is None:
