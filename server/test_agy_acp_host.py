@@ -1318,6 +1318,201 @@ class SignalTest(unittest.TestCase):
         self.assertEqual(host._shutdown, 'pane closed')  # the first reason stays
 
 
+
+def queue_host(test, folder=None):
+    host = make_host()
+    if folder is None:
+        tmp = tempfile.TemporaryDirectory()
+        test.addCleanup(tmp.cleanup)
+        folder = tmp.name
+    host.runtime_dir = Path(folder)
+    return host
+
+
+def later(host, text):
+    """A message sent with the queue flag."""
+    return call(host, host.prompt, {'session': host.session_id, 'text': text, 'queue': True}, host.tether)
+
+
+def take(host, client=None, **request):
+    result = Reply()
+    try:
+        result(host.unqueue({'session': host.session_id, **request}, client or host.tether))
+    except OpError as exc:
+        result(error=exc)
+    return result
+
+
+def prompts(host):
+    return [f['params']['prompt'][0]['text'] for f in frames(host) if f.get('method') == 'session/prompt']
+
+
+def waiting(host):
+    return [(e['text'], e['held']) for e in host.snapshot()['queue']]
+
+
+class QueueTest(unittest.TestCase):
+    """B1930: a message sent while the agent works waits in the host and goes out once, in order."""
+
+    def test_messages_go_out_once_in_order(self):
+        host = queue_host(self)
+        go(host, 'first')
+        texts = [f'message {n}' for n in range(5)]
+        for text in texts:
+            self.assertTrue(later(host, text).result['queued'])
+        self.assertEqual(prompts(host), ['first'])
+        for n in range(5):
+            self.assertEqual(waiting(host), [(t, False) for t in texts[n:]])
+            end_turn(host)
+            self.assertEqual(prompts(host), ['first'] + texts[:n + 1])
+            self.assertEqual(host.state, 'working')
+        end_turn(host)
+        self.assertEqual((host.state, host.queue), ('idle', []))
+        self.assertEqual(prompts(host), ['first'] + texts)
+        self.assertEqual(list(host.runtime_dir.iterdir()), [])
+
+    def test_an_idle_host_sends_at_once(self):
+        host = queue_host(self)
+        self.assertTrue(later(host, 'hi').result['accepted'])
+        self.assertEqual((prompts(host), host.queue), (['hi'], []))
+
+    def test_cancel_takes_one_message(self):
+        host = queue_host(self)
+        go(host, 'first')
+        one, two = later(host, 'one').result['id'], later(host, 'two').result['id']
+        self.assertEqual(take(host, message=one).result['text'], 'one')
+        self.assertEqual(take(host, message=one).code, 'stale')
+        end_turn(host)
+        self.assertEqual(prompts(host), ['first', 'two'])
+        self.assertEqual(take(host, message=two).code, 'stale')
+
+    def test_a_message_that_goes_out_now_cannot_be_cancelled(self):
+        host = queue_host(self)
+        go(host, 'first')
+        one = later(host, 'one').result['id']
+        host.pipe.room = 0
+        end_turn(host)
+        self.assertEqual(take(host, message=one).code, 'busy')
+        host.pipe.room = BIG
+        host._pump()
+        self.assertEqual((prompts(host), host.queue), (['first', 'one'], []))
+
+    def test_stop_holds_what_waits(self):
+        host = queue_host(self)
+        go(host, 'first')
+        later(host, 'one')
+        later(host, 'two')
+        call(host, host.cancel, 'Tether', host.tether, turn_token=token(host))
+        later(host, 'after the stop')
+        end_turn(host, {'stopReason': 'cancelled'})
+        self.assertEqual(prompts(host), ['first', 'after the stop'])
+        self.assertEqual(waiting(host), [('one', True), ('two', True)])
+        self.assertEqual(take(host, held=True).result, {'text': 'one\n\ntwo', 'unsure': False})
+        self.assertEqual(take(host, held=True).result['text'], '')
+
+    def test_ctrl_c_in_the_pane_holds_what_waits(self):
+        host = queue_host(self)
+        go(host, 'first')
+        later(host, 'one')
+        host.cancel('Ctrl-C', agy_acp_host.INTERNAL)
+        end_turn(host, {'stopReason': 'cancelled'})
+        self.assertEqual((prompts(host), waiting(host)), (['first'], [('one', True)]))
+
+    def test_a_message_waits_for_a_turn_that_the_agent_started(self):
+        host = queue_host(self)
+        host._auto = 'auto'
+        host._open_auto_turn()
+        later(host, 'one')
+        host._pump()
+        self.assertEqual(prompts(host), [])
+        host._auto = None
+        host._end_auto_turn(None)
+        host._pump()
+        self.assertEqual(prompts(host), ['one'])
+
+    def test_an_agent_turn_that_starts_first_keeps_the_message(self):
+        host = queue_host(self)
+        go(host, 'first')
+        later(host, 'one')
+        host.pipe.room = 0
+        end_turn(host)
+        host._auto = 'auto'  # the agent starts a turn before the first byte goes out
+        host.pipe.room = BIG
+        host._pump()
+        self.assertEqual((prompts(host), waiting(host)), (['first'], [('one', False)]))
+        host._auto = None
+        host._end_auto_turn(None)
+        host._pump()
+        self.assertEqual(prompts(host), ['first', 'one'])
+
+    def test_a_queued_message_does_not_answer_an_approval(self):
+        host = queue_host(self)
+        go(host, 'first')
+        ask(host)
+        later(host, 'yes')
+        self.assertEqual((prompts(host), len(host.pending)), (['first'], 1))
+
+    def test_other_sessions_and_refused_callers_queue_nothing(self):
+        host = queue_host(self)
+        go(host, 'first')
+        one = later(host, 'one').result['id']
+        self.assertEqual(call(host, host.prompt, {'session': 'other', 'text': 'x', 'queue': True}, host.tether).code, 'stale')
+        self.assertEqual(take(host, session='other', message=one).code, 'stale')
+        host.gate.refuse = 'not Tether'
+        self.assertEqual(later(host, 'two').code, 'refused')
+        self.assertEqual(waiting(host), [('one', False)])
+
+    def test_the_queue_has_a_limit(self):
+        host = queue_host(self)
+        go(host, 'first')
+        for n in range(agy_acp_host.MAX_QUEUE):
+            later(host, str(n))
+        self.assertEqual(later(host, 'more').code, 'full')
+        host.queue = []
+        later(host, 'x' * 90_000), later(host, 'x' * 90_000)
+        self.assertEqual(later(host, 'x' * 90_000).code, 'full')
+
+    def test_a_message_that_cannot_be_saved_is_not_taken(self):
+        host = make_host()  # its runtime folder does not exist
+        go(host, 'first')
+        self.assertEqual((later(host, 'one').code, host.queue), ('failed', []))
+
+    def test_an_idle_close_waits_for_the_queue(self):
+        host = queue_host(self)
+        go(host, 'first')
+        later(host, 'one')
+        host.cancel('Ctrl-C', agy_acp_host.INTERNAL)
+        end_turn(host, {'stopReason': 'cancelled'})
+        with self.assertRaises(OpError) as caught:
+            host.dispatch(host.tether, {'op': 'close', 'session': host.session_id, 'only_idle': True}, None)
+        self.assertIn('queued message', caught.exception.message)
+
+    def test_a_new_host_of_the_session_takes_over_what_was_not_sent(self):
+        old = queue_host(self)
+        go(old, 'first')
+        later(old, 'one')
+        later(old, 'two')
+        old.queue[0]['sending'] = True  # it died while it wrote this one
+        old._save_queue()
+        path = old._queue_path()
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        same = queue_host(self, old.runtime_dir)
+        same._load_queue()
+        self.assertEqual(same.queue, [], 'the old host still runs')
+        data = json.loads(path.read_text())
+        path.write_text(json.dumps({**data, 'start': '1'}))
+        other = queue_host(self, old.runtime_dir)
+        other.session_id = 'other'
+        other._load_queue()
+        self.assertEqual(other.queue, [], 'another conversation')
+        same._load_queue()
+        self.assertEqual([(e['text'], e['held'], e['unsure']) for e in same.queue], [('one', True, True), ('two', True, False)])
+        self.assertEqual(list(old.runtime_dir.iterdir()), [same._queue_path()])
+        same._pump()
+        self.assertEqual(prompts(same), [])
+        self.assertTrue(take(same, held=True).result['unsure'])
+
+
 class HostStateTest(unittest.TestCase):
     def test_prompt_refuses_while_busy_and_frees_on_end(self):
         host = make_host()

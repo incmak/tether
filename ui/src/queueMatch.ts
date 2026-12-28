@@ -1,13 +1,16 @@
 import { uploadImageParts } from './uploadPaths'
 
 export interface QueueEntry {
-  id?: number
+  id?: number | string
   text: string
   time: string | null
   kind?: 'steer' | 'rejected' | 'queued'
   partial?: boolean
   // Codex, partial entries only: the start that a local send must have. It ends at the first clipped token.
   prefix?: string
+  // Direct tabs (B1930): the host will not send a held entry. unsure: a restart hid whether the agent got it.
+  held?: boolean
+  unsure?: boolean
 }
 
 const squash = (text: string) => text.replace(/\s+/g, ' ').trim()

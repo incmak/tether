@@ -14,6 +14,7 @@ This module owns:
 - Socket-only writes (prompt, stop/cancel, approval answer, question answer, model/effort/mode, close).
 """
 from copy import deepcopy
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -570,6 +571,8 @@ class HostSession:
                     if p.get('approval_id') != aid
                     and not (aid is None and type(p.get('request_id')) is type(rid) and p.get('request_id') == rid)
                 ]
+            elif kind == 'queue' and isinstance(event.get('queue'), list):
+                self._snapshot['queue'] = deepcopy(event['queue'])
             elif kind == 'config' and isinstance(event.get('config_options'), list):
                 self._snapshot['config_options'] = deepcopy(event['config_options'])
             elif kind == 'update' and isinstance(event.get('update'), dict):
@@ -1249,6 +1252,28 @@ def _build_elicitation_content(elicitation, answers):
     return content
 
 
+def queue_entries(snap):
+    """The messages that wait in the host (B1930); [] for a host that started before it could queue."""
+    queue = snap.get('queue') if isinstance(snap, dict) else None
+    return [e for e in queue if isinstance(e, dict)] if isinstance(queue, list) else []
+
+
+def _next_queued(snap):
+    return next((e for e in queue_entries(snap) if not e.get('held')), None)
+
+
+def chat_queue(entry, *, pool=None):
+    """The waiting messages of a direct tab, as chat queue entries."""
+    sess = (pool or POOL).connect(entry['id'], expected_instance=entry.get('acp_instance'))
+    snap = sess.snapshot() if sess is not None and not sess.closed else {}
+    if not snap or entry.get('thread') and snap.get('session_id') != entry['thread']:
+        return []
+    return [{'id': e['id'], 'text': e['text'],
+             'time': datetime.fromtimestamp(e['time'], timezone.utc).isoformat().replace('+00:00', 'Z'),
+             **({'held': True} if e.get('held') else {}), **({'unsure': True} if e.get('unsure') else {})}
+            for e in queue_entries(snap)]
+
+
 def build_status(snap):
     """Convert a host snapshot into Tether's live_status dict (state, approval, attention, acp)."""
     if not isinstance(snap, dict):
@@ -1370,7 +1395,7 @@ def build_status(snap):
         }
         return {'state': 'Approval', 'approval': approval_card, 'acp': acp_meta}
 
-    if state == 'working' or turn is not None:
+    if state == 'working' or turn is not None or _next_queued(snap):  # the host sends the queued message now
         out = {'state': 'Working', 'approval': None, 'acp': acp_meta}
         if snap.get('_working_text'):
             out['working'] = snap['_working_text']
@@ -1379,7 +1404,7 @@ def build_status(snap):
         tasks = snap.get('tasks') if isinstance(snap.get('tasks'), list) else []
         # Background work ends with the process, so a close, restart or switch asks first (helper_close reads both).
         hold = ({'closeHold': 'background', 'tasks': [f"{len(tasks)} background task{'s' if len(tasks) > 1 else ''}"]}
-                if tasks else {})
+                if tasks else {'closeHold': 'unsent'} if queue_entries(snap) else {})
         return {'state': 'Idle', 'approval': None, 'acp': acp_meta, **hold}
     return {'state': 'Unavailable', 'approval': None, 'acp': acp_meta}
 
@@ -1406,7 +1431,8 @@ def finished_at(entry, *, pool=None):
         return None
     snap = sess.snapshot(fresh=True)
     ended = snap.get('last_turn')
-    if (snap.get('state') != 'idle' or snap.get('turn') or snap.get('pending') or not isinstance(ended, dict)
+    if (snap.get('state') != 'idle' or snap.get('turn') or snap.get('pending') or queue_entries(snap)
+            or not isinstance(ended, dict)
             or ended.get('stop_reason') != 'end_turn' or ended.get('error')):
         return None
     at = ended.get('ended_at')
@@ -1480,7 +1506,7 @@ def send_prompt(entry, message, *, proof=None, idle_only=False, pool=None, run=N
     if entry.get('agent') == 'codex' and command == '/plan':  # the adapter's own /plan toggles, and takes no text
         if idle_only:
             _, snap = _require_session(entry, pool=pool, fresh=True, run=run)
-            if snap.get('state') != 'idle' or snap.get('turn') is not None:
+            if snap.get('state') != 'idle' or snap.get('turn') is not None or _next_queued(snap):
                 raise RuntimeError(f'{agent_name(entry)} is working. Wait for the turn to end.')
         set_mode(entry, 'plan', pool=pool, run=run)
         message = message.strip()[len(command):].strip()
@@ -1489,9 +1515,11 @@ def send_prompt(entry, message, *, proof=None, idle_only=False, pool=None, run=N
                 proof['delivered'] = True
             return 'submitted'
     sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
-    if idle_only and (snap.get('state') != 'idle' or snap.get('turn') is not None):
+    if idle_only and (snap.get('state') != 'idle' or snap.get('turn') is not None or _next_queued(snap)):
         raise RuntimeError(f'{agent_name(entry)} is working. Wait for the turn to end.')
-    reply = sess.call('prompt', timeout=15.0, session=snap['session_id'], text=message)
+    can_queue = 'queue' in snap
+    reply = sess.call('prompt', timeout=15.0, session=snap['session_id'], text=message,
+                      **({'queue': True} if can_queue and not idle_only else {}))
     if reply is None or reply.get('code') == 'outcome_unknown':  # None: a reply raced the deadline
         raise PromptUncertain((reply or {}).get('error') or f'{agent_name(entry)} did not confirm the prompt in time.')
     if not isinstance(reply, dict) or reply.get('ok') is not True:
@@ -1499,10 +1527,37 @@ def send_prompt(entry, message, *, proof=None, idle_only=False, pool=None, run=N
         msg = (reply.get('error') if isinstance(reply, dict) else None) or f'Could not send prompt to {agent_name(entry)}.'
         if code == 'stale':
             raise HostStale(msg)
+        if code == 'busy' and not can_queue:
+            msg += ' This tab started before direct tabs could queue messages: restart it when it is idle.'
         raise RuntimeError(msg)
     if proof is not None:
         proof['delivered'] = True
-    return 'submitted'
+    return 'queued' if (reply.get('result') or {}).get('queued') else 'submitted'
+
+
+def unqueue(entry, *, id=None, held=False, pool=None, run=None):
+    """Take back one waiting message by id, or every message that will not be sent (``held``). Returns
+    {'text', 'unsure'}. The host gives each message out once."""
+    sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
+    if 'queue' not in snap:
+        return {'text': '', 'unsure': False}
+    reply = sess.call('unqueue', timeout=15.0, session=snap['session_id'], **({'held': True} if held else {'message': id}))
+    if not isinstance(reply, dict) or reply.get('ok') is not True:
+        msg = (reply.get('error') if isinstance(reply, dict) else None) or 'Could not take the message back.'
+        raise (HostStale if (reply or {}).get('code') == 'stale' else RuntimeError)(msg)
+    return reply['result']
+
+
+def take_unsent(entry, **options):
+    """After a Stop: the queued messages it held, for the message box. They stay in the tab as "Not sent" when the host
+    does not give them now, or when one may already have reached the agent."""
+    try:
+        _sess, snap = _require_session(entry, fresh=True, **options)
+        if not queue_entries(snap) or any(e.get('unsure') for e in queue_entries(snap)):
+            return {}
+        return {'restored': unqueue(entry, held=True, **options)['text']}
+    except (HostError, RuntimeError):
+        return {}
 
 
 def stop_turn(entry, *, turn=None, pool=None, run=None):

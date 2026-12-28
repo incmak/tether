@@ -1114,24 +1114,29 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const notSent = queued.filter(item => item.failed && !item.resend).length
   const uncertain = queued.filter(item => item.deliveryUnknown !== undefined).length
   const checking = queued.filter(item => item.checkUntil !== undefined || item.resend).length
-  const waiting = queued.length - notSent - uncertain - checking
   // Match the server preview to local bubbles. Show the remaining entries in screen order.
   const localWaiting = queued.filter(isWaiting)
-  const { foreign: otherQueued, matches: localMatches } = matchQueued(data?.queued ?? [], localWaiting)
+  const { foreign, matches: localMatches } = matchQueued(data?.queued ?? [], localWaiting)
   const queueMatches = new Map(localWaiting.map((item, index) => [item.id, localMatches[index]]))
-  const waitingAll = waiting + otherQueued.length
+  // A direct tab's host holds the queue and gives each entry back by its id (B1930). Show its entries, and only the local
+  // bubbles that are not among them.
+  const direct = activePane.agent_channel === 'acp' || data?.agent_channel === 'acp'
+  const otherQueued = direct ? data?.queued ?? [] : foreign
+  const bubbles = direct ? queued.filter(item => !queueMatches.get(item.id)) : queued
+  const held = otherQueued.filter(entry => entry.held).length
+  const waitingAll = bubbles.length - notSent - uncertain - checking + otherQueued.length - held
   // Codex steers are not queued: they send at the next tool call or when the turn ends (B638).
   const hasSteers = (data?.queued ?? []).some(entry => entry.kind === 'steer' || entry.kind === 'rejected')
   // Claude's "edit queued" pulls back its whole queue. With more than one entry, the cancel button says so, without a
   // count: the server shows at most 50 entries.
-  const cancelLabel = activePane.agent !== 'claude' ? 'Hide this queued message' : waitingAll > 1 ? 'Cancel all queued messages' : 'Cancel this queued message'
+  const cancelLabel = activePane.agent !== 'claude' || direct ? 'Hide this queued message' : waitingAll > 1 ? 'Cancel all queued messages' : 'Cancel this queued message'
   // Codex pulls back only its last queued entry (B637): the edit key pops the last queued message, never a steer.
-  const codexQueue = activePane.agent === 'codex' ? (data?.queued ?? []).filter(entry => !entry.kind || entry.kind === 'queued') : []
+  const codexQueue = activePane.agent === 'codex' && !direct ? (data?.queued ?? []).filter(entry => !entry.kind || entry.kind === 'queued') : []
   const codexLast = codexQueue[codexQueue.length - 1]
   // A prompt this box sent can be last in the Codex queue. Its own bubble then offers the pull-back.
   const codexLastLocal = codexLast && !otherQueued.includes(codexLast) ? localWaiting.find(item => queueMatches.get(item.id) === codexLast) : undefined
   const queueLabel = [waitingAll ? `${waitingAll} ${hasSteers ? 'waiting' : 'queued'}` : '',
-    checking ? checking === 1 ? 'Checking delivery…' : `Checking ${checking} deliveries…` : '', notSent ? `${notSent} not sent` : '',
+    checking ? checking === 1 ? 'Checking delivery…' : `Checking ${checking} deliveries…` : '', notSent + held ? `${notSent + held} not sent` : '',
     uncertain ? `${uncertain} ${uncertain === 1 ? 'delivery' : 'deliveries'} unknown` : ''].filter(Boolean).join(' · ')
   const setPending = useCallback((update: (list: Pending[]) => Pending[]) => setPendingState(list => { const next = update(list); pendingByPane.set(pane.id, next); savePending(); return next }), [pane.id])
   const dataReceivedAt = useRef(0)
@@ -1190,7 +1195,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
           // A command missing from a fresh copy of Claude's queue ran or left the queue, so it is not waiting (B1600).
           // Codex also runs some at once (/rename) but refuses others on its screen (/compact), so point to the terminal (B1601).
           // Its queue is null when Tether could not read the screen. That proves nothing, so the bubble stays.
-          if (!['claude', 'codex'].includes(data.agent ?? '') || !Array.isArray(data.queued) || matchQueued(data.queued, [item]).matches[0]) return [item]
+          // A direct Codex tab has no terminal to point to, so the bubble stays.
+          if (!['claude', 'codex'].includes(data.agent ?? '') || data.agent === 'codex' && data.agent_channel === 'acp' || !Array.isArray(data.queued) || matchQueued(data.queued, [item]).matches[0]) return [item]
           if (fresh) return data.agent === 'codex' ? [{ ...item, terminal: { lastId: lastId(), unconfirmed: true } }] : []
         }
         // Only a confirmed Idle pane says the command ran with no output. Other states (Unknown, Unavailable, Approval) leave quietly, as before.
@@ -1423,7 +1429,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // id null: an entry another sender queued. Claude returns the whole queue, so it lands in the message box the same way.
   async function unqueue(id: number | null) {
     const codex = activePane.agent === 'codex' && (id === null || id === codexLastLocal?.id)
-    if (activePane.agent !== 'claude' && !codex) { setPending(list => list.filter(other => other.id !== id)); return }
+    if (direct || activePane.agent !== 'claude' && !codex) { setPending(list => list.filter(other => other.id !== id)); return }
     // Codex: the server refuses unless this is still the last entry of a queue this long.
     if (!data) return
     const body = !codex ? { session: pane.id, thread: draftThread, holdEpoch: data.holdEpoch }
@@ -1441,6 +1447,20 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       setToast(prefixedErrorText(error, 'Not cancelled: '))
     }
   }
+  // Direct tabs: the host gives back exactly this entry, or refuses when the agent already has it.
+  async function takeBack(entry: QueueEntry) {
+    if (!data) return
+    const own = localWaiting.find(item => queueMatches.get(item.id) === entry)
+    try {
+      const { text } = await api<{ text: string }>('unqueue', { session: pane.id, thread: draftThread, holdEpoch: data.holdEpoch, id: entry.id })
+      if (own) setPending(list => list.filter(other => other.id !== own.id))
+      if (text) setDraft(current => current ? `${current}\n${text}` : text)
+      if (shownDraft.current === draftMount) setToast(entry.held ? 'The message is back in your message box.' : 'Cancelled. The queued text is back in your message box.')
+    } catch (error) {
+      if (shownDraft.current === draftMount) setToast(prefixedErrorText(error, 'Not cancelled: '))
+    }
+    void refresh()
+  }
   // Stop before Claude replies: Claude drops the turn and puts the message (and any queued ones) back in its input box.
   // The server moves the draft here if it can verify the text.
   async function stop() {
@@ -1457,7 +1477,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         const text = expandPlaceholders(restored, [...sentPrompts, ...pending.map(item => item.text)])
         clearRecoveredQueue()
         setDraft(current => current ? `${text}\n\n${current}` : text)
-        if (shownDraft.current === draftMount) setToast('Stopped. Your message is back in the box.')
+        if (shownDraft.current === draftMount) setToast(direct ? 'Stopped. The queued text is back in your message box.' : 'Stopped. Your message is back in the box.')
       }
       if (kept) {
         clearRecoveredQueue()  // Claude took the stopped and queued text back into its own input box
@@ -2134,7 +2154,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       { id: 'action', label: bridge?.kind === 'plan' || !bridge && data?.plan ? 'Review plan' : bridge?.kind === 'ask' ? `${agentNames[activePane.agent]} asks` : bridge?.kind === 'permission' || data?.approval ? `${agentNames[activePane.agent]} needs permission` : data?.attention?.reason === 'permissions' ? 'Permissions' : data?.attention?.reason === 'side' ? 'Side question' : data?.attention?.reason === 'dialog' ? data.attention.dialog?.title ?? 'Dialog' : data?.attention?.reason === 'command-center' ? data.attention.center?.state === 'locked' ? 'Conversation open elsewhere' : data.attention.unread?.kind === 'blocked' ? 'Codex is blocked here' : 'Agent command center' : data?.attention?.reason === 'panel' || data?.attention?.reason === 'info' ? (data.attention.title ? `${agentNames[activePane.agent]} · ${data.attention.title}` : `${agentNames[activePane.agent]} panel open`) : `${agentNames[activePane.agent]} needs attention`, active: !!(data?.approval || dockAttention || data?.plan), content: <>{data && (data.approval != null || dockAttention || data.plan) && <ChoiceDock key={bridge ? 'bridge' : approvalKey ?? (typeof data.attention?.menu_verified === 'string' ? data.attention.menu_verified : undefined) ?? data.attention?.id ?? 'choice'} approval={data.approval as Approval | null} attention={dockAttention ?? null} plan={data.plan} agent={agentNames[activePane.agent]} disabled={!writable || acting} onChoose={choose} onClearAnswer={clearOwnAnswer} onKey={sendKey} screenKeys={screenKeys} onPermissionsTab={tab => sendKey('Right', { screenPrompt: dockAttention?.screenPrompt, permissionsTab: tab })} onOpenTerminal={openTerminal} permissionsTab={permissionsTab} onAction={action => promptAction(data.attention!, action)} onDialog={action => dialogAction(data.attention!, action)} onPick={pickRow} onAsk={askAnswer} onType={(text, loginUrl) => write('type', { session: activePane.id, thread: data?.thread ?? null, holdEpoch: data?.holdEpoch, screenPrompt: screenCard?.screenPrompt, text, enter: true, ...loginUrl ? { login_url: loginUrl } : {} })} />}</> },
       { id: 'heads', label: '✦ Heads up', active: !!headsUp, content: <>{headsUp && <HeadsUp card={headsUp} disabled={!writable || acting} onKey={key => headsUpKey(key, headsUp.screenPrompt, footer.holdEpoch)} onChat={note => { setDraft(note); requestAnimationFrame(() => { const box = panelRef.current?.querySelector<HTMLTextAreaElement>('.composer textarea'); box?.focus(); box?.setSelectionRange(box.value.length, box.value.length) }) }} />}</> },
       { id: 'agents', label: `${background.length} agents running`, active: background.length > 0, content: <>{background.length > 0 && <div className="agents-strip"><ul>{background.map((agent, index) => <li key={index}><strong>{agent.name}</strong><span>{agent.task}</span><small>{agent.detail}</small></li>)}</ul></div>}</> },
-      { id: 'queue', label: queueLabel, active: queued.length + otherQueued.length > 0, content: <>{queued.map(item => {
+      { id: 'queue', label: queueLabel, active: bubbles.length + otherQueued.length > 0, content: <>{bubbles.map(item => {
         if (item.resend) return <div key={item.id} className="user-message pending-message"><SentContent {...sentContent(item.text, activePane.id)} /><small><Clock3 size={12} /><span role="status">Sending again…</span></small></div>
         if (item.failed || item.deliveryUnknown !== undefined) return <div key={item.id} className="user-message pending-message failed-message"><span>{item.text}</span><small role="alert">{item.deliveryUnknown !== undefined ? <span className="failed-reason">Delivery unknown. Check the terminal.</span> : item.offline ? <><WifiOff size={12} />Not sent</> : <span className="failed-reason">Not sent: {item.failed}</span>}
           {item.reviewDraft ? <button type="button" disabled={!data || changedThread(item, data)} className="failed-action" onClick={openTerminal}><SquareTerminal size={13} />Review in terminal</button>
@@ -2144,10 +2164,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         if (item.checkUntil !== undefined) return <div key={item.id} className="user-message pending-message"><SentContent {...sentContent(item.text, activePane.id)} /><small><Clock3 size={12} /><span role="status">Checking delivery…</span></small></div>
         const match = queueMatches.get(item.id)
         const label = state === 'Working' && match ? queuedEntryLabel(match.kind)
-          : /^\/btw\s/.test(item.text.trim()) ? 'Asking…' : state === 'Working' ? queuedEntryLabel() : 'Sending…'
+          : /^\/btw\s/.test(item.text.trim()) ? 'Asking…' : state === 'Working' && !direct ? queuedEntryLabel() : 'Sending…'
         return <div key={item.id} className="user-message pending-message"><SentContent {...sentContent(item.text, activePane.id)} /><small><Clock3 size={12} />{label}<button type="button" aria-label={item === codexLastLocal ? 'Cancel this queued message' : cancelLabel} title={item === codexLastLocal ? 'Cancel this queued message' : cancelLabel} onClick={() => void unqueue(item.id)}><X size={12} /></button></small></div>
       })}
-        {otherQueued.map((entry, index) => <div key={`queued-${entry.id ?? index}`} className="user-message pending-message"><SentContent {...sentContent(entry.text, activePane.id)} /><small><Clock3 size={12} />{queuedEntryLabel(entry.kind)}{(activePane.agent === 'claude' || entry === codexLast) && <button type="button" aria-label={entry === codexLast ? 'Cancel this queued message' : cancelLabel} title={entry === codexLast ? 'Cancel this queued message' : cancelLabel} onClick={() => void unqueue(null)}><X size={12} /></button>}</small></div>)}</> },
+        {otherQueued.map((entry, index) => entry.held ? <div key={`queued-${entry.id ?? index}`} className="user-message pending-message failed-message"><span>{entry.text}</span><small role="alert">{entry.unsure ? <span className="failed-reason">The tab restarted during this send. Check the chat before you send it again.</span> : 'Not sent'}
+          <button type="button" className="failed-action" disabled={!writable} onClick={() => void takeBack(entry)}><Pencil size={13} />Edit</button></small></div> : <div key={`queued-${entry.id ?? index}`} className="user-message pending-message"><SentContent {...sentContent(entry.text, activePane.id)} /><small><Clock3 size={12} />{queuedEntryLabel(entry.kind)}{(direct || activePane.agent === 'claude' || entry === codexLast) && <button type="button" aria-label={direct || entry === codexLast ? 'Cancel this queued message' : cancelLabel} title={direct || entry === codexLast ? 'Cancel this queued message' : cancelLabel} onClick={() => void (direct ? takeBack(entry) : unqueue(null))}><X size={12} /></button>}</small></div>)}</> },
       { id: 'input-draft', label: `Not sent · ${agentNames[activePane.agent]} input`, active: !!inputDraft, content: <>{inputDraft && <InputDraftCard draft={inputDraft} agent={agentNames[activePane.agent]} disabled={!writable || acting || state === 'Working'} onSend={() => void inputDraftAction('send')} onClear={() => void inputDraftAction('clear')} onOpenTerminal={openTerminal} />}</> },
       { id: 'terminal-run', label: notes.length === 1 ? `${commandOf(notes[0].text)} ${noteVerb(notes)} the terminal` : `${notes.length} commands ${noteVerb(notes)} the terminal`, active: notes.length > 0, content: notes.map(item => {
         const command = commandOf(item.text)

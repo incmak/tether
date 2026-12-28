@@ -147,6 +147,8 @@ def _require_idle(entry, run, action):
         raise Refused(409, f'Stop its background tasks first: a {action} ends them.')
     if hold == 'unreadable':
         raise Refused(409, 'Tether could not confirm that the tab is idle. Try again.')
+    if hold == 'unsent':
+        raise Refused(409, 'A message in this tab was not sent. Take it back first.')
     if status.get('crons'):
         raise Refused(409, f'This tab has scheduled jobs. A {action} ends them.')
     try:

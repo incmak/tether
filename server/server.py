@@ -1755,7 +1755,7 @@ def watch_auto_resume():
 
 # These press keys on Claude's screen. A direct Claude tab has no such screen, so they are refused there.
 CLAUDE_SCREEN_WRITES = frozenset(f'/mobile/api/{name}' for name in (
-    'dialog', 'pick', 'type', 'unqueue', 'clear-draft'))
+    'dialog', 'pick', 'type', 'clear-draft'))
 # Writes that add, remove or rename tmux panes or sessions. After one succeeds, the next list must come from tmux,
 # so a page that refreshes right away sees the new pane (or no longer sees the closed one).
 TMUX_WRITES = {sleep_tabs.PATH, coordinator.PATH, quick_tab.START_PATH, quick_tab.MOVE_PATH, '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue', '/mobile/api/review-link', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/tab-channel', '/mobile/api/shell', '/mobile/api/session',
@@ -4454,7 +4454,9 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
             data = dict(data, busy=False)  # the status already read agy's report and dropped a stale one (B1621)
         else:
             state['state'] = 'Working'
-    if config['agent'] == 'claude':
+    if not asleep and agy_acp.is_acp(config):
+        data = dict(data, queued=agy_acp.chat_queue(config))  # the host holds the queue, not the agent (B1930)
+    elif config['agent'] == 'claude':
         transcript = config.get('transcript')
         queued = data.get('queued', ())
         if state['state'] not in QUEUE_STATES:
@@ -7203,6 +7205,8 @@ class Handler(BaseHTTPRequestHandler):
                             self.respond(409, {'error': agy_acp.screen_write_refused(config)})
                             return
                         agy_acp.stop_turn(config, turn=body.get('turn'))
+                        self.respond(200, {'accepted': True, **agy_acp.take_unsent(config)})
+                        return
                     elif config['agent'] == 'claude':
                         screen_prompt = body.get('screenPrompt')
                         if body.get('card') is True:
@@ -7233,6 +7237,8 @@ class Handler(BaseHTTPRequestHandler):
                         from terminal_input import stop_antigravity
                         if config.get('agent_channel') == agy_acp.CHANNEL:
                             stop_antigravity(config, turn=body.get('turn'))
+                            self.respond(200, {'accepted': True, **agy_acp.take_unsent(config)})
+                            return
                         else:
                             stop_antigravity(config)
                     elif config.get('agent_channel') == agy_acp.CHANNEL:
@@ -7368,7 +7374,12 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     with SEND_LOCK, screen_write(config, body):
                         pane_transition.check(config['id'])
-                        if config['agent'] == 'codex':
+                        if agy_acp.is_acp(config):
+                            if not isinstance(body.get('id'), str):
+                                self.respond(409, {'error': 'Reload this page before you cancel a queued message.'})
+                                return
+                            text = agy_acp.unqueue(config, id=body['id'])['text']
+                        elif config['agent'] == 'codex':
                             text = codex_queue.pull_back(config, body.get('expect'), body.get('count'), started=started)
                         else:
                             text = unqueue(config)

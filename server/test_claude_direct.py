@@ -335,6 +335,22 @@ class RouteTests(unittest.TestCase):
             stop.assert_called_once_with(self.config, turn='t1')
         self.assertFalse([call for call in run.call_args_list if 'send-keys' in call.args[0]])
 
+    def test_queued_messages_come_back_by_id_and_on_stop(self):
+        body = {'session': '%7', 'thread': THREAD}
+        for agent in ('claude', 'codex', 'antigravity'):
+            self.config['agent'] = agent
+            with self.subTest(agent=agent), patch.object(server, 'current_sessions', return_value=[self.config]), \
+                    patch.object(server, 'settings', return_value=self.config), \
+                    patch.object(server.pane_transition, 'check'), patch.object(agy_acp, 'stop_turn'), \
+                    patch.object(agy_acp, 'take_unsent', return_value={'restored': 'later'}), \
+                    patch.object(agy_acp, 'unqueue', return_value={'text': 'later', 'unsure': False}) as unqueue:
+                self.assertEqual(self.post('/mobile/api/unqueue', dict(body, id='q1')), (200, {'text': 'later'}))
+                unqueue.assert_called_once_with(self.config, id='q1')
+                self.assertEqual(self.post('/mobile/api/unqueue', body)[0], 409)  # a page from before the queue
+                unqueue.side_effect = agy_acp.HostStale('This message is no longer in the queue.')
+                self.assertEqual(self.post('/mobile/api/unqueue', dict(body, id='q1'))[0], 409)
+                self.assertEqual(self.post('/mobile/api/key', dict(body, key='Escape', stop=True, turn='t1')),
+                                 (200, {'accepted': True, 'restored': 'later'}))
 
     def test_stop_on_a_background_task_reaches_the_host(self):
         body = {'session': '%7', 'thread': THREAD, 'id': 'b1'}
