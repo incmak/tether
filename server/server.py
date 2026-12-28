@@ -4603,7 +4603,8 @@ def change_signature(config):
             snap = sess.snapshot()
             acp_sig = (snap.get('instance'), snap.get('state'), snap.get('seq'),
                        tuple(p.get('approval_id') for p in snap.get('pending', [])),
-                       tuple((e.get('id'), e.get('held'), e.get('unsure')) for e in agy_acp.queue_entries(snap)))
+                       tuple((e.get('id'), e.get('held'), e.get('unsure')) for e in agy_acp.queue_entries(snap)),
+                       tuple(snap.get('taken') or ()))  # B1942: a message queued and taken back between two checks
     return (*parts, injected_prompts.revision(config), epoch, asleep, acp_sig)
 
 
@@ -7545,6 +7546,7 @@ class Handler(BaseHTTPRequestHandler):
                     # A header proves nothing: Mak-only side effects also need the socket proof. Without it the message still goes.
                     if self.path == '/mobile/api/message' and not shell_mode and is_mak and _mak_reply(self.headers, message, config['agent']):
                         resume['on_sent'] = partial(_restart_saved_review, config, self.headers)
+                    agy_acp.take_sent_queue_id()  # B1942: drop an id a failed earlier send left on this thread
                     try:
                         with nullcontext() if is_mak else _agent_delivery(config):
                             delivery = send_text(config, message, user=is_mak, **resume)
@@ -7572,6 +7574,9 @@ class Handler(BaseHTTPRequestHandler):
                             op_settled = True
                         raise
                     payload = {'accepted': True, 'delivery': delivery}
+                    queue_id = agy_acp.take_sent_queue_id()
+                    if queue_id is not None:  # B1942: the page binds its bubble to this host entry
+                        payload['queue_id'] = queue_id
                     if op_id is not None:
                         payload['op_id'] = op_id
                     if op_claimed:  # before any other step: a later failure must not release a delivered send

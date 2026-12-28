@@ -718,6 +718,17 @@ class QueueAdapterTests(unittest.TestCase):
             agy_acp.unqueue(self.entry, id='q0', pool=self.pool)
         self.assertEqual([e['text'] for e in self.queued()], ['two'])
 
+    def test_a_queued_send_names_its_host_id_once(self):
+        agy_acp.take_sent_queue_id()
+        agy_acp.send_prompt(self.entry, 'ok', pool=self.pool)
+        agy_acp.send_prompt(self.entry, 'ok', pool=self.pool)  # equal text: its own id, not the first entry's
+        self.assertEqual(agy_acp.take_sent_queue_id(), 'q1')
+        self.assertIsNone(agy_acp.take_sent_queue_id())
+        self.host.state, self.host.turn = 'idle', None
+        self.host.queue = []
+        agy_acp.send_prompt(self.entry, 'now', pool=self.pool)  # sent at once: no queue id
+        self.assertIsNone(agy_acp.take_sent_queue_id())
+
     def test_the_chat_names_the_messages_taken_back(self):
         agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
         agy_acp.unqueue(self.entry, id='q0', pool=self.pool)
@@ -787,6 +798,14 @@ class QueueAdapterTests(unittest.TestCase):
                 seen.append(server.change_signature(self.entry))
             self.assertEqual(server.change_signature(self.entry), seen[-1])
         self.assertEqual(len(set(seen)), 4)
+
+    def test_an_open_stream_sees_a_message_queued_and_taken_back_between_two_checks(self):
+        session = self.pool.connect('%42', expected_instance=self.host.instance)
+        with mock.patch.object(agy_acp, 'POOL', self.pool):
+            session._on_event({'type': 'queue', 'queue': [], 'taken': []})
+            before = server.change_signature(self.entry)
+            session._on_event({'type': 'queue', 'queue': [], 'taken': ['q0']})
+            self.assertNotEqual(server.change_signature(self.entry), before)
 
     def test_a_tab_with_messages_is_not_finished(self):
         self.host.state, self.host.turn = 'idle', None
@@ -1138,6 +1157,22 @@ class ServerHttpRouteTests(unittest.TestCase):
                 else:
                     self.assertNotIn('code', first[1])
                     self.assertNotIn('replayed', again[1])
+
+    def test_a_queued_message_returns_its_host_id_to_the_page(self):
+        """B1942: the page binds its bubble to this id at once, so a Cancel elsewhere before its next read still clears it."""
+        self.host.state, self.host.queue = 'working', []
+        body = {'session': '%42', 'thread': self.host.session_id, 'message': 'ok'}
+        patcher = mock.patch.object(server, 'task_user_delivery')  # it reads the tmux pane
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with contextlib.redirect_stderr(io.StringIO()):
+            status, payload = self._post('/mobile/api/message', body)
+        self.assertEqual((status, payload.get('delivery'), payload.get('queue_id')), (200, 'queued', 'q0'), payload)
+        self.host.state, self.host.queue = 'idle', []
+        with contextlib.redirect_stderr(io.StringIO()):
+            status, payload = self._post('/mobile/api/message', dict(body, message='now'))
+        self.assertEqual(status, 200, payload)
+        self.assertNotIn('queue_id', payload)
 
     def test_acp_ask_answer_route_and_key_refusal(self):
         self.host.pending = [{

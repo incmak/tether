@@ -1208,18 +1208,13 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         return [item]
       })
     } else left = pending.filter(item => !item.terminal || keepPending(item))
-    // B1942: a direct tab's bubble keeps the id of the host entry it matched. When another device takes that entry back
-    // unsent, the host names its id and the bubble goes. A sent entry is never named: its bubble waits for the transcript.
-    if (direct && data && (!data.session || data.session === pane.id)) {
-      const taken = new Set(data.queue_taken ?? [])
-      const waiting = left.filter(isWaiting)
-      const found = matchQueuedById(data.queued ?? [], waiting).matches
-      left = left.flatMap(item => {
-        if (!isWaiting(item)) return [item]
-        if (item.queueId !== undefined) return taken.has(item.queueId) ? [] : [item]
-        const id = found[waiting.indexOf(item)]?.id
-        return [typeof id === 'string' ? { ...item, queueId: id } : item]
-      })
+    // B1942: a direct tab's bubble keeps the host's id for its queued message, from the send's own reply. When another
+    // device takes that message back unsent, the host names the id and the bubble goes. The id is a uuid, so a cached
+    // read or another conversation cannot name it by mistake. A sent message is never named: its bubble waits for the
+    // transcript. A bubble with no id (an old host, a lost reply) waits as before.
+    if (direct && data && (!data.session || data.session === pane.id) && data.queue_taken?.length) {
+      const taken = new Set(data.queue_taken)
+      left = left.filter(item => !isWaiting(item) || item.queueId === undefined || !taken.has(item.queueId))
     }
     const unchanged = left.length === pending.length && left.every((item, index) => item === pending[index])
     setPending(list => list !== pending || unchanged ? list : left)
@@ -1574,7 +1569,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       : deliveryBaseline(fresh, { text, key }, serverNow() - 2000, pending.filter(item => item !== bangItem && item.id !== retryOf?.id))
     const sendId = retryOf?.resend ? retryOf.sendId! : newSendId()  // B1743: the server types one id only once
     const postedAt = serverNow() - 2000 // the server clock is known to about a second
-    const accepted = await write('message', { session: pane.id, thread, message: text, send: sendId, ...(activePane.agent === 'shell' ? { mode: 'shell' } : {}) })
+    let queueId: string | undefined  // B1942: the host's id for this message, when a direct tab queued it
+    const accepted = await write('message', { session: pane.id, thread, message: text, send: sendId, ...(activePane.agent === 'shell' ? { mode: 'shell' } : {}) }, value => {
+      const id = (value as { queue_id?: unknown } | null)?.queue_id
+      if (typeof id === 'string') queueId = id
+    })
     const failure = lastFailure.current
     const deliveryUnknown = activePane.agent === 'antigravity' && failure instanceof ApiError ? failure.deliveryUnknown : undefined
     // Keep a message that failed on the server as a "Not sent" bubble with Retry, and clear the box.
@@ -1594,7 +1593,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         sentAt: noReply ? baseline.sentAt : retryOf?.sentAt,
         // eslint-disable-next-line react-hooks/purity -- as above
         checkUntil: noReply ? Date.now() + DELIVERY_CHECK : undefined, unconfirmed, sendId: noReply ? sendId : undefined, postedAt: noReply ? postedAt : undefined,
-        resend: false, resent: retryOf?.resend || retryOf?.resent,
+        resend: false, resent: retryOf?.resend || retryOf?.resent, queueId,
         failed: lost && !noReply ? errorText(failure) : undefined, offline: false }
       setPending(list => {
         const queued = list.filter(other => !other.terminal)

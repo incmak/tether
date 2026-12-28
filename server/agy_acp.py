@@ -1501,6 +1501,16 @@ def verify(entry, *, pool=None, run=None):
     _require_session(entry, pool=pool, fresh=False, run=run)
 
 
+# B1942: the host's id for the message the last send_prompt on this thread queued, for the sender's page.
+_SENT = threading.local()
+
+
+def take_sent_queue_id():
+    """The host id of the message this thread's last send_prompt queued, once; None if it was not queued."""
+    queue_id, _SENT.queue_id = getattr(_SENT, 'queue_id', None), None
+    return queue_id
+
+
 def send_prompt(entry, message, *, proof=None, idle_only=False, pool=None, run=None):
     if not isinstance(message, str) or not message.strip():
         raise ValueError('Message cannot be empty.')
@@ -1539,7 +1549,10 @@ def send_prompt(entry, message, *, proof=None, idle_only=False, pool=None, run=N
         raise RuntimeError(msg)
     if proof is not None:
         proof['delivered'] = True
-    return 'queued' if (reply.get('result') or {}).get('queued') else 'submitted'
+    result = reply.get('result') or {}
+    if result.get('queued') and isinstance(result.get('id'), str):
+        _SENT.queue_id = result['id']
+    return 'queued' if result.get('queued') else 'submitted'
 
 
 def unqueue(entry, *, id=None, held=False, pool=None, run=None):
