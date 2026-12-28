@@ -2,6 +2,15 @@
 
 Tether is a browser chat UI for Claude Code, Codex, and Antigravity in tmux, for desktop, tablet, and phone.
 
+## Development pause (Mak, 2026-12-28, until further notice)
+
+Mak: "i would want to close work on tether and asap release a stable version and pause development until further notice".
+Until Mak ends the pause, this section overrides the backlog and hand-off rules, also at Full auto.
+
+1. Do not start, hand off or open a tab for a backlog item, even when `agent_backlog_cli.py next` says `pick`.
+2. Work on Tether only when Mak asks for that work in the tab. You can still add backlog items.
+3. Do not push to `main`, deploy or release without such a request.
+
 ## Test pause (Mak, 2026-12-05, until 2026-12-26)
 
 Mak: "do the manual testing definitely, live validate UI and functionality. But don't run long test cases again

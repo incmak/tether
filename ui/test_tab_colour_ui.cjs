@@ -497,6 +497,8 @@ async function main() {
         await red.click()
         await page.waitForFunction(() => document.querySelector('[role="radiogroup"][aria-label="Color"] [aria-label="red"][aria-checked="true"] svg'))
         await page.mouse.move(1, 1)
+        // The menu fades in, also with reduced motion. A sample during the fade mixes the page color into the swatch.
+        await page.locator('dialog.popover[open]').evaluate(menu => Promise.all(menu.getAnimations({ subtree: true }).map(animation => animation.finished)))
         const fills = []
         for (const name of ['red', 'orange', 'yellow', 'green', 'blue', 'purple']) {
           const swatch = group.getByRole('radio', { name, exact: true })
