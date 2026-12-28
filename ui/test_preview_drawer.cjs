@@ -413,6 +413,14 @@ async function main() {
         await alert.waitFor()
         if (!(await alert.innerText()).includes('That file is not there.')) errors.push('the error has no reason')
         if (!await alert.getByRole('button', { name: 'Try again' }).count()) errors.push('the error has no retry')
+        // B1960: no white page behind the error, also in the dark theme.
+        const colors = await alert.evaluate(node => [node, node.parentElement].map(item => getComputedStyle(item).backgroundColor))
+        if (colors[0] !== colors[1]) errors.push(`the error sits on another color: ${colors.join(' on ')}`)
+        await page.evaluate(() => { document.documentElement.dataset.theme = 'dark' })
+        const dark = await alert.evaluate(node => getComputedStyle(node.parentElement).backgroundColor)
+        if (dark === 'rgb(255, 255, 255)' || dark === colors[1]) errors.push(`the error screen ignores the dark theme: ${dark}`)
+        if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `${name}-error-dark.png`) })
+        await page.evaluate(() => { delete document.documentElement.dataset.theme })
         if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `${name}-error.png`) })
         await closeDrawer()
 

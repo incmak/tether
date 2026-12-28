@@ -107,6 +107,31 @@ class PreviewTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=name):
                 self.issue(name)
 
+    def test_pages_in_agent_work_folders_open_and_other_hidden_files_stay_closed(self):
+        def put(name):
+            path = self.home / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'<p>')
+            return str(path)
+        for name in ('proj/.release-work/day/page.html', 'proj/server/.work-notes/b1/page.html',
+                     'proj/.worktrees/one/site/page.html', '.tether/projects/abc/mockup/page.html'):
+            with self.subTest(name):
+                url = self.issue(put(name))['url']
+                self.assertEqual(self.get(url).status, 200)
+                folder = url.rsplit('/', 1)[0]
+                for below in ('.git/config', '.notes', '.release-work/other.html', '.env'):
+                    put(str(Path(name).parent / below))
+                    self.assertEqual(self.get(folder + '/' + below).status, 404, below)
+        # An ordinary page does not reach a work folder below it, and a page never opens a whole work or project folder.
+        put('proj/site/.release-work/day/page.html')
+        folder = self.issue('site/index.html')['url'].rsplit('/', 1)[0]
+        self.assertEqual(self.get(folder + '/.release-work/day/page.html').status, 404)
+        for name in ('proj/.release-work/page.html', '.tether/projects/page.html', '.tether/projects/abc/page.html',
+                     '.tether/backlog/day/page.html', 'proj/.tether/projects/abc/mockup/page.html', '.release-work/.cache/page.html',
+                     'proj/.release-work/day/.page.html', '.claude/.release-work/day/page.html', '.ssh/.work-notes/day/page.html'):
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.issue(put(name))
+
     def test_a_symlink_swapped_in_after_the_check_is_not_followed(self):
         folder = self.issue('site/index.html')['url'].rsplit('/', 1)[0]
         real_find = self.previews.find

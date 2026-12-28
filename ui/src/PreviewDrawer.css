@@ -15,6 +15,8 @@
 .preview-actions .icon-button:disabled { opacity: .4; }
 .preview-body { position: relative; flex: 1; min-height: 0; background: #fff; display: flex; justify-content: center; padding-bottom: env(safe-area-inset-bottom); }
 .preview-body iframe { flex: 1; width: 100%; height: 100%; border: 0; background: #fff; color-scheme: normal; }
+/* No page to show: the theme's color, not the white of a page. */
+.preview-body.failed { background: var(--surface); }
 .preview-body.narrow { background: var(--bg); padding: 16px 0; }
 .preview-body.narrow iframe { flex: none; width: 390px; max-width: 100%; border: 1px solid var(--line); border-radius: var(--radius-lg); }
 .preview-loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 8px; background: var(--surface); color: var(--muted); font-size: 14px; }

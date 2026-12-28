@@ -168,7 +168,7 @@ export function PreviewDrawer({ api, session, target, close, onSource }: { api: 
     {hint?.key === key && hint.next && !current?.error && <p className="preview-hint" role="status">Next.js refused a dev request. Add <code>allowedDevOrigins: ['{location.hostname}']</code> to next.config.js, then restart the dev server.</p>}
     {hint?.key === key && hint.worker && !current?.error && <p className="preview-hint" role="status">Service workers are off in previews. The page runs without its worker.</p>}
     {manager ? <div className="preview-body manage"><DevServerManager api={api} onPick={pick} /></div>
-    : <div className={narrow ? 'preview-body narrow' : 'preview-body'}>
+    : <div className={`preview-body${narrow ? ' narrow' : ''}${current?.error ? ' failed' : ''}`}>
       {current?.error ? <div className="preview-error" role="alert">
         <p>{current.error}</p>
         {remote && <p>The published page is still on claude.ai.</p>}
