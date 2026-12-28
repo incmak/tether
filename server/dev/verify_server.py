@@ -47,7 +47,7 @@ OFF = ('Off in the test Tether. To allow it, add the route to ALLOWED in '
 ALLOWED = {
     'GET': {
         # Fixture panes, transcripts, captured screen, reply ratings and tab details.
-        'sessions', 'chat', 'footer', 'screen', 'feedback', 'tab-brief', 'tmux-sessions',
+        'sessions', 'chat', 'older', 'footer', 'screen', 'feedback', 'tab-brief', 'tmux-sessions',
         # Every chat page asks for these. They read the fixture transcript and home.
         # The catalog's `claude -p` probe is refused by the program allowlist; the catalog then lists files only.
         'subagents', 'catalog',

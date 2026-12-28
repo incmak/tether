@@ -58,10 +58,15 @@ async function openShare(page, width) {
 async function withShare(context, width, api, exercise) {
   assert.ok(context.pages().length < 3, 'shared browser has room for the fixture tab')
   const page = await context.newPage()
-  const pageErrors = []
+  const pageErrors = [], traffic = []
   const prefs = prefsStore({ prefs: { selected: pane.id, voiceOff: true, theme: 'light' } })
   try {
     page.on('pageerror', error => pageErrors.push(error.message))
+    // A failure prints the requests and the page, because the search cases fail only sometimes (B1321).
+    const note = (kind, request) => { if (request.url().includes('/share/') || request.isNavigationRequest()) traffic.push(`${kind} ${request.method()} ${request.url().slice(ORIGIN.length)}`) }
+    page.on('request', request => note('sent', request))
+    page.on('requestfinished', request => note('done', request))
+    page.on('requestfailed', request => note('failed', request))
     page.setDefaultTimeout(7000)
     await page.setViewportSize({ width, height: width === 320 ? 640 : 800 })
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
@@ -104,6 +109,11 @@ async function withShare(context, width, api, exercise) {
     await exercise(page)
     assert.deepEqual(pageErrors, [])
   } catch (error) {
+    const state = await page.evaluate(() => {
+      const region = document.querySelector('.share')
+      return { text: (region ?? document.body).innerText, html: region?.outerHTML.slice(0, 6000), inert: region?.closest('[inert]')?.className, dialogs: [...document.querySelectorAll('[role="dialog"], [aria-modal="true"]')].map(node => node.outerHTML.slice(0, 200)) }
+    }).catch(String)
+    console.log(`page at the failure: ${JSON.stringify(state)}\n${traffic.join('\n')}`)
     if (pageErrors.length) throw new Error(`${pageErrors.join('\n')}\n${error.message}`)
     throw error
   } finally {

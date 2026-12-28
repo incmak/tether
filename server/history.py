@@ -16,7 +16,9 @@ from functools import lru_cache
 from pathlib import Path
 import re
 import sqlite3
+import zlib
 
+import activity
 import injected_prompts
 import paths
 
@@ -31,10 +33,11 @@ def _cache_entries():
 # Measured with 123 live panes and about 0.9 MB per cached entry. Allow room for multiple parsers per pane.
 MAX_FILES = _cache_entries()
 _THRASH_INTERVAL = 60
-# The chat view never asks for more than the latest 2,000 messages (see window_limit in server.py), so only a little more than
-# that is kept per conversation; trimming happens in batches, and `dropped` keeps the true total.
+# The latest messages stay ready to read. Older ones are packed in batches as the rows the chat shows, so the reader can
+# still scroll back to the first message (B1931); `dropped` counts those rows. A page unpacks one or two chunks.
 KEEP_MESSAGES = 2500
 TRIM_SLACK = 500
+ARCHIVE_ROWS = 100
 _states = OrderedDict()
 _locks = {}
 _registry_lock = threading.Lock()
@@ -46,14 +49,35 @@ def _lock_for(path):
         return _locks.setdefault(path, threading.Lock())
 
 
+def pack(messages):
+    """The rows the chat shows for these messages, in chunks of (ids on lines, time of the first row, compressed rows)."""
+    rows = activity.group_actions(activity.merge(messages))
+    chunks = [rows[at:at + ARCHIVE_ROWS] for at in range(0, len(rows), ARCHIVE_ROWS)]
+    return [('\n'.join(str(row['id']) for row in chunk), chunk[0].get('time'), zlib.compress(json.dumps(chunk).encode(), 1))
+            for chunk in chunks]
+
+
+def unpack(chunk):
+    return json.loads(zlib.decompress(chunk[2]))
+
+
 def keep_tail(state):
-    """Trim the oldest messages of a `{'messages': [...], 'dropped': n}` state once it is well over the cap."""
+    """Archive the oldest messages of a `{'messages': [...], 'dropped': n}` state once it is well over the cap."""
     if not isinstance(state, dict) or 'messages' not in state:
         return  # only message-list states are capped
-    excess = len(state['messages']) - KEEP_MESSAGES
-    if excess > TRIM_SLACK:
-        del state['messages'][:excess]
-        state['dropped'] += excess
+    messages = state['messages']
+    cut = len(messages) - KEEP_MESSAGES
+    if cut <= TRIM_SLACK:
+        return
+    # The chat shows a run of tool calls as one row, so do not cut inside a run. A very long run is cut anyway.
+    for at in range(cut, cut + TRIM_SLACK):
+        if messages[at].get('kind') != 'action' or messages[at - 1].get('kind') != 'action':
+            cut = at
+            break
+    chunks = pack(messages[:cut])
+    del messages[:cut]
+    state.setdefault('archive', []).extend(chunks)
+    state['dropped'] += sum(chunk[0].count('\n') + 1 for chunk in chunks)
 
 
 def records(stream, start, end=None):

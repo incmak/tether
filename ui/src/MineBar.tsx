@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react'
-import { ArrowUp, History } from 'lucide-react'
+import { ArrowUp } from 'lucide-react'
 import type { ChatMessage } from './api'
 import { fmtDateTime, zoneParts } from './zone'
 
@@ -12,14 +12,11 @@ const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim()
 /**
  * A bar at the top of the chat that names your own message nearest above what you see now.
  * A tap goes to that message; the bar then names the one before it, and so on.
- * At the oldest loaded message it offers to load earlier ones.
  */
-export function MineBar({ view, messages, earlier, onReveal, onEarlier }: {
+export function MineBar({ view, messages, onReveal }: {
   view: RefObject<HTMLDivElement | null>
   messages: ChatMessage[]
-  earlier: number
   onReveal: (id: string) => void
-  onEarlier: () => void
 }) {
   const mine = useMemo(() => new Map(messages.filter(item => item.role === 'user' && !item.kind && item.source !== 'tether').map(item => [item.id, item])), [messages])
   const [above, setAbove] = useState<string | null>(null)
@@ -64,7 +61,7 @@ export function MineBar({ view, messages, earlier, onReveal, onEarlier }: {
       if (atEnd || top > last + 4) { if (!held.current) setShown(false); last = top }
       else if (top < last - 4) {
         // Resolve the target before the first visible frame, so a quick click
-        // cannot land on the previous target or the load-earlier button.
+        // cannot land on the previous target.
         if (!shown) measure()
         setShown(true)
         hideLater()
@@ -83,14 +80,12 @@ export function MineBar({ view, messages, earlier, onReveal, onEarlier }: {
     else hideTimer.current = window.setTimeout(() => setShown(false), HIDE_MS)
   }
   const message = above ? mine.get(above) : undefined
-  if (!message && (!mine.size || !earlier)) return null
-  const text = message ? oneLine(message.text) || (message.images ? 'Image' : 'Message') : ''
+  if (!message) return null
+  const text = oneLine(message.text) || (message.images ? 'Image' : 'Message')
   return <div className={`mine-bar ${shown ? 'shown' : ''}`} inert={!shown} onPointerEnter={() => hold(true)} onPointerLeave={() => hold(false)} onFocus={() => hold(true)} onBlur={() => hold(false)}>
-    {message
-      ? <button type="button" title={text} aria-label={`Go to your message: ${text}`} onClick={() => onReveal(message.id)}>
-        <ArrowUp size={14} aria-hidden="true" /><span className="mine-bar-who">You</span><span className="mine-bar-text">{text}</span>
-      </button>
-      : <button type="button" onClick={onEarlier}><History size={14} aria-hidden="true" /><span className="mine-bar-text">Load earlier messages · {earlier}</span></button>}
+    <button type="button" title={text} aria-label={`Go to your message: ${text}`} onClick={() => onReveal(message.id)}>
+      <ArrowUp size={14} aria-hidden="true" /><span className="mine-bar-who">You</span><span className="mine-bar-text">{text}</span>
+    </button>
   </div>
 }
 

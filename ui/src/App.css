@@ -623,7 +623,6 @@ button.ny-fill-btn { flex: none; min-height: 32px; padding: 4px 12px; border-rad
 /* Code and terminal text: let the phone select it with its own long-press. Links keep the browser's link menu. */
 .assistant-message pre, .assistant-message code, .terminal-snapshot, .choice-text, .tool-row pre { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
 a { -webkit-touch-callout: default; }
-.load-earlier { display: block; margin: 0 auto 22px; font-size: 13px; color: var(--muted); border: 1px solid var(--line); border-radius: var(--radius-xl); padding: 7px 18px; }
 .working-line { display: flex; gap: 9px; align-items: center; color: var(--muted); font-size: 13px; padding: 4px 0; }
 .jump-button { position: absolute; bottom: 14px; left: calc(50% - 22px); border: 1px solid var(--line); background: var(--surface); border-radius: 50%; box-shadow: 0 2px 10px #00000010; }
 .composer-area { flex-shrink: 0; width: 100%; max-width: var(--composer-width, 808px); margin: 0 auto; padding: 8px max(14px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left)); }
@@ -966,7 +965,6 @@ dialog::backdrop { background: #11110e66; opacity: calc(1 - var(--sheet-progress
 .thread:has(.jump-button) .selection-copy { bottom: 66px; }
 /* With a mouse: one button by the end of the selected text. */
 .selection-backlog { position: fixed; z-index: 30; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; background: var(--surface); box-shadow: 0 2px 10px rgb(0 0 0 / .18); -webkit-user-select: none; user-select: none; }
-.pull-note { position: relative; z-index: 1; height: 40px; transform: translate3d(0, -40px, 0); opacity: 0; pointer-events: none; display: flex; align-items: flex-end; justify-content: center; margin: 0 0 -40px; padding-bottom: 8px; overflow: hidden; font-size: 13px; color: var(--muted); }
 
 /* Mode menu above the mode pill; session details; reply times; model list refresh. */
 .mode-container { position: relative; display: inline-flex; flex: 0 1 auto; min-width: 0; }
