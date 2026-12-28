@@ -459,6 +459,28 @@ For advanced service settings, add `Environment=NAME=value` to a systemd user ov
 | `MOBILE_TMUX_CONFIG` | `~/.config/mobile-tmux` | Access token and push keys. |
 | `MOBILE_TMUX_TMUX` | Found on `PATH` | Path to the tmux executable. |
 | `TMUX_CHAT_DIST` | `<repo>/ui/dist` | Override the React UI build folder. |
+| `TETHER_CHILD_PYTHON` | The server's Python | Python that hooks, saved commands and helper programs use when the server itself runs on another one. |
+
+### Many open tabs: free-threaded Python
+
+With about 100 open tabs or more, Python's interpreter lock becomes the limit: background checks and page requests wait for each other.
+A free-threaded Python 3.14 build runs them at the same time. The code and the data files stay the same.
+
+1. Install a free-threaded CPython 3.14 in its own folder. Name the program `python3.14`, not `python3.14t`: Antigravity tabs started before this version accept only that name.
+2. If you use push, install its packages for that build. A compiled package without free-threading support turns the lock on again.
+3. Keep your system Python as `TETHER_CHILD_PYTHON`, so hooks and saved commands do not change.
+4. Add a systemd user override for `tether.service`, then run `systemctl --user daemon-reload` and restart the service:
+
+```ini
+[Service]
+ExecStart=
+ExecStart="/path/to/python3.14" "/path/to/tether/server/server.py"
+Environment="TETHER_CHILD_PYTHON=/usr/bin/python3"
+Environment="PYTHON_THREAD_INHERIT_CONTEXT=0"
+```
+
+The service log shows one `Server Python` line at each start. It must say `interpreter lock off`.
+To go back, remove the override, reload and restart.
 
 ## Live mode workers
 

@@ -1,4 +1,5 @@
 """Mobile transcript and message bridge to one existing Codex CLI thread."""
+import child_python  # noqa: F401  First: the imports below keep the Python that child commands name.
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -7951,6 +7952,7 @@ if __name__ == '__main__':
     auth.check_startup(host)
     ask_bridge.pending.attach(paths.ASK_RESERVATIONS)  # before the first request: a live hook keeps its pane reserved
     http = TetherHTTPServer((host, port), Handler)
+    print(child_python.described(), flush=True)
     login_flow.runner.sweep()
     browser_cdp.start(notify, agent_finder=lambda pane: next(
         (entry['agent'] for entry in sessions() if entry['id'] == pane), 'agent'), identity_finder=pane_identity,
