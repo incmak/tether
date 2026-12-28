@@ -64,6 +64,25 @@ class ListingParentsTests(unittest.TestCase):
             [paths.TMUX, 'list-panes', '-a', '-F', '#{pane_id}\t#{@group_by}\t#{@tether_role}\t#{@tether_helper}\t#{session_id}\t#{@tether_done}\t#{@tether_reopened}\t#{@tether_done_at}\t#{@tether_done_by}'],
             capture_output=True, text=True, timeout=5)
 
+    def test_the_tmux_reads_run_while_the_rows_are_built(self):
+        started = threading.Barrier(4, timeout=5)  # the three reads and the rows wait for each other
+
+        def read(value):
+            def wait(*args):
+                started.wait()
+                return value
+            return wait
+        with patch.object(server, 'session_rows', side_effect=read([{'id': '%1'}])), \
+                patch.object(server.helper_tabs, 'read_panes', side_effect=read({})), \
+                patch.object(server, 'listing_watches', side_effect=read({})), \
+                patch.object(server.groups, 'list_layouts', side_effect=read(({}, {}))):
+            self.assertEqual(list(self.listing()), ['%1'])
+
+    def test_a_failed_tmux_read_does_not_hide_the_list(self):
+        with patch.object(server.helper_tabs, 'read_panes', side_effect=OSError('x')), \
+                patch.object(server.groups, 'list_layouts', side_effect=OSError('x')):
+            self.assertEqual(len(self.listing()), 5)
+
     def test_stalled_reviews_are_listed_only_on_the_worker(self):
         self.tmux_rows([])
         self.review_file.write_text(json.dumps([

@@ -1,4 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import time
 import unittest
@@ -62,6 +63,19 @@ class QuietFramesTest(unittest.TestCase):
         self.assertIsNone(self.frames.run('%2'))
         self.activity = ''
         self.assertIsNone(self.frames.run('%1'))
+
+    def test_a_slow_look_is_shared_by_the_threads_that_waited_for_it(self):
+        looks = []
+
+        def slow(command, **options):
+            if command[1] == 'list-panes':
+                looks.append(command)
+                time.sleep(.3)
+            return self.tmux(command, **options)
+        with mock.patch.object(quiet_frames, 'LISTING_SECONDS', .2), \
+                mock.patch.object(quiet_frames.subprocess, 'run', slow), ThreadPoolExecutor(6) as pool:
+            self.assertTrue(all(pool.map(self.frames.run, ['%1'] * 6)))
+        self.assertEqual(len(looks), 1)
 
     def test_forget_looks_at_the_windows_again(self):
         with mock.patch.object(quiet_frames, 'LISTING_SECONDS', 60):

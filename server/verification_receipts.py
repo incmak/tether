@@ -88,20 +88,7 @@ def _pane_name(entry):
     )
 
 
-def _safe_status(status_of, entry):
-    if not callable(status_of) or not isinstance(entry, dict):
-        return None
-    try:
-        value = status_of(entry)
-    except Exception:
-        return None
-    if isinstance(value, dict):
-        state = value.get('state')
-        return state if isinstance(state, str) else None
-    return value if isinstance(value, str) else None
-
-
-def _verdict_for(link, reviewer_state, head_commit=None):
+def _verdict_for(link, head_commit=None):
     if link.get('stalled'):
         return 'stalled'
     if link.get('awaiting'):
@@ -171,7 +158,7 @@ def _reviews_gate(summary):
     return status, summary['label']
 
 
-def review_summary_for_listing(entries, *, threads, status_of=None):
+def review_summary_for_listing(entries, *, threads):
     """Non-blocking review summary per worker pane for `/mobile/api/sessions`.
 
     Performs zero git calls and zero blocking I/O.
@@ -193,8 +180,7 @@ def review_summary_for_listing(entries, *, threads, status_of=None):
         for link in links:
             rev_pane = link.get('reviewer') or ''
             rev_entry = entry_by_id.get(rev_pane)
-            rev_state = _safe_status(status_of, rev_entry) if rev_entry is not None else None
-            verdict = _verdict_for(link, rev_state)
+            verdict = _verdict_for(link)
             verdicts.append(verdict)
             name = (_pane_name(rev_entry) if rev_entry else '') or link.get('name') or rev_pane
             preview_raw = link.get('stalled_preview') or link.get('delivery_error') or ''
@@ -419,7 +405,6 @@ def build(
     entries,
     *,
     panes=None,
-    status_of,
     folder_of,
     last_reply_of=None,
     readers=None,
@@ -469,8 +454,7 @@ def build(
         for link in links:
             rev_pane = link.get('reviewer') or ''
             rev_entry = entry_by_id.get(rev_pane)
-            rev_state = _safe_status(status_of, rev_entry) if rev_entry is not None else None
-            verdict = _verdict_for(link, rev_state, head_commit=head_commit)
+            verdict = _verdict_for(link, head_commit=head_commit)
             verdicts.append(verdict)
             name = (_pane_name(rev_entry) if rev_entry else '') or link.get('name') or rev_pane
             preview_raw = link.get('stalled_preview') or link.get('delivery_error') or ''

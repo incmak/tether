@@ -163,6 +163,7 @@ import pane_transition
 import sleep_tabs
 import quick_tab
 import tmux_names
+import tmux_priority
 import auto_resume
 import auto_stacks
 import window_size
@@ -1958,6 +1959,10 @@ def _groups_of_lookup():
 
 def build_listing():
     entries = sessions()
+    # Each of these waits for one tmux command and needs no row, so they run while the rows are read (B1924).
+    panes_read = LISTING_POOL.submit(helper_tabs.read_panes, subprocess.run)
+    watches_read = LISTING_POOL.submit(listing_watches)
+    groups_read = LISTING_POOL.submit(groups.list_layouts)
     rows = session_rows(entries)
     links = paused = held = stalls = {}
     try:
@@ -1974,16 +1979,16 @@ def build_listing():
     except Exception:  # a review-store read error must not hide the session list
         escalations = set()
     try:
-        options = helper_tabs.read_panes(subprocess.run)
+        options = panes_read.result()
         helper_fields = helper_tabs.listing_fields(subprocess.run, entries, options=options)
     except Exception:  # a helper record read error must not hide the session list
         options, helper_fields = {}, {}
-    owned_watches = listing_watches()
+    owned_watches = watches_read.result()
     by_id = {entry['id']: entry for entry in entries}
     row_threads = {entry['id']: helper_tabs._thread(entry) for entry in entries}
     try:
         review_summaries = verification_receipts.review_summary_for_listing(
-            entries, threads=row_threads, status_of=shared_status)
+            entries, threads=row_threads)
     except Exception:  # review summary must not hide the session list
         review_summaries = {}
     for row in rows:
@@ -2010,7 +2015,7 @@ def build_listing():
     task_tree.annotate_done(rows, by_id, options, task_user_prompt_at)
     listing = {'sessions': rows, 'default_thread': settings()['thread']}
     try:
-        found_groups, unstacked_at = groups.list_layouts()
+        found_groups, unstacked_at = groups_read.result()
     except Exception:  # a group read error must not hide the session list
         found_groups, unstacked_at = {}, {}
     if found_groups:
@@ -2032,6 +2037,7 @@ def build_listing():
 
 LISTING_CACHE = {'at': 0.0, 'generation': None, 'body': b'', 'tag': ''}
 LISTING_WAIT = 3.0
+LISTING_SLOW = 2.0  # a longer build is logged
 LISTING_FIRST_WAIT = 9.0  # no earlier list to serve: answer before the phone's 10 s fetch timeout
 LISTING_STALE_LIMIT = 60.0
 LISTING_BUILD = {'future': None, 'generation': None}  # guarded by SESSIONS_LOCK
@@ -2041,7 +2047,7 @@ def _rebuild_listing(generation, future):
     started = time.perf_counter()
     try:
         body = json.dumps(build_listing()).encode()
-        if (took := time.perf_counter() - started) > LISTING_WAIT:
+        if (took := time.perf_counter() - started) > LISTING_SLOW:
             print('Slow session list build: %.1f s (B854).' % took, flush=True)
         tag = 'W/"%s"' % hashlib.sha256(body).hexdigest()[:20]
         with SESSIONS_LOCK:
@@ -2112,6 +2118,7 @@ def etag_matches(header, tag):
 
 
 SESSION_ROW_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix='session-row')
+LISTING_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix='listing')
 
 
 def session_context_percent(entry):
@@ -5799,7 +5806,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, verification_receipts.build(
                     live_entries,
                     panes=wanted,
-                    status_of=shared_status,
                     folder_of=tab_folder,
                     last_reply_of=last_reply,
                     readers=FACTORY_READERS,
@@ -8038,6 +8044,8 @@ if __name__ == '__main__':
                       fresh=agent_tabs.self_close_fresh_status)
     threading.Thread(target=auto_stacks.watch, kwargs={'restoring': auto_resume.restoring}, daemon=True).start()  # empty and root-only auto stacks go
     threading.Thread(target=window_size.watch, daemon=True).start()
+    if paths.SCOPE_TMUX:
+        threading.Thread(target=tmux_priority.watch, name='tmux-priority', daemon=True).start()
     threading.Thread(target=backlog.watch, daemon=True).start()
     threading.Thread(target=backlog_github.watch, daemon=True).start()  # linked items sync with GitHub (B1459)
     threading.Thread(target=teams_replies.watch, args=(urgent_ping._config, teams_answer), daemon=True).start()

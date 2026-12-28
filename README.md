@@ -95,6 +95,7 @@ Ports occupied by other users count as taken.
 The units are `tether.service`, `tether-terminal.service`, and `tether-voice.service`; optional units exist only when enabled.
 `install.py` gives `tether.service` `CPUWeight=1000`.
 For an existing install, run `systemctl --user set-property tether.service CPUWeight=1000` to apply and save the weight without a restart.
+The service also gives the tmux server this weight when the server is alone in its systemd scope and still has the default weight.
 Existing `mobile-tmux*.service` units stay untouched unless you add `--replace-legacy`, which disables and stops them.
 The old `server/deploy/install.py` entry point still works.
 To run without a service, use `python3 server/server.py` after the UI build.

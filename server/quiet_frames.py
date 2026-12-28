@@ -9,7 +9,7 @@ import time
 
 import paths
 
-LISTING_SECONDS = .5  # how long one look at all windows is used
+LISTING_SECONDS = 1  # how long one look at all windows is used, from the moment tmux answered
 FRAME_SECONDS = 60  # a frame is read again after this, whatever tmux says
 FORMAT = '#{pane_id} #{window_activity} #{pane_width}x#{pane_height} #{pane_pid}'
 
@@ -55,13 +55,14 @@ class QuietFrames:
 
     def _list(self):
         try:
-            listed = time.monotonic()
             text = subprocess.run([paths.TMUX, 'list-panes', '-a', '-F', FORMAT], check=True, capture_output=True,
                                   text=True, timeout=5).stdout
             self._panes = {row[0]: row[1:] for row in map(str.split, text.splitlines()) if len(row) == 4}
         except (OSError, ValueError, AttributeError, TypeError, subprocess.SubprocessError):
             self._panes = {}
-        self._listed = listed
+        # Not the time before the command: with a slow tmux the look was too old when it came, and every row thread that
+        # waited for it looked again, one after another (B1924).
+        self._listed = time.monotonic()
         for pane in list(self._frames):
             if pane not in self._panes:
                 self._frames.pop(pane, None)

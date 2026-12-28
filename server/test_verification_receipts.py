@@ -97,7 +97,6 @@ class VerificationReceiptsTests(unittest.TestCase):
             out = vr.build(
                 entries,
                 panes=['%1'],
-                status_of=lambda e: {'state': 'Idle'},
                 folder_of=lambda e: '/repo',
                 run=run,
             )
@@ -114,7 +113,7 @@ class VerificationReceiptsTests(unittest.TestCase):
         }
         run_same, _ = _fake_git(head=HEAD_A)
         with patch.object(review_links, 'worker_reviews', return_value=grouped):
-            same = vr.build(entries, panes=['%1'], status_of=lambda e: 'Idle', folder_of=lambda e: '/repo', run=run_same)
+            same = vr.build(entries, panes=['%1'], folder_of=lambda e: '/repo', run=run_same)
         self.assertEqual(same['%1']['reviews'][0]['verdict'], 'approved')
         self.assertEqual(same['%1']['reviews'][0]['label'], 'Approved')
         self.assertEqual(same['%1']['tether_checked']['reviews_gate'], 'all_approved')
@@ -122,7 +121,7 @@ class VerificationReceiptsTests(unittest.TestCase):
         vr.clear_cache()
         run_moved, _ = _fake_git(head=HEAD_B)
         with patch.object(review_links, 'worker_reviews', return_value=grouped):
-            moved = vr.build(entries, panes=['%1'], status_of=lambda e: 'Idle', folder_of=lambda e: '/repo', run=run_moved)
+            moved = vr.build(entries, panes=['%1'], folder_of=lambda e: '/repo', run=run_moved)
         self.assertEqual(moved['%1']['reviews'][0]['verdict'], 'approved_outdated')
         self.assertEqual(moved['%1']['reviews'][0]['label'], 'Outdated')
         self.assertEqual(moved['%1']['reviews'][0]['commit'], HEAD_A[:7])
@@ -145,7 +144,7 @@ class VerificationReceiptsTests(unittest.TestCase):
                 _link('%1', '%4', 'antigravity', awaiting=True),
             ]
         }):
-            s = vr.review_summary_for_listing(entries, threads={'%1': 'tw'}, status_of=lambda e: 'Idle')['%1']
+            s = vr.review_summary_for_listing(entries, threads={'%1': 'tw'})['%1']
         self.assertEqual(s['status'], 'stalled')
         self.assertEqual(s['label'], 'Review stalled')
         self.assertEqual(s['reviewers'][0]['verdict'], 'stalled')
@@ -169,7 +168,6 @@ class VerificationReceiptsTests(unittest.TestCase):
             s = vr.review_summary_for_listing(
                 entries,
                 threads={'%1': 'tw'},
-                status_of=lambda e: {'state': 'Working'} if e['id'] == '%2' else {'state': 'Idle'},
             )['%1']
         self.assertEqual(s['status'], 'waiting')
         self.assertEqual(s['label'], '1 linked')
@@ -181,7 +179,6 @@ class VerificationReceiptsTests(unittest.TestCase):
             s = vr.review_summary_for_listing(
                 entries,
                 threads={'%1': 'tw'},
-                status_of=lambda e: {'state': 'Idle'},
             )['%1']
         self.assertEqual(s['status'], 'reviewing')
         self.assertEqual(s['label'], '1 reviewing')
@@ -234,7 +231,6 @@ class VerificationReceiptsTests(unittest.TestCase):
             out = vr.build(
                 entries,
                 panes=['%1'],
-                status_of=lambda e: 'Idle',
                 folder_of=lambda e: '/repo',
                 run=run,
             )
@@ -264,7 +260,6 @@ class VerificationReceiptsTests(unittest.TestCase):
             out = vr.build(
                 entries,
                 panes=['%1'],
-                status_of=lambda e: 'Idle',
                 folder_of=lambda e: '/repo',
                 last_reply_of=lambda e: reply,
                 deployed_lines=deployed_dicts,
@@ -298,7 +293,6 @@ class VerificationReceiptsTests(unittest.TestCase):
             out = vr.build(
                 entries,
                 panes=['%1'],
-                status_of=lambda e: 'Idle',
                 folder_of=lambda e: '/repo-fail',
                 run=run_fail,
             )
@@ -324,7 +318,7 @@ class VerificationReceiptsTests(unittest.TestCase):
 
         run, _ = _fake_git(head=HEAD_A)
         with patch.object(review_links, 'worker_reviews', side_effect=fake_worker_reviews):
-            vr.build(entries, status_of=lambda e: 'Idle', folder_of=lambda e: '/repo', run=run)
+            vr.build(entries, folder_of=lambda e: '/repo', run=run)
         self.assertEqual(captured['%1'], UUID_W)
         self.assertIsNone(captured['%2'])
         self.assertIsNone(captured['%3'])
@@ -333,7 +327,7 @@ class VerificationReceiptsTests(unittest.TestCase):
         entries = [_entry('%1', 'claude', 't1'), _entry('%2', 'codex', 't2')]
         run, calls = _fake_git(head=HEAD_A, status='')
         with patch.object(review_links, 'worker_reviews', return_value={}):
-            vr.build(entries, status_of=lambda e: 'Idle', folder_of=lambda e: '/repo-shared', run=run)
+            vr.build(entries, folder_of=lambda e: '/repo-shared', run=run)
         # Deduplicated across both panes sharing /repo-shared (4 git calls total)
         self.assertEqual(len(calls), 4)
         for argv, kwargs in calls:
@@ -346,7 +340,7 @@ class VerificationReceiptsTests(unittest.TestCase):
 
         # Second call hits LRU cache -> 0 new calls
         with patch.object(review_links, 'worker_reviews', return_value={}):
-            vr.build(entries, status_of=lambda e: 'Idle', folder_of=lambda e: '/repo-shared', run=run)
+            vr.build(entries, folder_of=lambda e: '/repo-shared', run=run)
         self.assertEqual(len(calls), 4)
 
         # After HEAD_TTL expires, rev-parse HEAD is re-read fresh and invalidates on change
