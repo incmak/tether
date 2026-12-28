@@ -267,6 +267,42 @@ class ProcessTableTests(unittest.TestCase):
         run.assert_called_once_with(['ps', '-eo', 'pid=,ppid=,comm='],
                                     capture_output=True, text=True, timeout=5)
 
+    def linux_table(self, stats):
+        with tempfile.TemporaryDirectory() as folder:
+            for pid, text in stats.items():
+                (Path(folder) / str(pid)).mkdir()
+                if text is not None:
+                    (Path(folder) / str(pid) / 'stat').write_bytes(text)
+            (Path(folder) / 'uptime').write_text('1 1')
+            return procinfo._linux_table(folder)
+
+    def test_linux_table_reads_names_with_spaces_and_parentheses(self):
+        self.assertEqual(self.linux_table({
+            7: b'7 (tmux: server) S 1 7 7 0', 8: b'8 (a) R 9 (b)) S 7 8 8 0', 9: b'9 (\xff) S 8 9 9 0', 10: b'10 () S 8 9 9 0',
+            11: None}), {7: (1, 'tmux: server'), 8: (7, 'a) R 9 (b)'), 9: (8, '\ufffd')})
+
+    def test_linux_table_skips_only_a_process_that_ended_or_is_hidden(self):
+        for error, skipped in ((ProcessLookupError(3, 'x'), True), (PermissionError(13, 'x'), True),
+                               (OSError(24, 'too many open files'), False)):
+            with self.subTest(error=error), patch.object(procinfo, 'read_bytes', side_effect=error):
+                if skipped:
+                    self.assertEqual(self.linux_table({7: b''}), {})
+                else:
+                    self.assertRaises(OSError, self.linux_table, {7: b''})
+
+    @unittest.skipUnless(sys.platform == 'linux', 'needs /proc')
+    def test_linux_table_agrees_with_ps(self):
+        child = subprocess.Popen(['sleep', '30'])
+        try:
+            with patch.object(procinfo, 'DARWIN', False):
+                direct, listed = procinfo.table(), procinfo.table(lambda *a, **k: subprocess.run(*a, **k))
+        finally:
+            child.kill()
+            child.wait()
+        for pid in (child.pid, os.getpid()):
+            self.assertEqual(direct[pid], listed[pid])
+        self.assertEqual(direct[child.pid], (os.getpid(), 'sleep'))
+
     def test_linux_socket_owner_uses_inode_and_uid(self):
         with patch.object(procinfo, 'DARWIN', False), \
                 patch.object(procinfo, 'tcp_socket_inode', return_value='987') as inode, \
