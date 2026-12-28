@@ -497,6 +497,8 @@ async function main() {
         await red.click()
         await page.waitForFunction(() => document.querySelector('[role="radiogroup"][aria-label="Color"] [aria-label="red"][aria-checked="true"] svg'))
         await page.mouse.move(1, 1)
+        // The menu fades in, also with reduced motion. A sample during the fade mixes the page color into the swatch.
+        await page.locator('dialog.popover[open]').evaluate(menu => Promise.all(menu.getAnimations({ subtree: true }).map(animation => animation.finished)))
         const fills = []
         for (const name of ['red', 'orange', 'yellow', 'green', 'blue', 'purple']) {
           const swatch = group.getByRole('radio', { name, exact: true })
@@ -509,10 +511,6 @@ async function main() {
             context.fillRect(0, 0, 1, 1)
             return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3)
           }, name)
-          if (!matchesRgb(fill, tone, 6)) {
-            console.log(`${label}: over the ${name} swatch: ${JSON.stringify(await page.evaluate(([x, y]) => document.elementsFromPoint(x, y).map(node => `${node.tagName}.${node.className} ${getComputedStyle(node).backgroundColor}${node.matches(':hover') ? ' hover' : ''}`), [box.x + 6, box.y + box.height / 2]))}`)
-            if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, `swatch-${name}-${theme}.png`) })
-          }
           assert.ok(matchesRgb(fill, tone, 6), `${label}: the ${name} swatch paints rgb(${fill}), not its color rgb(${tone})`)
           fills.push(fill.join(','))
         }
