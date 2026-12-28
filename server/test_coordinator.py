@@ -3,11 +3,8 @@ import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import subprocess
 import contextlib
 from functools import partial
-import http.client
-from http.server import HTTPServer
 import io
 import json
-import multiprocessing
 import os
 from pathlib import Path
 from queue import Queue
@@ -33,6 +30,29 @@ import paths
 import pane_transition
 import review_links
 import terminal_input as terminal
+
+
+@contextlib.contextmanager
+def refuse_second_acquire(lock):
+    """Make a SendLock raise when the thread that holds it acquires it again. The real lock would wait forever, and a
+    test could tell that from a slow machine only by a time limit (B1811)."""
+    acquire, release, holder = lock._acquire, lock.release, []
+
+    def checked_acquire(*args):
+        if threading.get_ident() in holder:
+            raise AssertionError('The thread that holds SEND_LOCK tried to acquire it again')
+        acquired = acquire(*args)
+        if acquired:
+            holder.append(threading.get_ident())
+        return acquired
+
+    def checked_release():
+        holder.clear()
+        release()
+
+    with patch.object(lock, '_acquire', checked_acquire), patch.object(lock, 'release', checked_release):
+        yield
+
 
 REVIEWER_SEND_ERROR = 'That tab is a reviewer. Only Tether sends it review requests, so it can count each round.'
 
@@ -2161,80 +2181,44 @@ class ServerSend(unittest.TestCase):
                 terminal.assert_not_called()
 
     def test_send_text_uses_the_lock_the_caller_already_holds(self):
-        results = Queue()
-        lock = threading.Lock()
-
-        def send():
-            try:
-                with self.server.SEND_LOCK:
-                    results.put(self.server.send_text(self.entry, '!status', 'Idle', held=True))
-            except Exception as exc:
-                results.put(exc)
-
-        with patch.object(self.server, 'SEND_LOCK', lock), patch.object(self.server, 'terminal_submit') as terminal:
-            thread = threading.Thread(target=send, daemon=True)
-            thread.start()
-            thread.join(timeout=2)
-            self.assertFalse(thread.is_alive(), 'send_text tried to acquire SEND_LOCK again')
-            self.assertEqual(results.get_nowait(), 'submitted')
+        lock = self.server.SEND_LOCK
+        with refuse_second_acquire(lock), patch.object(self.server, 'terminal_submit') as terminal, lock:
+            self.assertEqual(self.server.send_text(self.entry, '!status', 'Idle', held=True), 'submitted')
         terminal.assert_called_once_with(self.entry, '!status')
-
-
-def post_coordinator_send(result, moved):
-    """Use a child process so a deadlock cannot leave the suite's SEND_LOCK held."""
-    import server
-
-    caller = tab('%1', coordinator='all', transcript='caller.jsonl')
-    target = tab('%2', transcript='target.jsonl', thread='2f8fad5b-d9cb-469f-a165-70867728950e', registry=True)
-    fresh = [caller, dict(target, tmux_session='$1') if moved else target]
-    with result, HTTPServer(('127.0.0.1', 0), server.Handler) as httpd, \
-            tempfile.TemporaryDirectory() as temporary, \
-            patch.object(review_links, 'FILE', Path(temporary) / 'review-links.json'), \
-            patch.object(server.auth, 'token', return_value='test-token'), \
-            patch.object(caller_pane, 'verify'), \
-            patch.object(server, 'sessions', return_value=[caller, target]), \
-            patch.object(server, 'fresh_sessions', return_value=fresh), \
-            patch.object(server, 'shared_status', return_value={'state': 'Idle'}), \
-            patch.object(server, 'fresh_status', return_value={'state': 'Idle'}), \
-            patch.object(server, 'terminal_submit') as terminal:
-        httpd.timeout = 3
-        worker = threading.Thread(target=httpd.handle_request, daemon=True)
-        worker.start()
-        host, port = httpd.server_address
-        credential = server.auth.session_value()
-        client = http.client.HTTPConnection(host, port, timeout=2)
-        try:
-            client.request('POST', coordinator.PATH,
-                           json.dumps({'action': 'send', 'session': '%1', 'pane': '%2', 'message': '!status'}),
-                           {'Origin': f'http://{host}:{port}', 'X-Codex-Mobile': '1',
-                            'Cookie': f'{server.auth.COOKIE}={credential}', 'X-Tether-Hook': credential})
-            response = client.getresponse()
-            result.send((response.status, json.loads(response.read()), [call.args for call in terminal.call_args_list],
-                         server.SEND_LOCK.locked()))
-        except TimeoutError:
-            result.send(None)
-        finally:
-            client.close()
 
 
 class SendRouteTests(unittest.TestCase):
     def post_send(self, *, moved=False):
-        context = multiprocessing.get_context('spawn')
-        reader, writer = context.Pipe(duplex=False)
-        with reader, writer:
-            child = context.Process(target=post_coordinator_send, args=(writer, moved))
-            child.start()
-            writer.close()
-            try:
-                self.assertTrue(reader.poll(6), 'Coordinator HTTP test process did not respond')
-                result = reader.recv()
-                self.assertIsNotNone(result, 'Coordinator HTTP request timed out; SEND_LOCK may be held twice')
-                return result
-            finally:
-                child.join(timeout=1)
-                if child.is_alive():
-                    child.terminate()
-                    child.join(timeout=1)
+        """POST a send through the real handler, in this thread, with only the socket faked."""
+        import server
+
+        caller = tab('%1', coordinator='all', transcript='caller.jsonl')
+        target = tab('%2', transcript='target.jsonl', thread='2f8fad5b-d9cb-469f-a165-70867728950e', registry=True)
+        fresh = [caller, dict(target, tmux_session='$1') if moved else target]
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(review_links, 'FILE', Path(temporary) / 'review-links.json'), \
+                patch.object(server.auth, 'token', return_value='test-token'), \
+                patch.object(caller_pane, 'verify'), \
+                patch.object(server, 'sessions', return_value=[caller, target]), \
+                patch.object(server, 'fresh_sessions', return_value=fresh), \
+                patch.object(server, 'shared_status', return_value={'state': 'Idle'}), \
+                patch.object(server, 'fresh_status', return_value={'state': 'Idle'}), \
+                patch.object(server.Handler, 'log_message'), \
+                patch.object(server, 'terminal_submit') as terminal, \
+                refuse_second_acquire(server.SEND_LOCK):
+            credential = server.auth.session_value()
+            body = json.dumps({'action': 'send', 'session': '%1', 'pane': '%2', 'message': '!status'}).encode()
+            headers = {'Host': 'localhost', 'Origin': 'http://localhost', 'Content-Length': len(body),
+                       'X-Codex-Mobile': '1', 'Cookie': f'{server.auth.COOKIE}={credential}',
+                       'X-Tether-Hook': credential}
+            head = f'POST {coordinator.PATH} HTTP/1.0\r\n' + ''.join(f'{k}: {v}\r\n' for k, v in headers.items())
+            request = Mock()
+            request.makefile.return_value = io.BytesIO(head.encode() + b'\r\n' + body)
+            server.Handler(request, ('127.0.0.1', 0), None)
+            locked = server.SEND_LOCK.locked()
+        wire = b''.join(call.args[0] for call in request.sendall.call_args_list)
+        head, _, reply = wire.partition(b'\r\n\r\n')
+        return int(head.split()[1]), json.loads(reply), [call.args for call in terminal.call_args_list], locked
 
     def test_send_submits_to_the_target_and_releases_the_server_lock(self):
         status, body, calls, locked = self.post_send()

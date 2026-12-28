@@ -394,6 +394,10 @@ class SleepTests(unittest.TestCase):
             timeout=5, check=True, capture_output=True, text=True)
         self.audits.assert_not_called()
 
+    def test_an_unsent_message_of_a_direct_tab_vetoes(self):
+        self.status['closeHold'] = 'unsent'
+        self.reason('confirm that it is idle')
+
     def test_unverified_identity_and_transcript_veto(self):
         self.verifies.side_effect = terminal_input.ConversationChanged('The agent restarted.')
         with patch.object(sleep_tabs, '_transcript', return_value=''):
@@ -1681,6 +1685,12 @@ cwd = "worker"
                 elif source == 'codex_0.180.0_spaced_model':  # B1668: each capture has its own folder.
                     width = 60 if file.stem.endswith('-60') else 120
                     cwd = f"/tmp/x9999-codex-{'01773' if '-0177-' in file.stem else '01800'}-w{width}/sample-project-folder"
+                elif source == 'codex_0.177.3_typed_model':  # B1345: the test tab's folder, scrubbed.
+                    cwd, repo = '~/src/example', 'example'
+                elif source == 'codex_0.177.3_shell_mode':  # B1287: the test tab's folder.
+                    cwd, repo = '~/work/sample/server', 'sample'
+                elif source == 'codex_0.172.0_shell_mode':
+                    cwd, repo = '~/work/sample', 'sample'
                 elif source.startswith('codex') and 'working' in source:
                     cwd = '~/.cache/b559p' if 'tip_kept' in file.stem else '~/proj'
                 facts = facts or (cwd, repo, 'main', width)

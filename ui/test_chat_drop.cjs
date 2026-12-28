@@ -7,7 +7,7 @@ const code = ts.transpileModule(readFileSync('src/chatDrop.ts', 'utf8'), { compi
 const mod = {}
 const listeners = {}
 const fakeWindow = { addEventListener: (type, fn) => { (listeners[type] ||= []).push(fn) } }
-runInNewContext(code, { exports: mod, require: name => { if (name === 'react') return { useState: v => [v, () => {}] }; throw new Error(name) }, Array, window: fakeWindow })
+runInNewContext(code, { exports: mod, require: name => { if (name === './shellCommand') return { hasShellMode: agent => agent !== 'shell' && agent !== 'antigravity' }; if (name === 'react') return { useState: v => [v, () => {}] }; throw new Error(name) }, Array, window: fakeWindow })
 const { isFileDrag, droppedFiles, dropRefusal, folderNote, guardFileDrops } = mod
 
 // Only drags that carry files count.
@@ -39,6 +39,8 @@ assert.match(dropRefusal({ agent: 'shell', writable: true }, '', true), /termina
 assert.match(dropRefusal({ agent: 'claude', writable: false }, '', true), /read-only/)
 assert.match(dropRefusal({ agent: 'claude', writable: true }, '', false), /load/)
 assert.match(dropRefusal({ agent: 'claude', writable: true }, '!ls', true), /shell mode/)
+// B1887: Antigravity gets "!ls" as a normal message, so it takes files too.
+assert.equal(dropRefusal({ agent: 'antigravity', writable: true }, '!ls', true), '')
 
 assert.equal(folderNote([]), '')
 assert.match(folderNote(['src']), /“src” is a folder, so it was not attached/)

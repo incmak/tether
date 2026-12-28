@@ -139,7 +139,8 @@ def done_items():
         return set()
 
 
-def annotate_done(rows, entries, options, user_prompt_at=None):
+def annotate_done(rows, entries, options, user_prompt_at=None, *, each=map):
+    """`each`: map, or a pool's map. A Done mark reads its tab's transcript, and after a restart none is cached (B1938)."""
     done = done_items()
     fields = {row['id']: row for row in rows if 'task' in row}
     pending = pending_roots(options, entries, fields)
@@ -147,16 +148,18 @@ def annotate_done(rows, entries, options, user_prompt_at=None):
     for row in rows:
         if 'task' in row:
             children.setdefault(row['task'], []).append(row)
-    for row in rows:
-        pane = row['id']
-        if 'task' in row or pane not in entries:
-            continue
-        marks = options.get(pane)
-        entry = entries[pane]
+    roots = [row for row in rows if 'task' not in row and row['id'] in entries]
+
+    def mark(row):
         try:
-            holds = manual_mark(entry, marks, user_prompt_at, display=True)
+            return manual_mark(entries[row['id']], options.get(row['id']), user_prompt_at, display=True)
         except injected_prompts.ReceiptsUnreadable:
+            return None
+    for row, holds in zip(roots, each(mark, roots)):
+        if holds is None:
             continue  # unknown: neither Done nor a Done mark on this read
+        pane = row['id']
+        marks, entry = options.get(pane), entries[pane]
         # Replay that decision in is_done without a second transcript read.
         read_prompt = (lambda _: 0) if holds else (lambda _: float('inf'))
         if holds:

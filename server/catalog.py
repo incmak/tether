@@ -124,6 +124,7 @@ def transcript_skills(transcript):
         with open(transcript, 'rb') as handle:
             handle.seek(offset)
             data = handle.read(size - offset)
+        found = dict(found)  # other threads may still read the last one
         end = data.rfind(b'\n') + 1  # leave a half-written last line for the next call
         for line in data[:end].splitlines():
             if b'"skill_listing"' not in line:

@@ -14,6 +14,7 @@ This module owns:
 - Socket-only writes (prompt, stop/cancel, approval answer, question answer, model/effort/mode, close).
 """
 from copy import deepcopy
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
@@ -33,8 +34,11 @@ import acp_jsonrpc
 import agy_acp_host
 import antigravity_provider
 import claude_acp
+import codex_acp
+import held_messages
 import paths
 import procinfo
+import shell_log
 
 CHANNEL = 'acp'
 PILOT_LABEL = 'Antigravity, structured (pilot)'
@@ -42,8 +46,8 @@ FILE_EDITS_LABEL = ('File edits run without asking in this mode, except some sen
                     '.env at the folder root; commands ask.')
 TRUST_REFUSAL = 'Trust this folder in a terminal Antigravity tab first.'
 SCREEN_WRITE_REFUSED = 'This tab uses a direct connection and does not accept terminal key writes.'
-# Only Claude tabs can change their connection (B1774), so only they get the way out (B1788).
-CLAUDE_SCREEN_WRITE_REFUSED = ('This needs the Claude terminal screen, and this tab uses a direct connection. '
+# Only Claude and Codex tabs can change their connection (B1774), so only they get the way out (B1788).
+SWITCH_SCREEN_WRITE_REFUSED = ('This needs the terminal screen, and this tab uses a direct connection. '
                                'Choose Switch to terminal in the tab menu, then try again.')
 # Claude's /mcp panel is where a server is signed in to. Without a screen Claude prints only a count and no link.
 CLAUDE_MCP_REFUSED = ('A direct connection cannot sign in to MCP servers or manage them. '
@@ -67,7 +71,7 @@ def _is_custom_run(run):
 
 _PANE = re.compile(r'%\d+')
 _INSTANCE = re.compile(r'[0-9a-f]{32}')
-_PYTHON = re.compile(r'python3(\.\d+)?')
+_PYTHON = re.compile(r'python3(\.\d+t?)?')
 _MODEL_EFFORT_SUFFIX = re.compile(r'^(.+)-(low|medium|high|xhigh)$')
 _USER_INPUT_TOOLS = frozenset({'ask_question', 'ask_user_question', 'askuserquestion', 'request_user_input'})
 _APPROVAL_TOKEN = re.compile(r'^acp:([0-9a-f]{32}):([0-9a-f]{32})$')
@@ -115,31 +119,39 @@ def server_config():
     return host, port, script
 
 
+# Agents that run below an ACP adapter, and how start messages name their direct tabs.
+ADAPTED = {'claude': 'Direct Claude', 'codex': 'Direct Codex'}
+STOP_TURN_SECONDS = 5  # how long Stop waits for a Codex turn to end
+STOP_SETTLE_SECONDS = 2  # and then for commands of that turn that the adapter names late
+EFFORT_IDS = {'claude': 'effort', 'codex': 'reasoning_effort'}
+
+
 def is_acp(entry):
     return isinstance(entry, dict) and entry.get('agent_channel') == CHANNEL
 
 
 def screen_write_refused(entry):
     """Why a direct tab refuses a write that needs a terminal screen."""
-    return CLAUDE_SCREEN_WRITE_REFUSED if entry.get('agent') == 'claude' else SCREEN_WRITE_REFUSED
+    return SWITCH_SCREEN_WRITE_REFUSED if entry.get('agent') in ADAPTED else SCREEN_WRITE_REFUSED
 
 
 def agent_name(source):
-    """'Claude' or 'Antigravity' for a discover entry or a host snapshot."""
-    return 'Claude' if 'claude' in (source.get('agent'), source.get('program')) else 'Antigravity'
+    """'Claude', 'Codex' or 'Antigravity' for a discover entry or a host snapshot."""
+    known = (source.get('agent'), source.get('program'))
+    return 'Claude' if 'claude' in known else 'Codex' if 'codex' in known else 'Antigravity'
 
 
 def start_name(agent):
     """How start messages name the program behind a direct tab."""
-    return 'Direct Claude' if agent == 'claude' else 'Antigravity ACP'
+    return ADAPTED.get(agent, 'Antigravity ACP')
 
 
 def row_fields(entry):
-    """What a tab row tells the UI about its ACP channel. can_direct: a terminal Claude tab that can switch to one."""
+    """What a tab row tells the UI about its ACP channel. can_direct: a terminal tab that can switch to one."""
     if not is_acp(entry):
-        import claude_acp
-        return {'can_direct': True} if (entry.get('agent') == 'claude' and entry.get('writable')
-                                        and not claude_acp.refusal()) else {}
+        module = {'claude': claude_acp, 'codex': codex_acp}.get(entry.get('agent'))
+        return {'can_direct': True} if (module and entry.get('writable') and not entry.get('codex_profile')
+                                        and not module.refusal()) else {}
     note = entry.get('acp_note') or (FILE_EDITS_LABEL if entry.get('agent') == 'antigravity' else '')
     return {'agent_channel': CHANNEL, **({'acp_note': note} if note else {})}
 
@@ -174,6 +186,10 @@ def require_trusted(cwd, *, credential=None, settings=None, agent='antigravity')
         if not claude_acp.trusted(cwd, settings):
             raise ValueError(claude_acp.NOT_TRUSTED.format(cwd=cwd))
         return
+    if agent == 'codex':
+        if not codex_acp.trusted(cwd):
+            raise ValueError(codex_acp.NOT_TRUSTED.format(cwd=cwd))
+        return
     if not is_trusted(cwd, credential=credential, settings=settings):
         raise ValueError(TRUST_REFUSAL)
 
@@ -201,7 +217,7 @@ def is_host_process(pid):
 def host_agent(pid):
     """The agent a host process runs, from its own command line."""
     args = _argv_strings(pid)
-    return 'claude' if ('--agent', 'claude') in zip(args, args[1:]) else 'antigravity'
+    return next((agent for agent in ADAPTED if ('--agent', agent) in zip(args, args[1:])), 'antigravity')
 
 
 def pane_agent(pane):
@@ -212,7 +228,8 @@ def pane_agent(pane):
     except OSError:
         return 'antigravity'
     hosts = [info for path in files if (info := _read_ready_file(path, rdir)) and info['pane'] == pane]
-    return 'claude' if any(host_agent(info['pid']) == 'claude' for info in hosts) else 'antigravity'
+    found = {host_agent(info['pid']) for info in hosts}
+    return next((agent for agent in ADAPTED if agent in found), 'antigravity')
 
 
 def is_acp_agy_process(pid):
@@ -232,7 +249,7 @@ def find_host_in_tree(pane_pid, processes, tree):
     """Return (host_pid, agent_pid) for an ACP pane's process tree, or (None, None).
 
     Requires a real `agy_acp_host.py` process in `tree`; a bare `agy acp` child under a normal TUI tab never
-    classifies the pane as ACP. `agent_pid` (agy, or Claude below its adapter) is selected only from descendants of `host_pid`.
+    classifies the pane as ACP. `agent_pid` (agy, or the agent below its adapter) is selected only from descendants of `host_pid`.
     """
     def depth(pid, root=pane_pid):
         steps = 0
@@ -258,9 +275,15 @@ def find_host_in_tree(pane_pid, processes, tree):
     host_pid = min(hosts, key=lambda p: (depth(p), p), default=None)
     if host_pid is None:
         return None, None
-    claude = host_agent(host_pid) == 'claude'
+    agent = host_agent(host_pid)
+
+    def runs(pid):
+        if agent == 'claude':
+            return claude_acp.is_claude(pid)
+        return processes[pid][1] in (('codex',) if agent == 'codex' else ('agy', 'exe'))
+
     agent_pids = [pid for pid in tree if pid in processes and is_descendant(pid, host_pid)
-                  and (claude_acp.is_claude(pid) if claude else processes[pid][1] in ('agy', 'exe'))]
+                  and runs(pid)]
     agent_pid = min(agent_pids, key=lambda p: (depth(p, host_pid), p), default=None)
     return host_pid, agent_pid
 
@@ -550,6 +573,8 @@ class HostSession:
                     if p.get('approval_id') != aid
                     and not (aid is None and type(p.get('request_id')) is type(rid) and p.get('request_id') == rid)
                 ]
+            elif kind == 'queue' and isinstance(event.get('queue'), list):
+                self._snapshot['queue'] = deepcopy(event['queue'])
             elif kind == 'config' and isinstance(event.get('config_options'), list):
                 self._snapshot['config_options'] = deepcopy(event['config_options'])
             elif kind == 'update' and isinstance(event.get('update'), dict):
@@ -760,8 +785,8 @@ def _flat_choices(option):
 
 
 def _effort_option(options):
-    """agy names the effort option 'thought_level', the Claude adapter 'effort'."""
-    return _find_config(options, 'thought_level') or _find_config(options, 'effort')
+    """agy names the effort option 'thought_level', the Claude adapter 'effort', the Codex adapter 'reasoning_effort'."""
+    return _find_config(options, 'thought_level') or _find_config(options, 'effort') or _find_config(options, 'reasoning_effort')
 
 
 def current_mode(snapshot):
@@ -773,6 +798,17 @@ def current_mode(snapshot):
     if isinstance(modes, dict) and isinstance(modes.get('currentModeId'), str):
         return modes['currentModeId']
     return None
+
+
+def in_plan(snapshot):
+    """True when a direct Codex chat is in Plan mode. Its permission mode (current_mode) stays set beside it."""
+    opt = _find_config((snapshot or {}).get('config_options'), codex_acp.PLAN_CONFIG)
+    return bool(opt) and opt.get('currentValue') == 'plan'
+
+
+def shown_mode(snapshot):
+    """The mode that the user sees: Plan, or the permission mode."""
+    return 'plan' if in_plan(snapshot) else current_mode(snapshot)
 
 
 def mode_key(entry, mode):
@@ -808,14 +844,14 @@ def discover_pane(pane, *, allowed_pids=None, agy_root=None, runtime_dir=None, p
         return {
             'agent': agent,
             'agent_channel': CHANNEL,
-            **({} if agent == 'claude' else {'acp_note': FILE_EDITS_LABEL}),
+            **({} if agent in ADAPTED else {'acp_note': FILE_EDITS_LABEL}),
             'writable': False,
             'pending_conversation': True,
         }
     snap = sess.snapshot()
     session_id = snap.get('session_id')
     state = snap.get('state')
-    mode = current_mode(snap)
+    mode = shown_mode(snap)
     agent_info = snap.get('agent') if isinstance(snap.get('agent'), dict) else {}
     version = agent_info.get('version') if isinstance(agent_info.get('version'), str) else None
     out = {
@@ -824,17 +860,19 @@ def discover_pane(pane, *, allowed_pids=None, agy_root=None, runtime_dir=None, p
         'acp_instance': snap['instance'],
         'acp_socket': sess.socket_path,
         'acp_pid': snap.get('pid'),
-        **({} if agent == 'claude' else {'acp_note': FILE_EDITS_LABEL, 'agy_root': str(root)}),
+        **({} if agent in ADAPTED else {'acp_note': FILE_EDITS_LABEL, 'agy_root': str(root)}),
         'writable': bool(session_id) and state not in ('closing', 'exited'),
-        'busy': state == 'working' or snap.get('turn') is not None,
+        'busy': state == 'working' or snap.get('turn') is not None or _next_queued(snap) is not None,
     }
     if mode:
-        out['acp_mode' if agent == 'claude' else 'agy_mode'] = mode_key({'agent': agent}, mode)
-    if version and agent != 'claude':  # The Claude host reports its adapter's version, not Claude Code's.
+        out['acp_mode' if agent in ADAPTED else 'agy_mode'] = mode_key({'agent': agent}, mode)
+    if version and agent not in ADAPTED:  # These hosts report the adapter's version, not the agent's.
         out['agent_version'] = version
     if session_id:
         out['thread'] = session_id
-        if agent == 'claude':
+        if agent == 'codex':
+            pass  # agents.discover has the thread database open, which names the rollout
+        elif agent == 'claude':
             import agents
             out['transcript'] = str(agents.claude_transcript(snap['cwd'], session_id))
         else:
@@ -859,6 +897,39 @@ def is_user_input_permission(pending_entry):
         return True
     kind = str(tc.get('kind') or '').strip().lower()
     return kind in ('question', 'user_input', 'ask_user_question')
+
+
+def _add_path(lines, path):
+    """Name a file in full. A part of another name, or the same name in another folder, does not count as shown."""
+    if isinstance(path, str) and path and path not in '\n'.join(lines).split('\n'):
+        lines.append(path)
+
+
+def _codex_scope(tool_call, raw):
+    """What a Codex approval covers besides its command or its changes: hosts, permissions and every path."""
+    lines = []
+    for item in tool_call.get('content') if isinstance(tool_call.get('content'), list) else []:
+        inner = item.get('content') if isinstance(item, dict) else None
+        if isinstance(inner, dict) and isinstance(inner.get('text'), str) and inner['text'].strip():
+            lines.append(inner['text'].strip())
+    if isinstance(raw.get('url'), str):
+        _add_path(lines, raw['url'])
+    asked = raw.get('additionalPermissions') or raw.get('permissions')  # with a command, or a request of its own
+    files = asked.get('fileSystem') if isinstance(asked, dict) else None
+    files = {key: value for key, value in files.items() if isinstance(value, list)} if isinstance(files, dict) else {}
+    named = [(access, path) for access in ('read', 'write') for path in files.get(access, ())]
+    named += [(entry.get('access'), entry['path'].get('path')) for entry in files.get('entries', ())
+              if isinstance(entry, dict) and isinstance(entry.get('path'), dict) and entry['path'].get('type') == 'path']
+    named = [(access, path) for access, path in named if isinstance(access, str) and isinstance(path, str)]
+    lines += dict.fromkeys(f'{access} {path}' for access, path in named)
+    shown = {path for _, path in named}
+    for place in tool_call.get('locations') if isinstance(tool_call.get('locations'), list) else []:
+        path = place.get('path') if isinstance(place, dict) else None
+        if isinstance(path, str) and path not in shown:
+            _add_path(lines, path)
+    if tool_call.get('truncated'):
+        lines.append('This request is too large to show in full.')
+    return lines
 
 
 def _format_tool_call_text(tool_call, name_of_agent='Antigravity'):
@@ -891,20 +962,31 @@ def _format_tool_call_text(tool_call, name_of_agent='Antigravity'):
         elif name:
             lines.append(name)
         path = raw.get('Path') or raw.get('path')
-        if isinstance(path, str) and path and path not in '\n'.join(lines):
-            lines.append(path)
+        _add_path(lines, path)
         content = tool_call.get('content')
         if isinstance(content, list):
-            for item in content[:3]:
-                if isinstance(item, dict) and item.get('type') == 'diff':
-                    old_t = item.get('oldText')
-                    new_t = item.get('newText')
-                    if isinstance(old_t, str) and old_t:
-                        lines.append('--- ' + old_t[:600])
-                    if isinstance(new_t, str) and new_t:
-                        lines.append('+++ ' + new_t[:600])
+            diffs = [item for item in content if isinstance(item, dict) and item.get('type') == 'diff']
+            for item in diffs:
+                _add_path(lines, item.get('path'))
+            for item in diffs[:3]:
+                for mark, change in (('--- ', item.get('oldText')), ('+++ ', item.get('newText'))):
+                    if isinstance(change, str) and change:
+                        lines.append(mark + change[:600] + ('…' if len(change) > 600 else ''))
+            if len(diffs) > 3:
+                lines.append(f'… and {len(diffs) - 3} more changes')
+    if name_of_agent == 'Codex':
+        shown = '\n'.join(lines).split('\n')
+        scope = [line for line in _codex_scope(tool_call, raw) if line not in shown]
+        lines[1:1] = scope  # before the change texts, which can be long
     text = '\n'.join(line for line in lines if line).strip()
     return text or f'{name_of_agent} requests permission.'
+
+
+def _plan_text(tool_call):
+    """The plan that Codex asks to implement (codex-acp PlanReviewReporter), or ''."""
+    raw = tool_call.get('rawInput') if isinstance(tool_call, dict) and tool_call.get('kind') == 'switch_mode' else None
+    plan = raw.get('plan') if isinstance(raw, dict) else None
+    return plan.strip() if isinstance(plan, str) else ''
 
 
 def _option_warning(opt):
@@ -935,6 +1017,9 @@ def _menu_revision(instance, session_id, approval_id, request_id, tool_call_id):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+CODEX_NOTE_HINT = 'Provide a different answer in the note field.'  # the card has no field with that name
+
+
 def _parse_elicitation_schema(elicitation):
     """Parse an ACP `elicitation/create` form schema (`qN` / `qN_other` or generic properties) into
     Tether AskBridge questions plus a reverse field map for building `content`."""
@@ -945,6 +1030,11 @@ def _parse_elicitation_schema(elicitation):
     # The free-text companion field: agy names it `q0_other`, the Claude adapter `question_0_custom`.
     other_companions = {base: k for k in keys for base, sep, tail in [k.rpartition('_')]
                         if tail in ('other', 'custom') and base in props}
+    # The Codex adapter marks its fields: a note names its question, and the title of a question is its text.
+    codex = {k: prop['_meta']['codex'] for k, prop in props.items() if isinstance(prop, dict)
+             and isinstance(prop.get('_meta'), dict) and isinstance(prop['_meta'].get('codex'), dict)}
+    other_companions.update({meta['questionId']: k for k, meta in codex.items()
+                             if meta.get('role') == 'user_note' and meta.get('questionId') in props})
     primary_keys = [k for k in keys if k not in other_companions.values()]
     if not primary_keys:
         primary_keys = keys
@@ -959,6 +1049,8 @@ def _parse_elicitation_schema(elicitation):
             continue
         title = str(prop.get('title') or '').strip()
         desc = str(prop.get('description') or '').strip()
+        if key in codex:
+            title, desc = desc, title
         if not desc and message and len(primary_keys) == 1 and other_companions.get(key) == f'{key}_custom':
             desc = message  # The Claude adapter puts a single question in the message; the title is its header.
         q_text = desc or title or (message if len(primary_keys) == 1 and message else key)
@@ -989,12 +1081,15 @@ def _parse_elicitation_schema(elicitation):
 
         options = []
         label_to_value = {}
+        note_value = None  # the option that Codex pairs with its note field
         seen_labels = set()
         for item in raw_opts:
             if isinstance(item, dict):
                 val = item.get('const', item.get('value', item.get('title')))
                 lbl = str(item.get('title') or item.get('label') or val or '').strip()
                 opt_desc = str(item.get('description') or '').strip()
+                if key in codex and opt_desc == CODEX_NOTE_HINT:
+                    opt_desc, note_value = '', val
             else:
                 val = item
                 lbl = str(item).strip()
@@ -1018,6 +1113,7 @@ def _parse_elicitation_schema(elicitation):
             'type': ptype or 'string',
             'multi': multi,
             'label_to_value': label_to_value,
+            'note_value': note_value,
         }
     return questions, field_map
 
@@ -1097,6 +1193,8 @@ def _build_elicitation_content(elicitation, answers):
                     # Explicit custom text MUST NEVER be matched against option labels (l2v).
                     if other_key:
                         content[other_key] = typed
+                        if desc['note_value'] is not None:
+                            content[key] = desc['note_value']
                     elif desc['type'] == 'integer':
                         try:
                             content[key] = int(typed)
@@ -1129,6 +1227,8 @@ def _build_elicitation_content(elicitation, answers):
                     content[key] = l2v[text]
                 elif other_key:
                     content[other_key] = text
+                    if desc['note_value'] is not None:
+                        content[key] = desc['note_value']
                 elif desc['type'] == 'integer':
                     try:
                         content[key] = int(text)
@@ -1154,6 +1254,57 @@ def _build_elicitation_content(elicitation, answers):
     return content
 
 
+def queue_entries(snap):
+    """The messages that wait in the host (B1930); [] for a host that started before it could queue."""
+    queue = snap.get('queue') if isinstance(snap, dict) else None
+    return [e for e in queue if isinstance(e, dict)] if isinstance(queue, list) else []
+
+
+def _next_queued(snap):
+    return next((e for e in queue_entries(snap) if not e.get('held')), None)
+
+
+def chat_queue(entry, *, pool=None):
+    """The waiting messages of a direct tab, as chat queue entries."""
+    sess = (pool or POOL).connect(entry['id'], expected_instance=entry.get('acp_instance'))
+    snap = sess.snapshot() if sess is not None and not sess.closed else {}
+    if not snap or entry.get('thread') and snap.get('session_id') != entry['thread']:
+        return []
+    # kind: the text keeps a leading "!", as in a Codex queue (queueMatch.ts). The page never shows the folder note.
+    return [{'id': e['id'], 'text': shell_log.strip_folder_note(e['text']), 'kind': 'queued',
+             'time': datetime.fromtimestamp(e['time'], timezone.utc).isoformat().replace('+00:00', 'Z'),
+             **({'held': True} if e.get('held') else {}), **({'unsure': True} if e.get('unsure') else {})}
+            for e in queue_entries(snap) + _shown_held(entry, snap)]
+
+
+def _shown_held(entry, snap):
+    try:
+        return tab_held(entry, snap)
+    except RuntimeError:
+        return []  # unreadable: nothing to show; sends, Stop and closing refuse (tab_held)
+
+
+def tab_held(entry, snap):
+    """The messages Tether keeps for this tab's conversation because its host could not queue them (B1944). An entry
+    for another host start is held: it is never sent to a host that did not refuse it. RuntimeError when Tether cannot
+    read them: a caller then must not send, close or report the tab finished."""
+    thread = entry.get('thread') or snap.get('session_id')
+    return [dict(e, held=e['held'] or e['instance'] != snap.get('instance'))
+            for e in held_messages.entries(entry['id']) if e['session'] == thread]
+
+
+def _with_held(entry, snap, status):
+    """A tab with a message that Tether keeps is not idle: it sends the message now, or the person decides on it."""
+    try:
+        held = tab_held(entry, snap)
+    except RuntimeError:  # unknown: a kept message may wait, so the tab does not close by itself
+        return dict(status, closeHold=status.get('closeHold') or 'unsent')
+    if not held or status.get('state') != 'Idle':
+        return status
+    status = dict(status, closeHold=status.get('closeHold') or 'unsent')
+    return dict(status, state='Working') if any(not e['held'] for e in held) else status
+
+
 def build_status(snap):
     """Convert a host snapshot into Tether's live_status dict (state, approval, attention, acp)."""
     if not isinstance(snap, dict):
@@ -1166,7 +1317,7 @@ def build_status(snap):
         'session_id': snap.get('session_id'),
         'turn': turn.get('token') if turn else None,
         'pending_count': len(pending),
-        **({} if agent_name(snap) == 'Claude' else {'note': FILE_EDITS_LABEL}),
+        **({'note': FILE_EDITS_LABEL} if agent_name(snap) == 'Antigravity' else {}),
     }
     if pending:
         req = pending[0]
@@ -1186,7 +1337,8 @@ def build_status(snap):
                         {'id': 'deny', 'label': 'Chat about this', 'tone': 'default'},
                     ],
                 }
-                summary = str(elicit.get('message') or questions[0]['question'])[:400]
+                # The message of Codex is the same for every question, so the question itself says more.
+                summary = str(agent_name(snap) != 'Codex' and elicit.get('message') or questions[0]['question'])[:400]
                 return {
                     'state': 'Input needed',
                     'approval': None,
@@ -1252,7 +1404,9 @@ def build_status(snap):
         approve_id = next((o['id'] for o in options if o.get('kind') == 'allow_once'), None)
         reject_id = next((o['id'] for o in options if o.get('kind') == 'reject_once'), None)
         text = _format_tool_call_text(req.get('tool_call'), agent_name(snap))
+        plan = _plan_text(req.get('tool_call')) if agent_name(snap) == 'Codex' else ''
         approval_card = {
+            **({'plan': {'id': token, 'text': plan}} if plan else {}),
             'id': token,
             'text_id': token,
             'text': text,
@@ -1272,7 +1426,7 @@ def build_status(snap):
         }
         return {'state': 'Approval', 'approval': approval_card, 'acp': acp_meta}
 
-    if state == 'working' or turn is not None:
+    if state == 'working' or turn is not None or _next_queued(snap):  # the host sends the queued message now
         out = {'state': 'Working', 'approval': None, 'acp': acp_meta}
         if snap.get('_working_text'):
             out['working'] = snap['_working_text']
@@ -1281,7 +1435,7 @@ def build_status(snap):
         tasks = snap.get('tasks') if isinstance(snap.get('tasks'), list) else []
         # Background work ends with the process, so a close, restart or switch asks first (helper_close reads both).
         hold = ({'closeHold': 'background', 'tasks': [f"{len(tasks)} background task{'s' if len(tasks) > 1 else ''}"]}
-                if tasks else {})
+                if tasks else {'closeHold': 'unsent'} if queue_entries(snap) else {})
         return {'state': 'Idle', 'approval': None, 'acp': acp_meta, **hold}
     return {'state': 'Unavailable', 'approval': None, 'acp': acp_meta}
 
@@ -1295,7 +1449,8 @@ def live_status(entry, *, fresh=True, pool=None, run=None):
     sess = pool.connect(entry['id'], expected_instance=entry.get('acp_instance'), allowed_pids=allowed)
     if sess is None:
         return {'state': 'Unavailable', 'approval': None}
-    return build_status(sess.snapshot(fresh=fresh))
+    snap = sess.snapshot(fresh=fresh)
+    return _with_held(entry, snap, build_status(snap))
 
 
 def finished_at(entry, *, pool=None):
@@ -1308,7 +1463,12 @@ def finished_at(entry, *, pool=None):
         return None
     snap = sess.snapshot(fresh=True)
     ended = snap.get('last_turn')
-    if (snap.get('state') != 'idle' or snap.get('turn') or snap.get('pending') or not isinstance(ended, dict)
+    try:
+        held = tab_held(entry, snap)
+    except RuntimeError:
+        return None  # a kept message may wait
+    if (snap.get('state') != 'idle' or snap.get('turn') or snap.get('pending') or queue_entries(snap)
+            or held or not isinstance(ended, dict)
             or ended.get('stop_reason') != 'end_turn' or ended.get('error')):
         return None
     at = ended.get('ended_at')
@@ -1319,7 +1479,7 @@ def active_mode(entry, *, pool=None):
     pool = pool or POOL
     sess = pool.connect(entry['id'], expected_instance=entry.get('acp_instance'))
     if sess is not None:
-        mode = current_mode(sess.snapshot())
+        mode = shown_mode(sess.snapshot())
         if mode:
             return mode_key(entry, mode)
     return entry.get('acp_mode') or entry.get('agy_mode')
@@ -1333,11 +1493,15 @@ def footer_info(entry, *, pool=None):
         return {'mode': mode} if mode else {}
     snap = sess.snapshot()
     result = {}
-    mode = current_mode(snap)
+    mode = shown_mode(snap)
     if mode:
         result['mode'] = mode_key(entry, mode)
-    model = current_model_label(snap)
-    if model:
+    if entry.get('agent') == 'codex':  # the ids, as a terminal tab shows them from its rollout
+        for key, option in (('model', _find_config(snap.get('config_options'), 'model')),
+                            ('effort', _effort_option(snap.get('config_options')))):
+            if option and option.get('currentValue'):
+                result[key] = option['currentValue']
+    elif model := current_model_label(snap):
         result['model'] = model
     if snap.get('_working_text'):
         result['running'] = {'title': snap['_working_text']}
@@ -1373,10 +1537,29 @@ def send_prompt(entry, message, *, proof=None, idle_only=False, pool=None, run=N
         raise RuntimeError('The message contains terminal control characters.')
     if entry.get('agent') == 'claude' and message.split(None, 1)[0] == '/mcp':
         raise RuntimeError(CLAUDE_MCP_REFUSED)
+    if entry.get('agent') == 'codex' and (command := message.split(None, 1)[0]) in codex_acp.TERMINAL_COMMANDS:
+        raise RuntimeError(codex_acp.TERMINAL_COMMAND_REFUSED.format(command=command))
+    if entry.get('agent') == 'codex' and command == '/plan':  # the adapter's own /plan toggles, and takes no text
+        if idle_only:
+            _, snap = _require_session(entry, pool=pool, fresh=True, run=run)
+            if snap.get('state') != 'idle' or snap.get('turn') is not None or _next_queued(snap):
+                raise RuntimeError(f'{agent_name(entry)} is working. Wait for the turn to end.')
+        set_mode(entry, 'plan', pool=pool, run=run)
+        message = message.strip()[len(command):].strip()
+        if not message:
+            if proof is not None:
+                proof['delivered'] = True
+            return 'submitted'
     sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
-    if idle_only and (snap.get('state') != 'idle' or snap.get('turn') is not None):
+    can_queue = 'queue' in snap
+    # A message that Tether keeps for a host that cannot queue goes out first (B1944).
+    waiting = not can_queue and any(not e['held'] for e in tab_held(entry, snap))
+    if idle_only and (snap.get('state') != 'idle' or snap.get('turn') is not None or _next_queued(snap) or waiting):
         raise RuntimeError(f'{agent_name(entry)} is working. Wait for the turn to end.')
-    reply = sess.call('prompt', timeout=15.0, session=snap['session_id'], text=message)
+    if waiting:
+        return _keep(entry, snap, message, proof)
+    reply = sess.call('prompt', timeout=15.0, session=snap['session_id'], text=message,
+                      **({'queue': True} if can_queue and not idle_only else {}))
     if reply is None or reply.get('code') == 'outcome_unknown':  # None: a reply raced the deadline
         raise PromptUncertain((reply or {}).get('error') or f'{agent_name(entry)} did not confirm the prompt in time.')
     if not isinstance(reply, dict) or reply.get('ok') is not True:
@@ -1384,10 +1567,106 @@ def send_prompt(entry, message, *, proof=None, idle_only=False, pool=None, run=N
         msg = (reply.get('error') if isinstance(reply, dict) else None) or f'Could not send prompt to {agent_name(entry)}.'
         if code == 'stale':
             raise HostStale(msg)
+        if code == 'busy' and not can_queue and not idle_only:
+            return _keep(entry, snap, message, proof)
         raise RuntimeError(msg)
     if proof is not None:
         proof['delivered'] = True
-    return 'submitted'
+    return 'queued' if (reply.get('result') or {}).get('queued') else 'submitted'
+
+
+def _keep(entry, snap, message, proof):
+    """A host that started before hosts could queue refused the message: Tether keeps it and sends it when the turn
+    ends (B1944). A message it cannot keep is refused."""
+    held_messages.add(entry['id'], snap['instance'], snap['session_id'], message)
+    if proof is not None:
+        proof['delivered'] = True
+    return 'queued'
+
+
+def unqueue(entry, *, id=None, held=False, pool=None, run=None):
+    """Take back one waiting message by id, or every message that will not be sent (``held``). Returns
+    {'text', 'unsure'}. The host, or Tether for a host that cannot queue, gives each message out once."""
+    if isinstance(id, str) and id.startswith('tether-'):
+        thread = entry.get('thread')
+        _sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)  # the live chat decides, or nothing
+        live = snap.get('session_id')
+        if not live or (thread and live != thread):
+            raise HostStale('This tab now shows another chat. Reload it.')
+        if (taken := held_messages.take(entry['id'], id, session=live)) is None:
+            raise HostStale('This message is no longer in the queue.')
+        return taken
+    sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
+    if 'queue' not in snap:
+        return held_messages.take(entry['id'], session=snap.get('session_id')) if held else {'text': '', 'unsure': False}
+    reply = sess.call('unqueue', timeout=15.0, session=snap['session_id'], **({'held': True} if held else {'message': id}))
+    if not isinstance(reply, dict) or reply.get('ok') is not True:
+        msg = (reply.get('error') if isinstance(reply, dict) else None) or 'Could not take the message back.'
+        raise (HostStale if (reply or {}).get('code') == 'stale' else RuntimeError)(msg)
+    return reply['result']
+
+
+def take_unsent(entry, **options):
+    """After a Stop: the queued messages it held, for the message box. They stay in the tab as "Not sent" when the host
+    does not give them now, or when one may already have reached the agent."""
+    try:
+        _sess, snap = _require_session(entry, fresh=True, **options)
+        if 'queue' not in snap:
+            held_messages.hold_all(entry['id'])
+            snap = dict(snap, queue=tab_held(entry, snap))  # what Tether keeps for this host (B1944)
+        if not queue_entries(snap) or any(e.get('unsure') for e in queue_entries(snap)):
+            return {}
+        return {'restored': unqueue(entry, held=True, **options)['text']}
+    except (HostError, RuntimeError):
+        return {}
+
+
+_UNREACHED = {}  # pane -> deliveries in a row that could not reach the host
+
+
+def deliver_held(entry, *, pool=None, run=None):
+    """Send the first message that Tether keeps for a host that cannot queue (B1944), once its turn has ended and
+    nothing waits for an answer. The caller holds SEND_LOCK. Like the host queue, a send that may have reached the agent
+    is never repeated: the message is then held, and the person decides."""
+    pane = entry['id']
+    waiting = [e for e in held_messages.entries(pane) if not e['held']]
+    if not waiting:
+        return None
+    try:
+        sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
+        _UNREACHED.pop(pane, None)
+    except HostStale:
+        held_messages.hold_all(pane)  # the conversation changed: a message never goes to another one
+        return 'held'
+    except HostError:
+        _UNREACHED[pane] = _UNREACHED.get(pane, 0) + 1
+        if _UNREACHED[pane] >= 30:  # about 30 s: the host has gone
+            _UNREACHED.pop(pane, None)
+            held_messages.hold_all(pane)
+            return 'held'
+        return None
+    first = waiting[0]
+    if 'queue' in snap or first['instance'] != snap.get('instance') or first['session'] != snap.get('session_id'):
+        held_messages.hold_all(pane)  # another host start than the one that refused it
+        return 'held'
+    if snap.get('state') != 'idle' or snap.get('turn') is not None or snap.get('pending'):
+        return None
+    if not held_messages.update(pane, first['id'], sending=True):
+        held_messages.update(pane, first['id'], sending=False, held=True)  # a crash now would hide that it was sent
+        return 'held'
+    try:
+        reply = sess.call('prompt', timeout=15.0, session=snap['session_id'], text=first['text'])
+    except (OSError, TimeoutError, RuntimeError):
+        reply = None
+    if isinstance(reply, dict) and reply.get('ok') is True:
+        held_messages.remove(pane, first['id'])
+        return 'sent'
+    code = reply.get('code') if isinstance(reply, dict) else None
+    if code == 'busy':  # the agent started a turn by itself: send after it
+        held_messages.update(pane, first['id'], sending=False)
+        return None
+    held_messages.update(pane, first['id'], sending=False, held=True, unsure=code in (None, 'outcome_unknown'))
+    return 'held'
 
 
 def stop_turn(entry, *, turn=None, pool=None, run=None):
@@ -1400,6 +1679,9 @@ def stop_turn(entry, *, turn=None, pool=None, run=None):
         raise HostStale(f'{agent_name(entry)} is not running a turn.')
     if live_turn['token'] != turn:
         raise HostStale('That turn has already ended.')
+    # As the host does with its queue: after Stop nothing is sent by itself, also after a server restart.
+    if not held_messages.hold_all(entry['id']):
+        raise RuntimeError('Tether could not save the queued messages, so it did not stop the turn. Try again.')
     reply = sess.call('cancel', timeout=15.0, session=snap['session_id'], turn=turn)
     if not isinstance(reply, dict) or reply.get('ok') is not True:
         code = reply.get('code') if isinstance(reply, dict) else 'error'
@@ -1407,16 +1689,49 @@ def stop_turn(entry, *, turn=None, pool=None, run=None):
         if code in ('stale', 'turn_ended'):
             raise HostStale(msg)
         raise RuntimeError(msg)
+    if entry.get('agent') == 'codex':
+        _stop_turn_commands(entry, sess, snap['session_id'], turn, live_turn['started_at'])
     return reply.get('result') or {}
 
 
+def _stop_turn_commands(entry, sess, session, turn, since):
+    """End the commands that a stopped Codex turn started. Codex keeps them running as background terminals.
+
+    The adapter names such a command only after the turn ended, so Tether keeps looking for a moment. Commands of
+    earlier turns stay: the user can have asked for them, for example a development server."""
+    def running(snap):
+        return (snap.get('turn') or {}).get('token')
+
+    def left(snap):
+        return [task for task in snap.get('tasks') or []
+                if (task['turn'] == turn if task.get('turn') else task.get('started_at', 0) >= since)]
+
+    deadline = time.monotonic() + STOP_TURN_SECONDS
+    while running(snap := sess.snapshot(fresh=True)) == turn:
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'{agent_name(entry)} has not confirmed the stop. Its turn can still be running.')
+        time.sleep(.1)
+    settled, asked = time.monotonic() + STOP_SETTLE_SECONDS, set()
+    while True:
+        for task in left(snap):
+            if task.get('can_stop') and task['id'] not in asked:
+                asked.add(task['id'])  # one failure must not keep the next command running: the check below reports it
+                sess.call('stop_task', timeout=5.0, session=session, task_id=task['id'])
+        if time.monotonic() >= settled:
+            break
+        time.sleep(.2)
+        snap = sess.snapshot(fresh=True)
+    if names := [task['name'][:80] for task in left(sess.snapshot(fresh=True))]:
+        raise RuntimeError(f'{agent_name(entry)} stopped, but its command still runs: {"; ".join(names)[:400]}')
+
+
 def stop_task(entry, task_id, *, pool=None, run=None):
-    """Stop one background task of a direct Claude tab. Returns only after Claude confirms the stop."""
+    """Stop one background task of a direct Claude or Codex tab. Returns only after the agent confirms the stop."""
     sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
     reply = sess.call('stop_task', timeout=15.0, session=snap['session_id'], task_id=task_id)
     if isinstance(reply, dict) and reply.get('code') == 'invalid':  # the host started before it knew this operation
         raise RuntimeError('This tab started before Tether could stop tasks on a direct connection. Restart the tab '
-                           'or choose Switch to terminal in the tab menu when Claude is idle.')
+                           'or choose Switch to terminal in the tab menu when it is idle.')
     if not isinstance(reply, dict) or reply.get('ok') is not True:
         msg = (reply.get('error') if isinstance(reply, dict) else None) or \
             f'{agent_name(entry)} did not confirm the stop in time. The task may still stop.'
@@ -1696,15 +2011,23 @@ def set_mode(entry, mode, *, pool=None, run=None):
     if mode_opt is None:
         raise RuntimeError(f'{agent_name(entry)} did not expose mode options.')
     offered = [c['value'] for c in _flat_choices(mode_opt)]
+    planning = entry.get('agent') == 'codex' and _find_config(opts, codex_acp.PLAN_CONFIG) is not None
+    if planning:
+        offered.append('plan')
     if isinstance(mode, str) and entry.get('agent') == 'claude':
         mode = claude_acp.MODE_IDS.get(mode, mode)
     if not isinstance(mode, str) or mode not in offered:
         raise ValueError(f"Choose one of: {', '.join(mode_key(entry, item) for item in offered)}.")
-    reply = sess.call('set_config', timeout=35.0, session=snap['session_id'], config_id='mode', value=mode)
-    if not isinstance(reply, dict) or reply.get('ok') is not True:
-        raise RuntimeError((reply.get('error') if isinstance(reply, dict) else None) or 'Could not change mode.')
-    updated = (reply.get('result') or {}).get('config_options') or opts
-    return {'mode': mode_key(entry, current_mode({'config_options': updated}) or mode), 'config_options': updated}
+    if planning and mode == 'plan':
+        changes = [(codex_acp.PLAN_CONFIG, 'plan')]
+    else:  # the permission mode first: Plan mode must not end under a looser one than the user chose
+        changes = [('mode', mode), *([(codex_acp.PLAN_CONFIG, 'default')] if planning and in_plan(snap) else [])]
+    for config_id, value in changes:
+        reply = sess.call('set_config', timeout=35.0, session=snap['session_id'], config_id=config_id, value=value)
+        if not isinstance(reply, dict) or reply.get('ok') is not True:
+            raise RuntimeError((reply.get('error') if isinstance(reply, dict) else None) or 'Could not change mode.')
+        opts = (reply.get('result') or {}).get('config_options') or opts
+    return {'mode': mode_key(entry, shown_mode({'config_options': opts}) or mode), 'config_options': opts}
 
 
 def close_host(pane, *, expected_instance=None, allowed_pids=None, run=None, timeout=5.0, wait_exit=2.0, pool=None,
@@ -1765,7 +2088,7 @@ def split_model_effort(model, effort=None):
 
 def host_command(cwd, *, pane, resume=None, model=None, effort=None, mode=None, full_auto=False,
                  credential=None, agy_binary=None, runtime_dir=None, settings=None,
-                 port=None, tether_host=None, server_script=None, agent='antigravity'):
+                 port=None, tether_host=None, server_script=None, agent='antigravity', plan=False):
     """Build the shell command that launches `server/agy_acp_host.py` inside a tmux pane."""
     if credential not in (None, antigravity_provider.VERTEX):
         raise ValueError(UNSUPPORTED_CREDENTIAL)
@@ -1784,8 +2107,8 @@ def host_command(cwd, *, pane, resume=None, model=None, effort=None, mode=None, 
         '--server-script', str(script),
         '--runtime-dir', rdir,
     ]
-    if agent == 'claude':
-        argv += ['--agent', 'claude']
+    if agent in ADAPTED:
+        argv += ['--agent', agent]
     if resume:
         argv += ['--resume', resume]
     if agy_binary:
@@ -1796,13 +2119,15 @@ def host_command(cwd, *, pane, resume=None, model=None, effort=None, mode=None, 
         argv.append('--full-auto')
     if settings is not None:
         argv += ['--settings', os.fspath(settings)]
-    acp_model, acp_effort = (model, effort) if agent == 'claude' else split_model_effort(model, effort)
+    acp_model, acp_effort = (model, effort) if agent in ADAPTED else split_model_effort(model, effort)
     if acp_model:
         argv += ['--config', f'model={acp_model}']
     if acp_effort:
-        argv += ['--config', f"{'effort' if agent == 'claude' else 'thought_level'}={acp_effort}"]
+        argv += ['--config', f"{EFFORT_IDS.get(agent, 'thought_level')}={acp_effort}"]
     if mode:
         argv += ['--config', f'mode={mode}']
+    if plan:
+        argv += ['--config', f'{codex_acp.PLAN_CONFIG}=plan']
     return shlex.join(argv)
 
 

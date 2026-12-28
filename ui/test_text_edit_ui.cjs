@@ -83,6 +83,19 @@ async function main() {
       await new Promise(resolve => setTimeout(resolve))
       ;[...document.querySelectorAll('.text-viewer[open] button')].find(button => button.textContent === name).click()
     }, [text, name])
+    // Whether leaving the page now would warn. After an edit it asks in the next task, before the editor's 150 ms change report.
+    const warns = (edit = null) => page.evaluate(async edit => {
+      if (edit) {
+        const doc = document.querySelector('.text-viewer[open] :is(.rich-doc, .cm-content)')
+        doc.focus()
+        getSelection().selectAllChildren(doc.lastElementChild)
+        getSelection().collapseToEnd()
+        await new Promise(resolve => setTimeout(resolve))
+        document.execCommand('insertText', false, edit)
+        await new Promise(resolve => setTimeout(resolve))
+      }
+      return !dispatchEvent(new Event('beforeunload', { cancelable: true }))
+    }, edit)
     const check = async (name, run) => {
       disk = { '/n/a.md': NOTE, '/n/b.md': 'Note B\n' }; writes = []; hold = {}; confirms = []; accept = true
       await page.goto('http://fixture.invalid/chat/')
@@ -218,6 +231,55 @@ async function main() {
       read.release()
       await button('Saved').waitFor()
       assert.equal(disk['/n/a.md'], NOTE + 'mine')
+    })
+    for (const view of ['Rich', 'Source']) await check(`leaving the page warns at once after typing in ${view}, and only with unsaved text`, async () => {
+      const editor = view === 'Rich' ? rich : source
+      await show('/n/a.md')
+      if (view === 'Source') await toSource()
+      assert.equal(await warns(), false, 'nothing changed')
+      assert.equal(await warns(' fast'), true, 'just typed')
+      assert.match(await editor.textContent(), /fast/)
+      await button('Save').and(page.locator(':enabled')).waitFor()
+      assert.equal(await warns(), true, 'typed a while ago')
+      await editor.focus()
+      await page.keyboard.press('ControlOrMeta+z')
+      assert.doesNotMatch(await editor.textContent(), /fast/)
+      assert.equal(await warns(), false, 'undone')
+      await type(editor, ' kept')
+      if (view === 'Rich') await toSource(); else await toRich()
+      assert.equal(await warns(), true, 'carried to the other view')
+      await button('Save').click()
+      await button('Saved').waitFor()
+      assert.equal(await warns(), false, 'saved')
+      assert.equal(await warns(' more'), true, 'typed after a save')
+      await button('Done').click()
+      await page.locator('.text-viewer[open]').waitFor({ state: 'detached' })
+      assert.equal(await warns(), false, 'done')
+    })
+    await check('text typed in Rich and undone as a save ends leaves nothing to save', async () => {
+      await show('/n/a.md')
+      await toSource()
+      await type(source, 'first')
+      const save = holdNext('save')
+      await button('Save').click()
+      await save.seen
+      await toRich()
+      // The save ends between the edit and its undo, all inside the editor's 150 ms.
+      await page.evaluate(() => {
+        const answer = Response.prototype.json
+        Response.prototype.json = async function () {
+          const data = await answer.call(this)
+          const doc = document.querySelector('.rich-doc')
+          doc.focus()
+          document.execCommand('insertText', false, 'x')
+          setTimeout(() => doc.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, metaKey: /Mac/.test(navigator.platform), bubbles: true, cancelable: true })), 60)
+          return data
+        }
+      })
+      save.release()
+      await button('Saved').and(page.locator(':disabled')).waitFor()
+      assert.equal(disk['/n/a.md'], NOTE + 'first')
+      assert.match(await rich.textContent(), /^one/)
     })
     if (failures.length) throw new Error(`${failures.length} failed: ${failures.join('; ')}`)
     console.log('Text editor: no typed text is lost or written to another file')

@@ -96,6 +96,16 @@ const swipePositions = new WeakMap<HTMLElement, { fromId: string; toId: string |
 interface TabSnapshot { strip: string; active: string; scroll: number; tabs: Map<string, TabPosition>; pill?: TabPosition }
 // Chat remounts when its pane changes. Retain geometry so closing the active tab can still animate.
 const closedTabPositions = new Map<string, TabSnapshot>()
+// B1861: what a strip showed after its last scroll or layout. Keys outlive a control that moves to another stack.
+// `at` has the place of each control on screen, also of those cut at an edge. `full` has the controls fully in view.
+interface StripView { strip: string; pane: string; fit?: string; shown?: string; at: Map<string, number>; full: Set<string> }
+const controlKey = (control: HTMLElement) => control.dataset.pane ?? `stack:${control.dataset.groupDrop}`
+/** The scroll that leaves the most controls at the place on screen they had; of equals, the one nearest to `scroll`. */
+function steadyScroll(scroll: number, was: Map<string, number>, now: Map<string, number>): number {
+  const scrolls = [...was].flatMap(([id, x]) => { const left = now.get(id); return left === undefined ? [] : [left - x] })
+  const votes = (value: number) => scrolls.filter(other => Math.abs(other - value) <= 1).length
+  return scrolls.sort((a, b) => votes(b) - votes(a) || Math.abs(a - scroll) - Math.abs(b - scroll))[0] ?? scroll
+}
 const positionOf = (element: HTMLElement): TabPosition => {
   const cell = element.closest<HTMLElement>('.workspace-tab-cell')
   return { left: element.offsetLeft + (cell?.offsetLeft ?? 0), top: element.offsetTop + (cell?.offsetTop ?? 0),
@@ -188,6 +198,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     ]).join(' '),
   } : undefined
   const positions = useRef<TabSnapshot | null>(null)
+  const view = useRef<StripView | null>(null)
   const key = shared ? `${session.id}/workspace` : stacks ? `${session.id}/stacks` : stripKey(session.id, groupOf(pane, session.groups))
   const swipe = workspace?.swipe
   const fit = workspace?.fit
@@ -212,7 +223,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     const box = strip.current
     if (!box) return
     const tabButtons = box.querySelectorAll<HTMLElement>('[role="tab"]')
-    const openPills = [...box.querySelectorAll<HTMLElement>('.tab-stack[data-open] .stack-pill')]
+    const pills = box.querySelectorAll<HTMLElement>('.stack-pill')
     const active = box.querySelector<HTMLElement>('[aria-selected="true"]')
     const grouped = !shared && box.classList.contains('stack-tabs')
     const tabArea = grouped ? box.closest<HTMLElement>('.chat-header-tabs') : null
@@ -253,15 +264,47 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       if (snapshot.strip === key && !tabIds.includes(snapshot.active)) closedTabPositions.delete(id)
     }
     // Reveal the shown tab, or its pill if its stack is closed. Move the strip only as far as needed.
-    const reveal = () => {
-      const target = box.querySelector<HTMLElement>('[aria-selected="true"]') ?? box.querySelector<HTMLElement>('.stack-pill[data-shows-chat]')
-      const cell = target?.closest<HTMLElement>('.workspace-tab-cell, .workspace-stack-pill') ?? target
-      if (cell) {
-        const left = cell.getBoundingClientRect().left - box.getBoundingClientRect().left + box.scrollLeft
-        box.scrollLeft = revealLeft(box.scrollLeft, box.clientWidth, box.scrollWidth, left, cell.offsetWidth)
-      }
+    const cellOf = (control: HTMLElement) => control.closest<HTMLElement>('.workspace-tab-cell, .workspace-stack-pill') ?? control
+    const shown = () => box.querySelector<HTMLElement>('[aria-selected="true"]') ?? box.querySelector<HTMLElement>('.stack-pill[data-shows-chat]')
+    const reveal = (control = shown()) => {
+      if (!control) return
+      const cell = cellOf(control)
+      const left = cell.getBoundingClientRect().left - box.getBoundingClientRect().left + box.scrollLeft
+      box.scrollLeft = revealLeft(box.scrollLeft, box.clientWidth, box.scrollWidth, left, cell.offsetWidth)
     }
-    reveal()
+    // The place of a control in the strip's content. Offsets leave out the transforms of a running animation.
+    const contentLeft = (control: HTMLElement) => {
+      let left = 0
+      for (let node: HTMLElement | null = cellOf(control); node && node !== box; node = node.offsetParent as HTMLElement | null) left += node.offsetLeft
+      return left
+    }
+    const controls = () => [...box.querySelectorAll<HTMLElement>('[role="tab"], .stack-pill')]
+    const inView = (control: HTMLElement) => {
+      const left = contentLeft(control) - box.scrollLeft
+      return left >= -1 && left + cellOf(control).offsetWidth <= box.clientWidth + 1
+    }
+    const onScreen = (control: HTMLElement) => {
+      const left = contentLeft(control) - box.scrollLeft
+      return left + cellOf(control).offsetWidth > 1 && left < box.clientWidth - 1
+    }
+    const noteView = () => {
+      const now = shown()
+      view.current = { strip: key, pane: pane.id, fit, shown: now ? controlKey(now) : undefined,
+        at: new Map(controls().filter(onScreen).map(control => [controlKey(control), contentLeft(control) - box.scrollLeft])),
+        full: new Set(controls().filter(inView).map(controlKey)) }
+    }
+    // Do not let the focused or selected tab slip out of view.
+    const keepInView = (was: StripView | null) => {
+      const kept = [document.activeElement as HTMLElement | null, shown()].find(control => control && box.contains(control) && was?.full.has(controlKey(control)))
+      if (kept && !inView(kept)) reveal(kept)
+    }
+    const last = view.current
+    const now = shown()
+    if (last && last.strip === key && last.pane === pane.id && last.fit === fit && now && last.shown === controlKey(now)) {
+      // Only the other tabs changed. Keep the tabs on screen where they are.
+      box.scrollLeft = steadyScroll(box.scrollLeft, last.at, new Map(controls().map(control => [controlKey(control), contentLeft(control)])))
+      keepInView(last)
+    } else reveal()
     if (active) restoreTabFocus(box, pane.id)
     const capture = () => {
       const tabs = new Map([...box.querySelectorAll<HTMLElement>('[data-pane]')].map(tab => [tab.dataset.pane!, positionOf(tab)]))
@@ -270,7 +313,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       for (const close of box.querySelectorAll<HTMLElement>('.tab-close')) tabs.set(`×${close.dataset.closeFor}`, positionOf(close))
       positions.current = { strip: key, active: pane.id, scroll: box.scrollLeft, tabs, pill: tabs.get(pane.id) }
     }
-    const save = () => { scrollByStrip.set(key, box.scrollLeft); capture() }
+    const save = () => { scrollByStrip.set(key, box.scrollLeft); capture(); noteView() }
     const place = () => { if (swipeScroll.get(box) === undefined) movePill(box, null, 0) }
     place()
     const animations: Animation[] = []
@@ -299,19 +342,24 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
       box.querySelector<HTMLElement>('[aria-selected="true"]')?.focus({ preventScroll: true })
     }
     scrollByStrip.set(key, box.scrollLeft)
+    noteView()
     // Resizing can temporarily give the strip its own row. Reveal after the header and strip settle.
     let width = box.clientWidth
-    let scrollWidth = box.scrollWidth
     let headerWidth = header?.getBoundingClientRect().width
     const observer = new ResizeObserver(() => {
       fitTools()
       updateCloseButtons()
       const nextHeaderWidth = header?.getBoundingClientRect().width
-      if ((box.clientWidth !== width || box.scrollWidth !== scrollWidth || nextHeaderWidth !== headerWidth) && swipeScroll.get(box) === undefined) {
-        width = box.clientWidth
-        scrollWidth = box.scrollWidth
-        headerWidth = nextHeaderWidth
-        reveal()
+      if (swipeScroll.get(box) === undefined) {
+        if (box.clientWidth !== width || nextHeaderWidth !== headerWidth) {
+          width = box.clientWidth
+          headerWidth = nextHeaderWidth
+          reveal()
+        } else {
+          // Only the tabs changed size. Keep the place that the user scrolled to.
+          keepInView(view.current)
+        }
+        noteView()
       }
       place()
     })
@@ -319,7 +367,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
     if (header) observer.observe(header)
     if (tools) observer.observe(tools)
     if (details) observer.observe(details)
-    for (const control of [...tabButtons, ...openPills]) observer.observe(control)
+    for (const control of [...tabButtons, ...pills]) observer.observe(control)
     const labelObserver = tools && new MutationObserver(fitTools)
     if (tools) {
       labelObserver?.observe(tools, { subtree: true, childList: true, characterData: true })
@@ -337,6 +385,7 @@ export const PaneTabs = forwardRef<HTMLDivElement, Props>(function PaneTabs({ se
         if (closedTabPositions.size > 40) closedTabPositions.delete(closedTabPositions.keys().next().value!)
       }
       cancelAnimationFrame(scrollTween.get(box) ?? 0)
+      if (swipeScroll.has(box)) view.current = null  // The swipe scrolled the strip, not the user: reveal again.
       swipeScroll.delete(box)
       swipePositions.delete(box)
     }

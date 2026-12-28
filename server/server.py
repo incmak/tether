@@ -1,4 +1,7 @@
 """Mobile transcript and message bridge to one existing Codex CLI thread."""
+import child_python  # noqa: F401  First: the imports below keep the Python that child commands name.
+import json_guard  # noqa: F401  Before any thread encodes JSON.
+import bisect
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -47,6 +50,7 @@ import procinfo
 import antigravity
 import agy_acp
 import claude_acp
+import codex_acp
 import agy_sandbox_watch
 import antigravity_accounts
 import antigravity_models
@@ -56,7 +60,7 @@ from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, C
 from terminal_input import DeliveryUncertain, DraftUnverified, UnconfirmedDelivery, with_unsent_note
 from terminal_input import DraftChanged, InputDraftNotReady, input_draft, send_input_draft
 from terminal_input import TrustCardOpen, input_ready
-from quota_notices import error_message, merge as merge_quota_notices
+from quota_notices import clean as clean_error, error_message, merge as merge_quota_notices
 import tool_details
 import subagents
 import task_process
@@ -144,6 +148,7 @@ import urgent_ping
 import file_thumbs
 import files
 import office_addon
+import old_hosts
 import auth
 import needs
 import select
@@ -160,6 +165,7 @@ import pane_transition
 import sleep_tabs
 import quick_tab
 import tmux_names
+import tmux_priority
 import auto_resume
 import auto_stacks
 import window_size
@@ -484,6 +490,7 @@ REVIEW_GATE_LANDED_MAX = 4096
 REVIEW_GATE_LANDED_BYTES = REVIEW_GATE_LANDED_MAX * 80 + 2  # 64 hex digits, the value, and JSON punctuation per entry
 REVIEW_GATE_LANDED_LOCK = threading.Lock()
 REVIEW_GATE_SECONDS = 1.5
+REVIEW_GATE_AGENTS = ('claude', 'codex', 'antigravity')  # the sources whose gate rows name a conversation
 
 
 def _review_gate_metadata(path):
@@ -577,25 +584,29 @@ def review_gate_records():
                 continue
             if not isinstance(row, dict):
                 continue
-            if row.get('event') == 'commit' and row.get('via') == 'post-commit':
+            posted = row.get('event') == 'commit' and row.get('via') == 'post-commit'
+            if posted:
                 oid, landing = row.get('commit'), commit_gate.landing_key(row)
-                if landing and isinstance(oid, str) and commit_gate.GIT_OID.fullmatch(oid):
-                    landings[landing] = oid
-                continue
+                if not landing or not isinstance(oid, str) or not commit_gate.GIT_OID.fullmatch(oid):
+                    continue
+                landings[landing] = oid  # B1857: a row that names a conversation is also a binding row below.
             tool = row.get('event') == 'landed'
             source = 'claude' if tool else row.get('source')
             session, folder, at = (row.get(field) for field in ('session', 'folder', 'at'))
-            if (source not in ('claude', 'codex') or not isinstance(session, str) or not review_links.UUID.fullmatch(session)
-                    or not isinstance(folder, str) or not os.path.isabs(folder)
+            unplaced = tool and row.get('unplaced') is True  # B978: it names no worktree
+            if (source not in REVIEW_GATE_AGENTS or not isinstance(session, str) or not review_links.UUID.fullmatch(session)
+                    or not unplaced and (not isinstance(folder, str) or not os.path.isabs(folder))
                     or type(at) not in (int, float) or type(at) is float and not math.isfinite(at) or at <= 0):
                 continue
-            if tool:
+            if unplaced:
+                pass
+            elif tool:
                 count, oid = row.get('count'), row.get('commit')
                 if (type(count) is not int or count < 1 or row.get('landed') not in ('verified', 'none', 'unknown', 'missing')
                         or '\0' in folder or not isinstance(oid, str) or not commit_gate.GIT_OID.fullmatch(oid)
                         or commit_gate.git_dir_key(row.get('git_dir')) is None):
                     continue
-            else:
+            elif not posted:
                 head = row.get('head')
                 if (row.get('via') != 'commit-msg' or row.get('verdict') == 'block'
                         or head is not None and not isinstance(head, str)):
@@ -753,7 +764,7 @@ def _review_target(entry):
     thread = helper_tabs._thread(entry)
     started = entry.get('process_start')
     use_gate = after is not None if follow_up else started
-    if source in ('claude', 'codex') and thread and not entry.get('codex_unresolved') and use_gate:
+    if source in REVIEW_GATE_AGENTS and thread and not entry.get('codex_unresolved') and use_gate:
         threshold = after
         if not follow_up:
             try:
@@ -768,6 +779,8 @@ def _review_target(entry):
             for record in rows:
                 if not record['at'] > threshold or gap and record['at'] < horizon:
                     break
+                if record.get('unplaced') is True:
+                    return review_links.ScopeUnconfirmed(record['cache_key'].hex(), reason='unplaced'), None
                 candidate = record['folder']
                 if record['kind'] == 'tool':
                     # commit_gate.landed() names the worktree only where the commit-msg hook wrote no row, so the
@@ -1013,6 +1026,14 @@ def review_parent(entry, entries):
     return None
 
 
+def review_turn_mark(entry):
+    """The checkout that a worker's turn works in and its state, to tell whether the turn changed anything (B1281)."""
+    found = review_location(entry)
+    top = review_scope.git(found[0], 'rev-parse', '--show-toplevel') if found else None
+    mark = review_work_mark(dict(entry, review_folder=found[0])) if top else None
+    return f'{mark} {top.strip()}' if mark else None
+
+
 def review_work_mark(entry):
     cwd = entry.get('review_folder') or entry.get('cwd')
     if not cwd:
@@ -1183,9 +1204,11 @@ def _mak_request(headers):
     return headers.get('X-Tether-Hook') is None and bool(audit._browser(ua.lower()))
 
 
-def _mak_reply(headers, text):
-    """Mak's own reply from the Tether UI. A slash command or a ! shell line is not a reply to the agent."""
-    return isinstance(text, str) and not text.strip().startswith(('/', '!')) and _mak_request(headers)
+def _mak_reply(headers, text, agent):
+    """Mak's own reply from the Tether UI. A slash command or a ! shell line is not a reply to the agent.
+    Antigravity gets a ! message as normal text (B1894; hasShellMode in ui/src/shellCommand.ts)."""
+    commands = '/' if agent == 'antigravity' else ('/', '!')
+    return isinstance(text, str) and not text.strip().startswith(commands) and _mak_request(headers)
 
 
 def _mak_delivery(handler):
@@ -1240,7 +1263,7 @@ def task_answer(body, tree, *, resume_check=None, headers=None):
 
     def send_answer(config, text, state):
         restart = ({'on_sent': partial(_restart_saved_review, config, headers)}
-                   if headers is not None and _mak_reply(headers, text) else {})
+                   if headers is not None and _mak_reply(headers, text, config['agent']) else {})
         return send_text(config, text, state, held=True, user=True, resume_check=resume_check, **restart)
 
     replied = (partial(_restart_saved_review, entry, headers)
@@ -1393,7 +1416,8 @@ def monitor_notices():
         REVIEW_PARSERS.prune({entry['id'] for entry in entries})
         send_review = partial(review_send, receipt=True)
         review_links.observe(entries, shared_status, send_review, last_reply,
-                             alert=review_alert, work_mark=review_work_mark, review_reply=review_reply,
+                             alert=review_alert, work_mark=review_work_mark, turn_mark=review_turn_mark,
+                             review_reply=review_reply,
                              turn_source=review_turn_source, level=review_level,
                              parent=lambda entry: review_parent(entry, entries),
                              fresh=fresh_status, request_send=send_review, worker_reply=auto_grant_worker_reply,
@@ -1523,15 +1547,19 @@ def display_text(text):
 
     text = re.sub(r'<user_shell_command>\s*<command>(.*?)</command>\s*<result>(.*?)</result>\s*</user_shell_command>',
                   shell_command, text, flags=re.DOTALL)
-    def answer(match):
-        try:
-            reply = json.loads(match.group(1))
-            return '\n'.join(item['answer'] for item in reply
-                             if isinstance(item, dict) and isinstance(item.get('answer'), str))
-        except (ValueError, TypeError):
-            return ''
-    return re.sub(r'<send_user_message_question_reply>(.*?)</send_user_message_question_reply>',
-                  answer, text, flags=re.DOTALL)
+    return _QUESTION_REPLY.sub(question_answers, text)
+
+
+_QUESTION_REPLY = re.compile(r'<send_user_message_question_reply>(.*?)</send_user_message_question_reply>', re.DOTALL)
+
+
+def question_answers(match):
+    """The answers in Codex's record of an answered question."""
+    try:
+        return '\n'.join(item['answer'] for item in json.loads(match[1])
+                         if isinstance(item, dict) and isinstance(item.get('answer'), str))
+    except (ValueError, TypeError):
+        return ''
 
 
 def settings():
@@ -1546,6 +1574,7 @@ def settings():
 STATUS_CACHE = {}  # entry id -> (when, status, codex_fresh)
 STATUS_LOCK = threading.Lock()
 STATUS_PANE_LOCKS = {}
+FIRST_FRAMES = {}  # entry id -> the hold epoch from before load_screens captured it, for a pane with no status yet
 
 
 def read_screen_status(entry, *, on_screen=None, run=None):
@@ -1577,10 +1606,11 @@ def cached_status(entry, *, fresh=False):
                 codex_fresh = fresh_codex_screen(screen)
 
             on_screen = observe_banner if entry.get('agent') == 'codex' else None
-            quiet = quiet_frames.FRAMES.run(entry['id']) if status is not None and not fresh and not stale else None
+            before = FIRST_FRAMES.pop(entry['id'], None) if status is None else status
+            quiet = quiet_frames.FRAMES.run(entry['id']) if before is not None and not fresh and not stale else None
             try:
                 sampled = read_screen_status(entry, on_screen=on_screen, run=quiet)
-                if quiet and sampled.get('holdEpoch') != status.get('holdEpoch'):
+                if quiet and sampled.get('holdEpoch') != before.get('holdEpoch'):
                     sampled = read_screen_status(entry, on_screen=on_screen)  # a new epoch needs a screen read after it
                 status = auto_resume.overlay(entry, sampled)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):  # a pane that just closed must not fail the whole tab list
@@ -1729,7 +1759,7 @@ def watch_auto_resume():
 
 # These press keys on Claude's screen. A direct Claude tab has no such screen, so they are refused there.
 CLAUDE_SCREEN_WRITES = frozenset(f'/mobile/api/{name}' for name in (
-    'dialog', 'pick', 'type', 'unqueue', 'clear-draft'))
+    'dialog', 'pick', 'type', 'clear-draft'))
 # Writes that add, remove or rename tmux panes or sessions. After one succeeds, the next list must come from tmux,
 # so a page that refreshes right away sees the new pane (or no longer sees the closed one).
 TMUX_WRITES = {sleep_tabs.PATH, coordinator.PATH, quick_tab.START_PATH, quick_tab.MOVE_PATH, '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue', '/mobile/api/review-link', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/tab-channel', '/mobile/api/shell', '/mobile/api/session',
@@ -1764,6 +1794,33 @@ def _web_draft(pane, *, bounded=False, scope=None):
         if not latest_text or at >= latest_at:
             latest_text, latest_at = draft['text'], at
     return latest_text
+
+
+# After its first thread arrives, an open page moves a draft from the tab's pre-thread keys within about 25 seconds
+# (hooks.ts replaces a silent stream after that time). A page opened later offers that draft only under "Recover drafts".
+EARLY_DRAFT_HOLD = 60
+EARLY_DRAFTS = {}  # pane -> ((thread, text), when this state was first seen)
+
+
+def _chat_draft(entry):
+    """The unsent text of the tab's current chat. A draft that its message box does not show must not hold back a
+    watch alert: one from an earlier conversation, or one left under a pre-thread key after the thread arrived."""
+    pane, thread, scope = entry['id'], helper_tabs._thread(entry), tab_tidy.draft_scope(entry)
+    if not thread:
+        return _web_draft(pane, bounded=True, scope=scope)
+    current = [pane, thread]
+    # Read the early keys first: a draft that the page moves between these two reads then shows up in one of them.
+    early = _web_draft(pane, bounded=True, scope=[key for key in scope if key != current])
+    now, state = time.monotonic(), (thread, early)
+    seen, since = EARLY_DRAFTS.get(pane, (None, now))
+    if not early:
+        EARLY_DRAFTS.pop(pane, None)
+    elif seen != state:
+        since = now
+        EARLY_DRAFTS[pane] = state, since
+    if text := _web_draft(pane, bounded=True, scope=[current]):
+        return text
+    return early if early and now - since < EARLY_DRAFT_HOLD else ''
 
 
 def undo_env():
@@ -1834,15 +1891,17 @@ _BROKEN_OUTCOMES_CACHE = {'sig': None, 'items': []}
 
 def _broken_outcomes():
     """Cached broken standing outcomes, re-read only when outcomes.json changes."""
+    global _BROKEN_OUTCOMES_CACHE
     store = outcomes.Store()
     try:
         info = store.path.stat()
         sig = (info.st_ino, info.st_size, info.st_mtime_ns)
     except OSError:
-        _BROKEN_OUTCOMES_CACHE.update(sig=None, items=[])
+        _BROKEN_OUTCOMES_CACHE = {'sig': None, 'items': []}
         return []
-    if _BROKEN_OUTCOMES_CACHE['sig'] == sig:
-        return list(_BROKEN_OUTCOMES_CACHE['items'])
+    cached = _BROKEN_OUTCOMES_CACHE
+    if cached['sig'] == sig:
+        return list(cached['items'])
     try:
         items = [
             {
@@ -1860,7 +1919,7 @@ def _broken_outcomes():
         ]
     except Exception:  # an unreadable outcomes store must not hide the session list or poison cache
         return []
-    _BROKEN_OUTCOMES_CACHE.update(sig=sig, items=items)
+    _BROKEN_OUTCOMES_CACHE = {'sig': sig, 'items': items}
     return list(items)
 
 
@@ -1904,6 +1963,10 @@ def _groups_of_lookup():
 
 def build_listing():
     entries = sessions()
+    # Each of these waits for one tmux command and needs no row, so they run while the rows are read (B1924).
+    panes_read = LISTING_POOL.submit(helper_tabs.read_panes, subprocess.run)
+    watches_read = LISTING_POOL.submit(listing_watches)
+    groups_read = LISTING_POOL.submit(groups.list_layouts)
     rows = session_rows(entries)
     links = paused = held = stalls = {}
     try:
@@ -1920,16 +1983,16 @@ def build_listing():
     except Exception:  # a review-store read error must not hide the session list
         escalations = set()
     try:
-        options = helper_tabs.read_panes(subprocess.run)
+        options = panes_read.result()
         helper_fields = helper_tabs.listing_fields(subprocess.run, entries, options=options)
     except Exception:  # a helper record read error must not hide the session list
         options, helper_fields = {}, {}
-    owned_watches = listing_watches()
+    owned_watches = watches_read.result()
     by_id = {entry['id']: entry for entry in entries}
     row_threads = {entry['id']: helper_tabs._thread(entry) for entry in entries}
     try:
         review_summaries = verification_receipts.review_summary_for_listing(
-            entries, threads=row_threads, status_of=shared_status)
+            entries, threads=row_threads)
     except Exception:  # review summary must not hide the session list
         review_summaries = {}
     for row in rows:
@@ -1953,10 +2016,10 @@ def build_listing():
         if 'task' in row and (digest := task_tree_answer.prompt_digest(by_id[row['id']], row,
                                                                        reply_turn=notification_reply_turn)):
             row['answer_digest'] = digest
-    task_tree.annotate_done(rows, by_id, options, task_user_prompt_at)
+    task_tree.annotate_done(rows, by_id, options, task_user_prompt_at, each=SESSION_ROW_POOL.map)
     listing = {'sessions': rows, 'default_thread': settings()['thread']}
     try:
-        found_groups, unstacked_at = groups.list_layouts()
+        found_groups, unstacked_at = groups_read.result()
     except Exception:  # a group read error must not hide the session list
         found_groups, unstacked_at = {}, {}
     if found_groups:
@@ -1978,6 +2041,7 @@ def build_listing():
 
 LISTING_CACHE = {'at': 0.0, 'generation': None, 'body': b'', 'tag': ''}
 LISTING_WAIT = 3.0
+LISTING_SLOW = 2.0  # a longer build is logged
 LISTING_FIRST_WAIT = 9.0  # no earlier list to serve: answer before the phone's 10 s fetch timeout
 LISTING_STALE_LIMIT = 60.0
 LISTING_BUILD = {'future': None, 'generation': None}  # guarded by SESSIONS_LOCK
@@ -1987,7 +2051,7 @@ def _rebuild_listing(generation, future):
     started = time.perf_counter()
     try:
         body = json.dumps(build_listing()).encode()
-        if (took := time.perf_counter() - started) > LISTING_WAIT:
+        if (took := time.perf_counter() - started) > LISTING_SLOW:
             print('Slow session list build: %.1f s (B854).' % took, flush=True)
         tag = 'W/"%s"' % hashlib.sha256(body).hexdigest()[:20]
         with SESSIONS_LOCK:
@@ -2049,6 +2113,14 @@ def sessions_listing():
             return _late(earlier)
 
 
+def first_listing():
+    """Start the first list while the rest of the startup runs, so the first page does not wait for all of it (B1938)."""
+    try:
+        sessions_listing()
+    except Exception as exc:  # the next request builds it again
+        print(f'The first session list failed: {exc!r}', file=sys.stderr, flush=True)
+
+
 def etag_matches(header, tag):
     """If-None-Match against one weak tag (weak comparison, RFC 9110 13.1.2)."""
     if not header or not tag:
@@ -2058,6 +2130,7 @@ def etag_matches(header, tag):
 
 
 SESSION_ROW_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix='session-row')
+LISTING_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix='listing')
 
 
 def session_context_percent(entry):
@@ -2155,8 +2228,26 @@ def apply_brief_name(entry, name):
         return True
 
 
+def load_screens(entries):
+    """Read the screens of quiet panes together before their rows are built (B1938). A pane with no status yet gets the
+    hold epoch from before that capture, so cached_status can tell that a hold began after the screen was read."""
+    entries = [entry for entry in entries if entry.get('owner_pid') and entry.get('writable')
+               and entry.get('agent_channel') != agy_acp.CHANNEL]
+    bridge, before = ask_bridge.enabled(), {}
+    for entry in entries:
+        if entry['id'] not in STATUS_CACHE:
+            held = entry['agent'] == 'claude' and (bridge or ask_bridge.pending.held(entry['id']))
+            before[entry['id']] = {'holdEpoch': ask_bridge.pending.sample_epoch(entry)} if held else {}
+    captured = quiet_frames.FRAMES.load([entry['id'] for entry in entries], SESSION_ROW_POOL.map)
+    FIRST_FRAMES.update({pane: before[pane] for pane in captured if pane in before})
+
+
 def session_rows(entries):
     """Build session rows concurrently, preserving discovery order."""
+    try:
+        load_screens(entries)
+    except Exception:  # each row then reads its own screen
+        logging.getLogger(__name__).exception('Could not read the screens together.')
     return list(SESSION_ROW_POOL.map(session_row, entries))
 
 
@@ -2481,6 +2572,12 @@ def codex_consume(state, index, entry, *, offset=None):
                             duration = round((ended - started) * 1000)
                     activity.mark_worked(messages, duration, state.get('turn_start', 0),
                                          turn_error=payload.get('error') is not None)
+                    # A direct tab gets no separate error event, so a failed turn's reason is only in this record.
+                    failed = payload.get('error')
+                    text = clean_error(failed['message']) if isinstance(failed, dict) and isinstance(failed.get('message'), str) else ''
+                    last = messages[-1] if messages else {}
+                    if text and not (last.get('kind') == 'notice' and last.get('text') == text):
+                        messages.append(activity.notice(index, entry.get('timestamp'), text))
                 state.pop('turn_id', None)
                 state.pop('turn_since', None)
                 state['turn_start'] = index + 1
@@ -2520,6 +2617,10 @@ def codex_consume(state, index, entry, *, offset=None):
     for at, part in enumerate(codex_messages.parts(payload)):
         explicit_user = part.pop('_user', False)
         text = continuations.unwrap(part['text']) if explicit_user else display_text(part['text'])
+        if explicit_user and (reply := _QUESTION_REPLY.fullmatch(text.strip())):
+            text = question_answers(reply) or text  # Codex marks its own record of the answers as typed by the user.
+        if role == 'assistant' and '<proposed_plan>' in text:
+            text = _PLAN_TAG.sub('', text).strip()
         if not text.strip() or (not explicit_user and text.startswith('# AGENTS.md instructions')):
             continue
         message = dict(part, id=str(index) if at == 0 else f'{index}.{at}', text=text,
@@ -2531,6 +2632,9 @@ def codex_consume(state, index, entry, *, offset=None):
             pictures = 0
         messages.append(message)
 
+
+# Codex wraps a finished plan in these tag lines. They are not part of the plan.
+_PLAN_TAG = re.compile(r'(?m)^[ \t]*</?proposed_plan>[ \t]*(?:\n|\Z)')
 
 # Consume a run of ordinary characters at once. Escape pairs stay indivisible.
 _JSON_CWD = rb'"cwd":"([^"\\]*(?:\\.[^"\\]*)*)"'
@@ -2658,6 +2762,7 @@ def home_path(path):
 
 RATES_FILE = paths.CACHE / 'codex_rates.json'
 LAST_RATES = [None]
+_RATES_LOCK = threading.Lock()
 
 
 def account_rates(rates):
@@ -2840,13 +2945,16 @@ def codex_metrics(config, reported_usage, model='', effort='', credits=None, *, 
         windows, reported, inherited = newest['windows'], newest.get('reported_at'), True
     elif windows:
         saved = json.dumps({'windows': windows, 'reported_at': reported})
-        if (str(RATES_FILE), saved) != LAST_RATES[0] or not RATES_FILE.exists():  # rewrite if the file moved or was deleted
-            try:
-                RATES_FILE.parent.mkdir(parents=True, exist_ok=True)
-                RATES_FILE.write_text(saved)
-                LAST_RATES[0] = (str(RATES_FILE), saved)
-            except OSError:
-                pass
+        with _RATES_LOCK:
+            if (str(RATES_FILE), saved) != LAST_RATES[0] or not RATES_FILE.exists():  # rewrite if the file moved or was deleted
+                temporary = RATES_FILE.with_name(f'.{RATES_FILE.name}.{os.getpid()}.tmp')
+                try:
+                    RATES_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    temporary.write_text(saved)
+                    os.replace(temporary, RATES_FILE)  # a reader never sees half a file
+                    LAST_RATES[0] = (str(RATES_FILE), saved)
+                except OSError:
+                    temporary.unlink(missing_ok=True)
     elif newest:
         windows, reported, inherited = newest['windows'], newest.get('reported_at'), True
     else:
@@ -3046,17 +3154,22 @@ def codex_footer(config, metrics):
     return result
 
 
-def snapshot(config=None):
+def snapshot(config=None, *, screen=True):
+    """The chat of a tab. Without `screen` it reads files only: the same rows, but no terminal capture and no Codex usage."""
     config = config or settings()
+    direct = agy_acp.is_acp(config)
+    row = agy_acp.row_fields(config)
+    if direct and config['agent'] in agy_acp.ADAPTED and not config.get('transcript'):  # its host is still starting
+        return {'messages': [], 'busy': False, 'thread': None, 'usage': usage(), 'agent': config['agent'], 'writable': False,
+                'session': config.get('id'), **row}
     if config.get('agent') == 'claude':
-        if not agy_acp.is_acp(config):
+        if screen and not direct:
             terminal_replies.capture_banner(config, lambda entry: capture_screen(entry, 2000))  # the banner scrolls away in a long session
         data = claude_snapshot(config, display_text)
         data = dict(data, messages=terminal_replies.merge(config, data['messages']))
-        return dict(data, thread=config['thread'], agent='claude', writable=config['writable'], session=config['id'],
-                    **agy_acp.row_fields(config))
+        return dict(data, thread=config['thread'], agent='claude', writable=config['writable'], session=config['id'], **row)
     if config.get('agent') == 'antigravity' and config.get('transcript'):
-        if config.get('agy_credential') != antigravity_provider.VERTEX and config.get('agent_channel') != agy_acp.CHANNEL:
+        if screen and config.get('agy_credential') != antigravity_provider.VERTEX and config.get('agent_channel') != agy_acp.CHANNEL:
             terminal_replies.capture_banner(config, capture)
         data = antigravity_snapshot(config, display_text, records, usage)
         shown = antigravity_model(config, data.get('usage'))
@@ -3082,30 +3195,32 @@ def snapshot(config=None):
                 'unsupported': ('Multiple Codex sessions share this directory; their conversation mapping is ambiguous. Use Termius until each is mapped explicitly.'
                                 if config.get('ambiguous') else ''
                                 if config.get('agent') == 'shell' or config.get('agent_channel') == agy_acp.CHANNEL else 'This session does not expose a supported chat transcript. Use Termius for this session.')}
-    terminal_replies.capture_banner(config, capture)
+    if screen and not direct:
+        terminal_replies.capture_banner(config, capture)
     path = Path(config['transcript'])
     metrics = usage()
     if not path.is_file():
-        metrics = codex_metrics(config, None)
+        metrics = codex_metrics(config, None) if screen else usage()
         return {'messages': terminal_replies.merge(config, merge_quota_notices(dict(config, agent='codex'), [])), 'busy': False, 'thread': config['thread'], 'usage': metrics, 'footer': codex_footer(config, metrics),
-                'agent': 'codex', 'writable': config.get('writable', True), 'session': config.get('id')}
+                'agent': 'codex', 'writable': config.get('writable', True), 'session': config.get('id'), **row}
     state = history.read(path, codex_state, codex_consume, with_offset=True)
-    messages, busy = state['messages'], state['busy']
+    messages, busy, dropped, archive = state['messages'], state['busy'], state['dropped'], state.get('archive')
     try:
-        cleared = fresh_codex_screen(capture(config))
+        cleared = screen and not direct and fresh_codex_screen(capture(config))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         cleared = False
     if cleared:  # /clear starts a new conversation that has no history file yet; the old one must not show through
-        messages, busy = [], False
-    metrics = codex_metrics(config, state['usage'], state.get('model', ''), state.get('effort', ''), state.get('credits'),
-                            tier=state.get('tier', ''))
-    return {'messages': terminal_replies.merge(config, merge_quota_notices(dict(config, agent='codex'), activity.group_actions(activity.merge(list(messages))))), 'dropped': state['dropped'], 'busy': busy, 'thread': config['thread'], 'usage': metrics,
-            'agent': 'codex', 'writable': config.get('writable', True), 'session': config.get('id'), 'footer': codex_footer(config, metrics)}
+        messages, busy, dropped, archive = [], False, 0, None
+    if screen:
+        metrics = codex_metrics(config, state['usage'], state.get('model', ''), state.get('effort', ''), state.get('credits'),
+                                tier=state.get('tier', ''))
+    return {'messages': terminal_replies.merge(config, merge_quota_notices(dict(config, agent='codex'), activity.group_actions(activity.merge(list(messages))))), 'dropped': dropped, 'archive': archive, 'busy': busy, 'thread': config['thread'], 'usage': metrics,
+            'agent': 'codex', 'writable': config.get('writable', True), 'session': config.get('id'), 'footer': codex_footer(config, metrics), **row}
 
 
-def marked_snapshot(entry):
+def marked_snapshot(entry, **options):
     asleep = entry.get('sleeping')
-    data = sleeping_snapshot(entry) if asleep else snapshot(entry)
+    data = sleeping_snapshot(entry) if asleep else snapshot(entry, **options)
     messages = data.get('messages')
     return dict(data, messages=injected_prompts.mark(sleep_state.read_entry(entry), messages)) if isinstance(messages, list) else data
 
@@ -3124,7 +3239,7 @@ def sleeping_snapshot(entry):
             metrics = usage(*(state['usage'] or ({}, [], None)))
             metrics.update(model=state['model'], effort=state.get('effort', ''), tier=state.get('tier', ''),
                            credits=state.get('credits'))
-            data = dict(messages=merge_quota_notices(config, messages), usage=metrics, dropped=state['dropped'],
+            data = dict(messages=merge_quota_notices(config, messages), usage=metrics, dropped=state['dropped'], archive=state.get('archive'),
                         footer=footer.codex(metrics))
     return dict(data, thread=config['thread'], agent=config['agent'], writable=False, busy=False,
                 session=entry['id'], sleeping=sleep_state.public(entry))
@@ -3813,7 +3928,7 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     if not exact and config['agent'] == 'codex' and re.match(r'/ls(\s|$)', message.strip()):
         message = '!' + message.strip()[1:]   # Codex has no /ls; "!ls" runs it in the shell
     # Exact drafts read the transcript. A busy pane is still showing the current turn's output.
-    wants_reply = (not exact and config['agent'] == 'codex' and state != 'Working'
+    wants_reply = (not exact and config['agent'] == 'codex' and not agy_acp.is_acp(config) and state != 'Working'
                    and terminal_replies.codex_local_command(message.strip()))
     if resume_check is None and not held:
         resume_check = _prepare_resume_message(message, preload=True)
@@ -4355,7 +4470,7 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
     before = change_signature(config) if preview else None
     asleep = config.get('sleeping')
     shell = not asleep and config['agent'] == 'shell' and shell_mode
-    read_codex_queue = not asleep and config['agent'] == 'codex' and not shell_mode
+    read_codex_queue = not asleep and config['agent'] == 'codex' and not shell_mode and not agy_acp.is_acp(config)
     sampled = time.time() if config['agent'] == 'claude' else None
     screens = []
     if asleep or shell:
@@ -4371,7 +4486,9 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
             data = dict(data, busy=False)  # the status already read agy's report and dropped a stale one (B1621)
         else:
             state['state'] = 'Working'
-    if config['agent'] == 'claude':
+    if not asleep and agy_acp.is_acp(config):
+        data = dict(data, queued=agy_acp.chat_queue(config))  # the host holds the queue, not the agent (B1930)
+    elif config['agent'] == 'claude':
         transcript = config.get('transcript')
         queued = data.get('queued', ())
         if state['state'] not in QUEUE_STATES:
@@ -4395,14 +4512,17 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
         data = dict(data, queued=codex_queue.for_chat(config, screens[-1]) if screens else None)
     if not (config['agent'] == 'claude' and plan_menu(state.get('approval') or state.get('attention'))):
         data.pop('plan', None)
+    if plan := (state.get('approval') or {}).get('plan'):  # a direct Codex tab sends its plan with the request
+        data['plan'] = plan
     ask = data.pop('ask', None) if isinstance(data, dict) else None
     if ask and state.get('attention') and not state['attention'].get('options'):
         # The screen shows only the bottom of a tall question: show the whole question from the transcript.
         state = dict(state, attention=dict(state['attention'], ask=ask))
     data = continuations.decorate(config, data)
-    messages = data.get('messages')
-    earlier = max(0, len(messages) - limit) if isinstance(messages, list) else 0
+    early, messages = split_archived(data)
+    earlier = len(early) + max(0, len(messages) - limit) if isinstance(messages, list) else 0
     dropped = data.pop('dropped', 0) if isinstance(data, dict) else 0
+    data.pop('archive', None)
     if earlier:
         data = dict(data, messages=messages[-limit:])
     result = dict(data, earlier=earlier + dropped, limit=limit, max_limit=MAX_WINDOW, started=thread_started.started(sleep_state.read_entry(config)), **state)
@@ -4427,6 +4547,71 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
         if text and before == change_signature(config):
             result['preview'] = {'text': text}
     return result
+
+
+def split_archived(data):
+    """(rows that belong among the archived ones, the rest). Saved notices, shell results and continued history
+    are placed by time. Those from before the first transcript row in memory land in front of it, but the
+    archived rows (history.keep_tail) come between them."""
+    messages = data.get('messages')
+    if not data.get('archive') or not isinstance(messages, list):
+        return [], messages
+    first = next((at for at, row in enumerate(messages) if str(row.get('id'))[:1].isdigit()), len(messages))
+    return messages[:first], messages[first:]
+
+
+OLDER_PAGE = 60
+OLDER_CHARS = 200_000  # a page of very long messages stops here, so every page stays quick on a phone link
+
+
+def older_payload(config, thread, before, limit=OLDER_PAGE, until=None):
+    """The page of chat rows just before the row with id `before`, in the order chat_payload shows them (B1931).
+    A page has at most `limit` rows and about OLDER_CHARS of text.
+    With `until`, every row back to that id and a few before it. `earlier` counts the rows before the page.
+    None when the chat shows another conversation or no longer has the row: the client then starts over."""
+    data = marked_snapshot(config, screen=False)
+    if not isinstance(data.get('messages'), list) or (data.get('thread') or None) != (thread or None):
+        return None
+    data = continuations.decorate(config, dict(data, messages=shell_log.merge(config['id'], data['messages'])))
+    archive = data.get('archive') or []
+    early, recent = split_archived(data)
+    starts, placed = [], [[] for _ in archive]
+    for chunk in archive:
+        starts.append(max(activity.stamp(chunk[1]), starts[-1] if starts else 0))
+    for row in early:
+        placed[max(0, bisect.bisect_right(starts, activity.stamp(row.get('time'))) - 1)].append(row)
+    entry = sleep_state.read_entry(config)
+
+    def ids(at):
+        return [row.get('id') for row in recent] if at == len(archive) else [*archive[at][0].split('\n'), *(row.get('id') for row in placed[at])]
+
+    def rows(at):
+        if at == len(archive):
+            return recent
+        return activity.insert_by_time(injected_prompts.mark(entry, history.unpack(archive[at])), placed[at])
+
+    def index(messages, identifier):
+        return next((at for at, row in enumerate(messages) if row.get('id') == identifier), None)
+    at = next((at for at in range(len(archive), -1, -1) if before in ids(at)), None)
+    if at is None:
+        return None
+    page = rows(at)
+    page = page[:index(page, before)]
+    while at and (len(page) < limit if until is None else index(page, until) is None):
+        at -= 1
+        page = rows(at) + page
+    if until is None:
+        start, size = max(0, len(page) - limit), 0
+        for place in range(len(page) - 1, start - 1, -1):
+            size += len(page[place].get('text') or '')
+            if size > OLDER_CHARS:
+                start = min(place + 1, len(page) - 1)  # at least one row
+                break
+    elif (start := index(page, until)) is None:
+        return None
+    else:
+        start = max(0, start - 10)
+    return {'messages': page[start:], 'earlier': start + sum(len(ids(part)) for part in range(at)), 'thread': data.get('thread')}
 
 
 def find_messages(messages, query, limit=60):
@@ -4486,7 +4671,8 @@ def change_signature(config):
         if sess is not None:
             snap = sess.snapshot()
             acp_sig = (snap.get('instance'), snap.get('state'), snap.get('seq'),
-                       tuple(p.get('approval_id') for p in snap.get('pending', [])))
+                       tuple(p.get('approval_id') for p in snap.get('pending', [])),
+                       tuple((e.get('id'), e.get('held'), e.get('unsure')) for e in agy_acp.queue_entries(snap)))
     return (*parts, injected_prompts.revision(config), epoch, asleep, acp_sig)
 
 
@@ -5463,7 +5649,14 @@ class Handler(BaseHTTPRequestHandler):
                                 pass
                         mode = mode or antigravity.active_mode(config)
                         result = {'mode': mode} if mode else {}
-                if config['agent'] == 'codex' and not config.get('ambiguous'):
+                if config['agent'] == 'codex' and direct and config.get('transcript'):
+                    # The live mode and model come from the connection, and context and limits from the rollout.
+                    state = history.read(config['transcript'], codex_state, codex_consume, with_offset=True)
+                    result = {**codex_footer(config, codex_metrics(config, state['usage'], state['model'], state.get('effort', ''),
+                                                                   state.get('credits'), tier=state.get('tier', ''))), **result}
+                    if state['busy'] and isinstance(started := state.get('busy_since'), (int, float)) and started <= time.time():
+                        result['spinner'] = {'verb': 'Working…', 'detail': claude_hooks.elapsed(started, time.time())}
+                elif config['agent'] == 'codex' and not direct and not config.get('ambiguous'):
                     state = history.read(config['transcript'], codex_state, codex_consume, with_offset=True)
                     result = codex_footer(config, codex_metrics(config, state['usage'], state['model'], state.get('effort', ''),
                                                                 state.get('credits'), tier=state.get('tier', '')))
@@ -5714,7 +5907,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, verification_receipts.build(
                     live_entries,
                     panes=wanted,
-                    status_of=shared_status,
                     folder_of=tab_folder,
                     last_reply_of=last_reply,
                     readers=FACTORY_READERS,
@@ -5749,6 +5941,18 @@ class Handler(BaseHTTPRequestHandler):
                 sends = send_timing.report(config['id']) if query.get('sends') == ['1'] else {}
                 payload = chat_payload(config, query.get('mode') == ['shell'], window_limit(query), preview=query.get('preview') == ['1'] and query.get('watch') == ['1'])
                 self.respond(200, with_version(dict(payload, **sends) if sends else payload))
+            elif path == '/mobile/api/older':
+                query = parse_qs(urlsplit(self.path).query)
+                config = choose(query.get('session', [None])[0])
+                try:
+                    limit = max(1, min(int(query.get('limit', [OLDER_PAGE])[0]), 200))
+                except ValueError:
+                    limit = OLDER_PAGE
+                page = older_payload(config, query.get('thread', [''])[0], query.get('before', [''])[0], limit, query.get('until', [None])[0])
+                if page is None:
+                    self.respond(409, {'error': 'The chat changed. Its older messages load again.'})
+                else:
+                    self.respond(200, page)
             elif path == '/mobile/api/screen':
                 query = parse_qs(urlsplit(self.path).query)
                 config = choose(query.get('session', [None])[0])
@@ -6099,8 +6303,9 @@ class Handler(BaseHTTPRequestHandler):
             suggest_names.post(self)
             return
         if self.path == '/mobile/api/task-models':
-            # claude_direct: New task offers Claude without a terminal screen.
-            self.respond(200, dict(delegate.task_models(), **({} if claude_acp.refusal() else {'claude_direct': True})))
+            # claude_direct, codex_direct: New task offers the agent without a terminal screen.
+            self.respond(200, dict(delegate.task_models(), **({} if claude_acp.refusal() else {'claude_direct': True}),
+                                   **({} if codex_acp.refusal() else {'codex_direct': True})))
             return
         if self.path == '/mobile/api/upload':
             self.do_upload()
@@ -7036,7 +7241,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
             if not config.get('writable'):
                 raise RuntimeError('Messaging is unavailable for this session.')
-            if self.path in CLAUDE_SCREEN_WRITES and config['agent'] == 'claude' and agy_acp.is_acp(config):
+            if self.path in CLAUDE_SCREEN_WRITES and config['agent'] in agy_acp.ADAPTED and agy_acp.is_acp(config):
                 self.respond(409, {'error': agy_acp.screen_write_refused(config)})
                 return
             if self.path == '/mobile/api/subagent-stop':
@@ -7071,8 +7276,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, result)
                 return
             if self.path == '/mobile/api/mode':
-                if config['agent'] not in ('claude', 'antigravity'):
-                    raise ValueError('Modes are for Claude and Antigravity sessions.')
+                if config['agent'] not in ('claude', 'antigravity') and not agy_acp.is_acp(config):
+                    raise ValueError('Modes are for Claude, Antigravity and direct Codex sessions.')
                 if (config['agent'] == 'antigravity' and config.get('agent_channel') != agy_acp.CHANNEL
                         and body.get('mode') in footer.AGY_MODES):
                     _wait_new_agy_modes(config)  # Before SEND_LOCK: other tabs can send meanwhile.
@@ -7106,11 +7311,13 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 with SEND_LOCK, screen_write(config, body):
                     pane_transition.check(config['id'])
-                    if config['agent'] == 'claude' and agy_acp.is_acp(config):
+                    if config['agent'] in agy_acp.ADAPTED and agy_acp.is_acp(config):
                         if key != 'Escape' or body.get('stop') is not True:
                             self.respond(409, {'error': agy_acp.screen_write_refused(config)})
                             return
                         agy_acp.stop_turn(config, turn=body.get('turn'))
+                        self.respond(200, {'accepted': True, **agy_acp.take_unsent(config)})
+                        return
                     elif config['agent'] == 'claude':
                         screen_prompt = body.get('screenPrompt')
                         if body.get('card') is True:
@@ -7141,6 +7348,8 @@ class Handler(BaseHTTPRequestHandler):
                         from terminal_input import stop_antigravity
                         if config.get('agent_channel') == agy_acp.CHANNEL:
                             stop_antigravity(config, turn=body.get('turn'))
+                            self.respond(200, {'accepted': True, **agy_acp.take_unsent(config)})
+                            return
                         else:
                             stop_antigravity(config)
                     elif config.get('agent_channel') == agy_acp.CHANNEL:
@@ -7276,7 +7485,12 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     with SEND_LOCK, screen_write(config, body):
                         pane_transition.check(config['id'])
-                        if config['agent'] == 'codex':
+                        if agy_acp.is_acp(config):
+                            if not isinstance(body.get('id'), str):
+                                self.respond(409, {'error': 'Reload this page before you cancel a queued message.'})
+                                return
+                            text = agy_acp.unqueue(config, id=body['id'])['text']
+                        elif config['agent'] == 'codex':
                             text = codex_queue.pull_back(config, body.get('expect'), body.get('count'), started=started)
                         else:
                             text = unqueue(config)
@@ -7410,7 +7624,7 @@ class Handler(BaseHTTPRequestHandler):
                     resume = {'resume_check': resume_check} if resume_check is not None else {}
                     is_mak = _mak_delivery(self)
                     # A header proves nothing: Mak-only side effects also need the socket proof. Without it the message still goes.
-                    if self.path == '/mobile/api/message' and not shell_mode and is_mak and _mak_reply(self.headers, message):
+                    if self.path == '/mobile/api/message' and not shell_mode and is_mak and _mak_reply(self.headers, message, config['agent']):
                         resume['on_sent'] = partial(_restart_saved_review, config, self.headers)
                     try:
                         with nullcontext() if is_mak else _agent_delivery(config):
@@ -7891,6 +8105,8 @@ if __name__ == '__main__':
     auth.check_startup(host)
     ask_bridge.pending.attach(paths.ASK_RESERVATIONS)  # before the first request: a live hook keeps its pane reserved
     http = TetherHTTPServer((host, port), Handler)
+    threading.Thread(target=first_listing, name='first-listing', daemon=True).start()
+    print(child_python.described(), flush=True)
     login_flow.runner.sweep()
     browser_cdp.start(notify, agent_finder=lambda pane: next(
         (entry['agent'] for entry in sessions() if entry['id'] == pane), 'agent'), identity_finder=pane_identity,
@@ -7918,7 +8134,7 @@ if __name__ == '__main__':
         watches.Store(), entries=current_sessions, fresh=fresh_sessions,
         tmux_id=watch_tmux_id, status=shared_status, fresh_status=fresh_status, lock=SEND_LOCK,
         submit_locked=submit_locked, track=tracked_tether_delivery,
-        send_gap=review_links.SEND_GAP, draft=lambda entry: _web_draft(entry['id'], bounded=True),
+        send_gap=review_links.SEND_GAP, draft=_chat_draft,
         on_event=outcomes_api.on_watch_event(outcome_store),
         on_parked_wake=outcomes_api.on_parked_wake(
             store=outcome_store, entries=fresh_sessions, folder_of=tab_folder, tmux_id=watch_tmux_id,
@@ -7946,11 +8162,16 @@ if __name__ == '__main__':
     task_sources.start()
     threading.Thread(target=tmux_names.watch, daemon=True).start()  # tmux renames flow back into pane names
     threading.Thread(target=watch_auto_resume, daemon=True).start()
+    old_hosts.Watcher(entries=current_sessions, lock=SEND_LOCK, draft=_chat_draft, changed=forget_sessions,
+                      update=lambda entry, entries, **kw: restart_tab.update_host(
+                          entry, discover(settings(), subprocess.run, repair_zoom=False), **kw)).start()  # B1944
     groups.HOLD = auto_resume.restoring  # no auto stack dissolves while saved tabs come back
     self_close.resume(subprocess.run, shared_status, sessions=current_sessions, lock=SEND_LOCK,
                       fresh=agent_tabs.self_close_fresh_status)
     threading.Thread(target=auto_stacks.watch, kwargs={'restoring': auto_resume.restoring}, daemon=True).start()  # empty and root-only auto stacks go
     threading.Thread(target=window_size.watch, daemon=True).start()
+    if paths.SCOPE_TMUX:
+        threading.Thread(target=tmux_priority.watch, name='tmux-priority', daemon=True).start()
     threading.Thread(target=backlog.watch, daemon=True).start()
     threading.Thread(target=backlog_github.watch, daemon=True).start()  # linked items sync with GitHub (B1459)
     threading.Thread(target=teams_replies.watch, args=(urgent_ping._config, teams_answer), daemon=True).start()

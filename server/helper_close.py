@@ -58,8 +58,8 @@ def background_work_hold(status, entry=None):
     - entry-level discovery fail-closed markers (registry_unreadable, or Claude /btw with no registry)."""
     if isinstance(status, dict):
         hold = status.get('closeHold')
-        if hold == 'unreadable':
-            return 'unreadable'
+        if hold in ('unreadable', 'unsent'):
+            return hold
         if hold:
             return 'background'
         if status.get('backgroundWait') is True:
@@ -90,9 +90,13 @@ def background_work_reason(status, entry=None, *, name=None):
     if name:
         if hold == 'unreadable':
             return f'Tether could not confirm that {name} is idle, so it stays open.'
+        if hold == 'unsent':
+            return f'{name} has a message that was not sent, so it stays open.'
         return f'{name} has running background work, so it stays open.'
     if hold == 'unreadable':
         return 'Tether could not confirm that the tab is idle. Close it after its work is done.'
+    if hold == 'unsent':
+        return 'That tab has a message that was not sent. Take the message back first.'
     return 'That tab has running background work. Close it after its work is done.'
 
 

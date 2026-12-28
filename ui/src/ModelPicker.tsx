@@ -100,7 +100,8 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
 
   const current = data?.models.find(item => item.current)
   const offered = current?.efforts ?? data?.efforts ?? []
-  // Codex can run at Max or Ultra, which Tether does not offer: show the level that is on.
+  // Codex can run at Max or Ultra where Tether does not offer them (B1345: Codex before 0.177.3, or a profile tab):
+  // show the level that is on.
   const levels = pane.agent === 'codex' && offered.length && data?.current_effort && costly.has(data.current_effort) && !offered.includes(data.current_effort) ? [...offered, data.current_effort] : offered
   const showEffort = levels.length > 0 && current?.effort !== false
   // The saved list never has the Ultracode state. Keep its place during the read, so no row moves under the pointer.

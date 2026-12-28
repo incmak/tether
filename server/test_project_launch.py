@@ -1400,8 +1400,9 @@ class WrapperTests(unittest.TestCase):
             with self.subTest(agent=agent):
                 fake = self.temp / 'bin' / agent
                 fake.unlink(missing_ok=True)
-                shutil.copy(shutil.which('sleep'), fake)
-                self.tmux('send-keys', '-t', 'proj', f'{fake} 60', 'Enter')
+                # A copy of bash: where sleep is one binary for all of coreutils, a copy under another name exits.
+                shutil.copy(shutil.which('bash'), fake)
+                self.tmux('send-keys', '-t', 'proj', f"{fake} -c 'read -t 60'", 'Enter')
                 until(lambda pid: pid and procinfo.table()[pid][1] == agent)
                 self.tmux('send-keys', '-t', 'proj', 'C-c')
                 until(lambda pid: pid is None)

@@ -440,8 +440,14 @@ function prefsHarness(initial, get, post, localStorage = storage(), { reader = f
   let timer, renderError
   let stateUpdates
   const layouts = []
+  let readerState, sameWindowReader  // useStoredPrefs in this window, beside usePrefs (B767)
   const react = {
     useState: init => {
+      if (readerState) {
+        const r = readerState, i = r.slot++
+        if (!(i in r.slots)) r.slots[i] = typeof init === 'function' ? init() : init
+        return [r.slots[i], update => { r.slots[i] = typeof update === 'function' ? update(r.slots[i]) : update }]
+      }
       const i = slot++
       if (!(i in slots)) slots[i] = typeof init === 'function' ? init() : init
       return [slots[i], update => {
@@ -455,7 +461,7 @@ function prefsHarness(initial, get, post, localStorage = storage(), { reader = f
     },
     useRef: current => (slots[slot++] ??= { current }),
     useCallback: callback => callback,
-    useEffect: effect => { pull ??= effect },
+    useEffect: effect => { if (readerState) readerState.effect ??= effect; else pull ??= effect },
     useLayoutEffect: effect => { layouts.push(effect) },
   }
   const globals = {
@@ -539,6 +545,15 @@ function prefsHarness(initial, get, post, localStorage = storage(), { reader = f
         stateUpdates = undefined
         for (const apply of held) apply()
       }
+    },
+    readStored: () => {
+      const r = readerState = sameWindowReader ??= { slots: [] }
+      try {
+        r.slot = 0
+        useStoredPrefs()
+        if (!r.started) { r.started = true; r.effect() }
+      } finally { readerState = undefined }
+      return r.slots[0]
     },
     pull: async () => {
       if (cleanup) localStorage.dispatchEvent(new Event('focus'))
@@ -4225,6 +4240,28 @@ test('r9 rule 6: first paint uses cache plus records, then ignores a cache that 
   assert.equal((await fresh.pull())[0].textSize, 'large', 'mounted display uses IndexedDB')
   assert.equal((await stored(disk)).textSize, 'large')
 })
+
+for (const blocked of ['localStorage writes fail', 'IndexedDB is missing and writes fail']) {
+  test(`B767: a voice toggle reaches useStoredPrefs in the same window when ${blocked}`, async () => {
+    const disk = storage()
+    const p = prefsHarness(r9Base, r9Server, changes => ({ prefs: changes, version: 2 }), disk,
+      { noIDB: blocked !== 'localStorage writes fail' })
+    const [, update] = await p.pull()
+    assert.equal(p.readStored().voiceOff, false)
+    const refuse = () => { throw new DOMException('Quota reached', 'QuotaExceededError') }
+    disk.setItem = refuse
+    disk.removeItem = refuse
+    update(() => ({ voiceOff: true, voiceSound: false }))
+    p.render()
+    await p.idle()
+    const read = p.readStored()
+    assert.deepEqual([read.voiceOff, read.voiceSound], [true, false], 'the mic sees the toggle without a storage write')
+    update(() => ({ voiceOff: false }))
+    p.render()
+    await p.idle()
+    assert.equal(p.readStored().voiceOff, false, 'and the toggle back')
+  })
+}
 
 test('r9 rule 6: cache event and channel each read IndexedDB, including useStoredPrefs', requiresIDB, async () => {
   const tabs = storage({ tabs: true })

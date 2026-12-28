@@ -6,6 +6,7 @@ export { formatElapsed } from './paneState'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ChevronDown, X } from 'lucide-react'
+import { keepTypingFocus } from './keyboardState'
 import './Notices.css'
 
 export type NoticeVariant = 'default' | 'info' | 'warning' | 'error'
@@ -56,7 +57,7 @@ function NoticeCard({ item }: { item: NoticeItem }) {
 export function NoticeStack({ items }: { items: NoticeItem[] }) {
   const ordered = GROUPS.flatMap(group => items.filter(item => (item.group ?? 'attention') === group))
   if (!ordered.length) return null
-  return <div className="notice-stack">{ordered.map(item => <NoticeCard key={item.id} item={item} />)}</div>
+  return <div className="notice-stack" onMouseDown={keepTypingFocus}>{ordered.map(item => <NoticeCard key={item.id} item={item} />)}</div>
 }
 
 // Time since `since` (ms), updated each second without a React render.

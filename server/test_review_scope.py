@@ -216,6 +216,12 @@ class ReviewGateLayout:
             yield
         self.assertIn(None, reads, 'Expected a failed HEAD read for the gate row')
 
+    def reflog_position(self, folder):
+        """The HEAD reflog position in a gate row of a hook that had time to read it. B1871: the hook's own read has
+        0.5 s, so on a busy host it gave None, and the review of the fixture's commit had no scope."""
+        path = self.git('rev-parse', '--path-format=absolute', '--git-path', 'logs/HEAD', cwd=folder)
+        return server.commit_gate._reflog_position(Path(path))
+
     def nested_gate_row(self, name, *, linked=False):
         outer = self.root / name
         nested = outer / 'nested'
@@ -270,7 +276,7 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         info = path.stat()
         key = server.commit_gate._message_key(create=True)
         return {'folder': str(folder), 'head': None if unborn else self.git('rev-parse', 'HEAD', cwd=folder),
-                'tree': self.git('write-tree', cwd=folder), 'reflog': server.commit_gate._head_reflog_position(folder),
+                'tree': self.git('write-tree', cwd=folder), 'reflog': self.reflog_position(folder),
                 'git_dir': {'path': str(path), 'dev': info.st_dev, 'ino': info.st_ino},
                 'messages': [server.commit_gate._message_digest(key, message)], 'head_attached': True,
                 **EXITED_GIT_IDENTITY}
@@ -518,10 +524,43 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         with self.assertRaises(server.commit_gate.GateError):
             server.commit_gate.install_hook(str(self.start), uninstall=True)
 
-    def test_commit_without_a_commit_msg_row_binds_nothing(self):
-        self.hooked_git('commit', '-qm', 'No row', '--no-verify', '--allow-empty', cwd=self.work)
-        self.assertEqual([json.loads(line)['event'] for line in self.log.read_text().splitlines()], ['commit'])
-        self.assertEqual(server.review_gate_records()[0], {})
+    def test_commit_without_a_commit_msg_row_binds_through_its_landing_record(self):
+        """B1857: cherry-pick, a plain rebase and commit --no-verify run only the post-commit hook."""
+        self.git('checkout', '-qb', 'side')
+        self.git('commit', '-qm', 'Side', '--allow-empty')
+        self.git('checkout', '-q', 'main')
+        self.git('commit', '-qm', 'Main', '--allow-empty')
+        follow_up = {**self.entry, 'review_after': 100, 'review_folder': str(self.start)}
+        for args in (('commit', '-qm', 'No row', '--no-verify', '--allow-empty'),
+                     ('cherry-pick', '--allow-empty', 'side'), ('rebase', '-q', 'main')):
+            self.log.write_bytes(b'')
+            self.hooked_git(*args, cwd=self.work)
+            rows = [json.loads(line) for line in self.log.read_text().splitlines()]
+            self.assertEqual({row['event'] for row in rows}, {'commit'})
+            head = self.git('rev-parse', 'HEAD', cwd=self.work)
+            for agent in server.REVIEW_GATE_AGENTS:
+                self.log.write_text(''.join(json.dumps({**row, 'source': agent}) + '\n' for row in rows))
+                for entry in ({**self.entry, 'agent': agent}, {**follow_up, 'agent': agent}):
+                    with self.subTest(args=args, agent=agent, follow_up='review_after' in entry):
+                        self.assertEqual(server.review_folder(entry), str(self.work))
+                        self.assertEqual(server.review_scope_of(entry)['commit'], head)
+                        # Another conversation, and a commit before the last request, bind nothing.
+                        self.assertEqual(server.review_folder({**entry, 'thread': HELPER_SESSION}), str(self.start))
+                late = {**follow_up, 'agent': agent, 'review_after': rows[-1]['at'] + 1}
+                self.assertEqual(server.review_folder(late), str(self.start))
+
+    def test_landing_record_without_a_conversation_binds_nothing(self):
+        """B1857: a deploy merge in the main checkout, or a record from an older gate."""
+        self.hooked_git('commit', '-qm', 'Landed', '--no-verify', '--allow-empty', cwd=self.work)
+        self.hooked_git('merge', '-q', '--ff-only', 'work', cwd=self.start)
+        rows = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual([(row['folder'], row.get('session')) for row in rows],
+                         [(str(self.work), SESSION), (str(self.start), None)])
+        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        for fields in ({'session': None}, {'source': 'terminal'}, {'commit': 'x'}, {'tree': None}, {'git_dir': None}):
+            with self.subTest(fields=fields):
+                self.log.write_text(json.dumps({**rows[0], **fields}) + '\n')
+                self.assertEqual(server.review_gate_records()[0], {})
 
     def test_tool_commits_bind_review_to_the_worktree_root_and_back_to_start(self):
         self.remove_commit_msg_hook()
@@ -565,9 +604,9 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         with patch.object(server.commit_gate, 'hook_writes_rows', return_value=None):
             row = self.tool_commit(f'git -C {shlex.quote(str(self.work))} commit --allow-empty -qm Unknown', 102)
         self.assertFalse({'folder', 'git_dir', 'commit'} & row.keys())
-        self.assertEqual(server.review_folder(self.entry), str(self.start))
+        self.assert_unconfirmed_target('unplaced')  # B978: not the start folder
 
-    def test_command_that_turns_its_folder_into_a_worktree_writes_no_binding(self):
+    def test_command_that_turns_its_folder_into_a_worktree_binds_the_new_worktree(self):
         # B688 review 1: PreToolUse saw the folder inside the main checkout; the commit landed in a new worktree.
         self.remove_commit_msg_hook()
         self.git('config', 'commit.gpgsign', 'false')
@@ -577,8 +616,164 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         inner.mkdir(parents=True)
         row = self.tool_commit(f'cd {shlex.quote(str(inner))} && git worktree add -q . -b feat && '
                                'git commit --allow-empty -qm Inner', 103)
-        self.assertFalse({'folder', 'git_dir', 'commit'} & row.keys())
-        self.assertEqual(server.review_folder(self.entry), str(self.work))
+        # B978: the command holds the message, so the commit binds to the worktree that it landed in.
+        self.assertEqual(row['folder'], str(inner))
+        self.assertEqual(server.review_folder(self.entry), str(inner))
+
+    def unhooked(self):
+        self.remove_commit_msg_hook()
+        self.git('config', 'commit.gpgsign', 'false')
+        self.git('config', 'user.name', 'Test')
+        self.git('config', 'user.email', 'test@example.invalid')
+
+    def run_call(self, command, at, *, meanwhile=None, printed=True, **post):
+        """One Bash call of SESSION. `meanwhile` runs between its two hooks, as another process does."""
+        data = {'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'session_id': SESSION, 'cwd': str(self.start),
+                'tool_use_id': f'tool-{at}', 'tool_input': {'command': command}}
+        with (patch.object(server.commit_gate, '_project', return_value=(None, True)),
+              own_time(server.commit_gate, time=lambda: at)):
+            self.assertEqual(server.commit_gate.hook(data), '')
+        if meanwhile:
+            meanwhile()
+        done = subprocess.run(['bash', '-c', command], cwd=self.start, capture_output=True, text=True)
+        output = done.stdout + done.stderr if printed else ''
+        event = ({'hook_event_name': 'PostToolUseFailure', 'error': f'Exit code {done.returncode}\n{output}'}
+                 if done.returncode else
+                 {'hook_event_name': 'PostToolUse', 'tool_response': {'stdout': output, 'stderr': '', **post}})
+        with own_time(server.commit_gate, time=lambda: at + 1):
+            self.assertEqual(server.commit_gate.hook({**data, **event}), '')
+        rows = [json.loads(line) for line in self.log.read_bytes().splitlines()]
+        return next((row for row in rows if row['event'] == 'landed' and row.get('id') == f'tool-{at}'), None)
+
+    def test_commit_in_a_folder_the_command_text_does_not_show_binds_its_worktree(self):
+        """B978: a subshell, a variable and a worktree that the same command adds. Quiet or not."""
+        self.unhooked()
+        work = shlex.quote(str(self.work))
+        shapes = (('(cd {} && git commit --allow-empty {} "Subshell")', self.work),
+                  ('W={}; cd "$W" && git commit --allow-empty {} "Variable"', self.work),
+                  ('git worktree add -q ../fresh{n} -b fresh{n} && cd ../fresh{n} && '
+                   'git commit --allow-empty {1} "Fresh"', self.start.parent / 'fresh{n}'))
+        at = 200
+        for number, option in enumerate(('-m', '-qm')):
+            for command, folder in shapes:
+                with self.subTest(command=command, option=option):
+                    at += 10
+                    folder = Path(str(folder).format(n=number))
+                    command = (command.format(work, option, n=number) if '{1}' in command
+                               else command.format(work, option))
+                    row = self.run_call(command, at)
+                    self.assertEqual((row['folder'], row['commit']),
+                                     (str(folder), self.git('rev-parse', 'HEAD', cwd=folder)))
+                    self.assertEqual(server.review_scope_of(self.entry)['folder'], str(folder))
+                    # Work in the start folder moves the target away again before the next shape.
+                    self.run_call('git commit --allow-empty -qm "Back"', at + 5)
+                    self.assertEqual(server.review_folder(self.entry), str(self.start))
+
+    def test_commit_of_another_process_is_not_taken_as_this_call_s_commit(self):
+        """B978: the other commit lands between the two hooks of our call."""
+        self.unhooked()
+        self.git('commit', '-qm', 'Base', '--allow-empty', cwd=self.work)
+        work = shlex.quote(str(self.work))
+
+        def other():
+            self.git('commit', '-qm', 'Theirs', '--allow-empty', cwd=self.work)
+        for number, (command, unplaced) in enumerate((
+                # Git says that our call committed nothing.
+                (f'cd {work} && git commit -m "Ours"', None), (f'W={work}; cd "$W" && git commit -m "Ours"', None),
+                # Our call failed, and nothing says if its commit landed first.
+                (f'cd {work} && git commit -qm "Ours" --bad-option', True),
+                (f'W={work}; cd "$W" && git commit -qm "Ours" --bad-option', True),
+                # The shell hides the failure.
+                (f'cd {work} && git commit -qm "Ours" --bad-option || true', True),
+                (f'cd {work} && git commit -q -F /missing || true', True),
+                # Our quiet call names no message, so neither commit is proven.
+                (f'W={work}; cd "$W" && git commit -q --allow-empty -F "$MESSAGE" || true', True))):
+            with self.subTest(command=command):
+                row = self.run_call(command, 200 + 10 * number, meanwhile=other) or {}
+                self.assertNotIn('folder', row)
+                self.assertEqual(row.get('unplaced'), unplaced)
+                target = server._review_target(self.entry)[0]
+                if unplaced:
+                    self.assertEqual(target.reason, 'unplaced')
+                else:
+                    self.assertEqual(target, str(self.start))
+        # When both land, ours decides.
+        fresh = self.start.parent / 'ours'
+        self.git('worktree', 'add', '-qb', 'ours', str(fresh))
+        row = self.run_call(f'W={shlex.quote(str(fresh))}; cd "$W" && git commit --allow-empty -qm "Ours"', 300,
+                            meanwhile=other)
+        self.assertEqual(row['folder'], str(fresh))
+
+    def test_proven_commit_binds_when_another_process_commits_after_it(self):
+        self.unhooked()
+        work = shlex.quote(str(self.work))
+        # The second commit stands for another process: the call shows neither its message nor its hash.
+        row = self.run_call(f'cd {work} && git commit --allow-empty -qm "Ours" && '
+                            'echo VGhlaXJz | base64 -d | git commit --allow-empty -qF -', 200)
+        self.assertEqual((row['folder'], row['commit']),
+                         (str(self.work), self.git('rev-parse', 'HEAD~1', cwd=self.work)))
+
+    def test_call_that_can_have_committed_somewhere_else_is_unplaced(self):
+        self.unhooked()
+        elsewhere = self.start.parent / 'elsewhere'
+        self.git('init', '-q', str(elsewhere))
+        for config in (('user.name', 'Test'), ('user.email', 'test@example.invalid')):
+            self.git('config', *config, cwd=elsewhere)
+        row = self.run_call(f'W={shlex.quote(str(elsewhere))}; cd "$W" && git commit --allow-empty -qm "Ours"', 200)
+        self.assertIs(row['unplaced'], True)
+        self.assert_unconfirmed_target('unplaced')
+        # The worker names a commit: the log then holds its worktree.
+        found = {'commit': self.git('rev-parse', 'HEAD', cwd=self.work), 'folder': str(self.work),
+                 'git_dir': self.work_check['git_dir']}
+        server.commit_gate.place_commit(SESSION, found, now=210)
+        self.assertEqual(server.review_scope_of(self.entry)['folder'], str(self.work))
+        # A command that moved to the background can commit later.
+        row = self.run_call('git commit -qm "Later" || true', 220, printed=False, backgroundTaskId='b1')
+        self.assertIs(row['unplaced'], True)
+
+    def test_amend_that_names_the_folder_places_a_commit_in_another_repository(self):
+        """B1895: the notice for a named hash that Tether cannot find asks for this command."""
+        self.unhooked()
+        elsewhere = self.start.parent / 'elsewhere'
+        self.git('init', '-q', str(elsewhere))
+        for config in (('user.name', 'Test'), ('user.email', 'test@example.invalid')):
+            self.git('config', *config, cwd=elsewhere)
+        path = shlex.quote(str(elsewhere))
+        # An earlier date: an amend in the same second would give the same hash.
+        self.run_call(f'export GIT_COMMITTER_DATE="1700000000 +0000"; W={path}; cd "$W" && '
+                      'git commit --allow-empty -qm "Ours"', 200)
+        self.assert_unconfirmed_target('unplaced')
+        self.run_call(f'git -C {path} commit --amend --no-edit --allow-empty', 210)
+        target = server.review_scope_of(self.entry)
+        self.assertEqual((target['folder'], target['commit']),
+                         (str(elsewhere), self.git('rev-parse', 'HEAD', cwd=elsewhere)))
+
+    def test_folder_that_the_command_makes_a_repository_is_unplaced(self):
+        """B978: the folder is known, and it is outside Git when the call starts."""
+        self.unhooked()
+        new = self.start.parent / 'new'
+        new.mkdir()
+        row = self.run_call(f'cd {shlex.quote(str(new))} && git init -q && git -c user.name=T -c user.email=t@e.invalid '
+                            'commit --allow-empty -qm "Init"', 200)
+        self.assertIs(row['unplaced'], True)
+        self.assert_unconfirmed_target('unplaced')
+
+    def test_tab_in_a_hooked_repository_that_commits_in_another_one_is_unplaced(self):
+        elsewhere = self.start.parent / 'elsewhere'
+        self.git('init', '-q', str(elsewhere))
+        for number, option in enumerate(('-m', '-qm')):
+            with self.subTest(option=option):
+                row = self.run_call(f'W={shlex.quote(str(elsewhere))}; cd "$W" && git -c user.name=T '
+                                    f'-c user.email=t@e.invalid commit --allow-empty {option} "Other"', 200 + 10 * number)
+                self.assertIs(row['unplaced'], True)
+                self.assert_unconfirmed_target('unplaced')
+
+    def test_failed_call_in_a_hooked_repository_ignores_another_process(self):
+        def other():
+            self.git('-c', 'core.hooksPath=/dev/null', '-c', 'user.name=T', '-c', 'user.email=t@e.invalid', '-c',
+                     'commit.gpgsign=false', 'commit', '-qm', 'Theirs', '--allow-empty', cwd=self.work)
+        command = f'W={shlex.quote(str(self.work))}; cd "$W" && git commit -q --allow-empty -F /missing'
+        self.assertIsNone(self.run_call(command, 200, meanwhile=other))
 
     def test_newest_eligible_row_wins_across_both_hook_kinds(self):
         self.git('config', 'extensions.worktreeConfig', 'true')
@@ -769,7 +964,7 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         self.assertEqual(self.landed_file.stat().st_mode & 0o777, 0o600)
 
         self.git('reflog', 'expire', '--expire=never', '--all', cwd=self.work)
-        live = server.commit_gate._head_reflog_position(self.work)
+        live = self.reflog_position(self.work)
         self.assertNotEqual(live['ino'], row['reflog']['ino'])
         self.assertIsNone(server.commit_gate.record_landed(row))
 
@@ -2650,6 +2845,58 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
                     self.assertIsNone(found)
                     self.assertNotIn(entry['id'], cache)
 
+    @contextmanager
+    def git_call_takes(self, seconds, *, only=None):
+        """Each subprocess.run Git call takes this long by a simulated clock: past its limit it times out, else it runs."""
+        run = subprocess.run
+        stopped = []
+
+        def slow(command, *args, **kwargs):
+            limit = kwargs.get('timeout')
+            if command[0] == 'git' and limit is not None and limit < seconds and (only is None or only in command):
+                stopped.append(command)
+                raise subprocess.TimeoutExpired(command, limit)
+            return run(command, *args, **kwargs)
+
+        with patch.object(subprocess, 'run', side_effect=slow):
+            yield stopped
+
+    def test_slow_identity_read_keeps_the_scope(self):
+        # B1800: a busy host can hold one Git call over 0.5 s. The scope reads accept that, so the identity reads must too.
+        folder = str(self.work)
+        identity = server.commit_gate.live_git_dir_key(folder)
+        self.assertIsNotNone(identity)
+        git_dir = dict(zip(('path', 'dev', 'ino'), identity))
+        bound = {**self.entry, 'review_folder': folder, 'review_git_dir': git_dir}
+        for name, entry in (('known', bound), ('unknown', {**self.entry, 'review_folder': folder})):
+            with (self.subTest(identity=name), patch.object(server, 'REVIEW_SCOPES', {}),
+                  self.git_call_takes(2) as stopped):
+                found = server.review_scope_of(entry)
+                self.assertEqual(stopped, [])
+                self.assertIsNotNone(found)
+                self.assertEqual(found['git_dir'], git_dir)
+                self.assertEqual(server.review_commit(entry), found['commit'])
+                self.assertEqual(server.review_location(entry), (folder, git_dir))
+
+    def test_slow_checkout_read_binds_the_nested_repository(self):
+        outer, nested, row_key = self.nested_gate_row('slow-checkout')
+        key = server.commit_gate.live_git_dir_key(str(nested))
+        self.assertNotEqual(key, row_key)
+        row = {'folder': str(outer), 'git_dir': dict(zip(('path', 'dev', 'ino'), row_key))}
+        with self.git_call_takes(2) as stopped:
+            self.assertEqual(server._fallback_git_dir(str(nested / 'subdir'), row), key)
+        self.assertEqual(stopped, [])
+
+    def test_identity_read_past_its_limit_still_refuses(self):
+        folder = str(self.work)
+        identity = server.commit_gate.live_git_dir_key(folder)
+        entry = {**self.entry, 'review_folder': folder,
+                 'review_git_dir': dict(zip(('path', 'dev', 'ino'), identity))}
+        with patch.object(server, 'REVIEW_SCOPES', {}), self.git_call_takes(60, only='--absolute-git-dir') as stopped:
+            self.assertIsNone(server.review_scope_of(entry))
+            self.assertIsNone(server.review_commit(entry))
+        self.assertEqual(len(stopped), 2)
+
     def test_unknown_identity_with_none_known_keeps_path_scope(self):
         folder = str(self.work)
         entry = {**self.entry, 'cwd': folder}
@@ -2802,7 +3049,7 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         self.git('commit', '--allow-empty', '-qm', 'Work with fixed dates', cwd=self.work, env=env)
         self.git('switch', '-q', '--detach', 'HEAD', cwd=self.work)
         head = self.git('rev-parse', 'HEAD', cwd=self.work)
-        reflog = server.commit_gate._head_reflog_position(self.work)
+        reflog = self.reflog_position(self.work)
         args = ('-c', f'core.hooksPath={hooks}', 'commit', '--amend', '--allow-empty', '--no-edit')
         for code in ('1', '0'):
             with self.subTest(hook_exit=code):
@@ -2814,7 +3061,7 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
                 else:
                     self.git(*args, cwd=self.work, env=attempt_env)
                 self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.work), head)
-                self.assertEqual(server.commit_gate._head_reflog_position(self.work), reflog)
+                self.assertEqual(self.reflog_position(self.work), reflog)
                 row = server.review_gate_records()[0]['claude', SESSION][0]
                 self.assertIsNone(server.commit_gate.record_landed(row))
                 self.assert_unconfirmed_target()
@@ -2870,6 +3117,29 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
 
     def test_in_flight_commit_that_exits_without_landing_uses_older_row(self):
         self.check_in_flight_commit(land=False)
+
+    def test_antigravity_commit_in_another_worktree_is_the_review_folder(self):
+        """B1313: the tab stays in the main checkout while its agent commits in a worktree."""
+        entry = {**self.entry, 'agent': 'antigravity'}
+        follow_up = {**entry, 'review_after': 100, 'review_folder': str(self.start)}
+        for source, session, expected in (('antigravity', SESSION, self.work), ('antigravity', HELPER_SESSION, self.start),
+                                          ('claude', SESSION, self.start)):
+            self.log.write_bytes(self.line(source=source, session=session))
+            for request in (entry, follow_up):
+                with self.subTest(source=source, session=session, follow_up='review_after' in request):
+                    self.assertEqual(server.review_folder(request), str(expected))
+        self.log.write_bytes(self.line(source='antigravity'))
+        self.assertEqual(server.review_scope_of(entry)['commit'], self.git('rev-parse', 'HEAD', cwd=self.work))
+
+    def test_antigravity_commit_that_the_sandbox_hides_holds_the_request(self):
+        """B1313: a Git pid from the sandbox does not exist here, which is no proof that the commit was aborted."""
+        entry = {**self.entry, 'agent': 'antigravity'}
+        attempt = self.gate_fields(self.work, 'Still running')
+        self.log.write_bytes(self.line(source='antigravity', **attempt))
+        self.assertEqual(server.review_folder(entry), str(self.start))
+        self.log.write_bytes(self.line(source='antigravity', pid_ns=-1, **attempt))
+        self.assertIsNone(server.review_folder(entry))
+        self.assertIsInstance(server._review_target(entry)[0], review_links.ScopeUnconfirmed)
 
     def test_landing_cache_does_not_confirm_a_same_time_row_with_another_message(self):
         self.log.write_bytes(self.line())

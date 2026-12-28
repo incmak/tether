@@ -1,4 +1,5 @@
 import { useLayoutEffect } from 'react'
+import type { MouseEvent } from 'react'
 
 const TEXT_INPUT = new Set(['text', 'search', 'email', 'password', 'tel', 'url', 'number'])
 
@@ -6,6 +7,18 @@ function editable(element: Element | null) {
   if (element instanceof HTMLInputElement) return !element.readOnly && TEXT_INPUT.has(element.type)
   if (element instanceof HTMLTextAreaElement) return !element.readOnly
   return element instanceof HTMLElement && (element.isContentEditable || element.tagName === 'IFRAME')
+}
+
+// The text boxes that hide the phone tab bar: the :focus rule in ExplorerPhone.css (also read-only boxes) and data-keyboard below.
+const typingBox = (element: Element | null) => !!element?.matches('textarea, input:not([type]), input[type=text], input[type=search], iframe') || editable(element)
+
+// A press on a control would move the focus out of the text box. The keyboard would close or the tab bar would return,
+// and the control would move away before the click. So a press leaves the focus in the box. On a desktop the box keeps the caret.
+// Put this on the message box area and each area just above it. A press on another text box still moves the focus.
+export function keepTypingFocus(event: MouseEvent) {
+  const target = event.target
+  if (event.button === 0 && target instanceof Element && typingBox(document.activeElement)
+    && target.closest('button, a, label, summary') && !typingBox(target) && !target.closest('select')) event.preventDefault()
 }
 
 // Keep the keyboard state in sync with focus and the measured viewport.

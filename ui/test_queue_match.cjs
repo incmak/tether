@@ -33,6 +33,10 @@ assert.deepEqual(shown(['echo one', '! echo two'], ['!echo one', '!! echo two'])
 assert.deepEqual(matchQueued([entry('echo two'), entry('! echo two')], [local('!echo two'), local('!! echo two')]).matches, [entry('echo two'), entry('! echo two')])
 assert.deepEqual(shown(['! echo two'], ['!echo two']), ['! echo two'])
 assert.deepEqual(shown(['ls'], ['! ls']), [])
+// B1558: after a turn, Claude puts a waiting "/plan TEXT" back in its queue as "Plan: TEXT" (2.1.358). Before that, it has the sent text.
+assert.deepEqual(shown(['Plan: name one colour.', '/plan name one bird.'], ['/plan name one colour.', '/plan  name one bird.']), [])
+assert.deepEqual(shown(['Plan: name one colour.'], ['/plan name one bird.']), ['Plan: name one colour.'])
+assert.deepEqual(shown(['Plan:'], ['/plan']), ['Plan:'])
 // Each command takes one entry, and the exact text comes first.
 assert.deepEqual(shown(['ls', 'ls'], ['!ls']), ['ls'])
 assert.deepEqual(matchQueued([entry('ls')], [local('!ls'), local('ls')]).matches, [undefined, entry('ls')])

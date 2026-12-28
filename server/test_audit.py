@@ -952,19 +952,23 @@ class AuditTests(unittest.TestCase):
 
     def test_default_actor_context_and_tmux_cache(self):
         tmux = SimpleNamespace(returncode=0, stdout='Audit Log\tcodex\n')
+        clock = 100
+        # The patch replaces time.monotonic for every thread; a clock that is read, not used up, stays right (B855).
         with (mock.patch.object(audit.subprocess, 'run', return_value=tmux) as run,
-              mock.patch.object(audit.time, 'monotonic', side_effect=(100, 159, 160))):
+              mock.patch.object(audit.time, 'monotonic', side_effect=lambda: clock)):
             self.assertEqual(audit.record('tab.start', 'Started')['actor'], {'source': 'cli'})
             os.environ['TMUX_PANE'] = '%12'
             expected = {'source': 'agent-cli', 'pane': '%12', 'tab': 'Audit Log', 'agent': 'codex'}
             self.assertEqual(audit.record('tab.start', 'Started')['actor'], expected)
             with audit.acting('server'):
                 self.assertEqual(audit.record('tab.start', 'Started')['actor'], {'source': 'server'})
+            clock = 159
             self.assertEqual(audit.record('tab.start', 'Started')['actor'], expected)
             run.assert_called_once_with([paths.TMUX, 'display-message', '-p', '-t', '%12',
                                          '#{@chat_name}\t#{pane_current_command}'],
                                         capture_output=True, text=True, timeout=1)
             tmux.stdout = ''
+            clock = 160
             self.assertEqual(audit.record('tab.start', 'Started')['actor'], {'source': 'agent-cli', 'pane': '%12'})
             self.assertEqual(run.call_count, 2)
 

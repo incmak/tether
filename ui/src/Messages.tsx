@@ -5,7 +5,7 @@ import { StatusCard } from './StatusCard'
 import { parseNeedsYou } from './needsYouBlock'
 import { NeedsYouCard, type PrefillDraft } from './NeedsYouCard'
 import { COORDINATOR_RULES, INTERRUPTED } from './injectedPrompt'
-import { shellCommand } from './shellCommand'
+import { hasShellMode, shellCommand } from './shellCommand'
 import { copyText } from './clipboard'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
@@ -120,7 +120,7 @@ function WatchGroup({ id, run, time, api, session }: { id: string; run: WatchRun
       : <div key={item.id} className="watch-reply" data-msg-id={item.id}>{item.text.split(/\n\s*\n/).map((part, at) => <p key={at}><Linked text={part.trim()} /></p>)}<MessageActions text={item.text} time={item.time} worked={item.worked_ms} /></div>)}</div>
   </details>
 }
-export function Message({ id, role, kind, title, text, source, legacy, tabs, prompt, sender, unavailable, count, time, worked, tools, api, session, actions = true, images, imageKey, live, runningShown, watch, advisor, reviewAction, highlightNeeds, onPrefill }: { reviewAction?: ReactNode; watch?: WatchRun; live?: boolean; runningShown?: boolean; images?: number; imageKey?: string; actions?: boolean; id: string; role: string; kind?: unknown; title?: string; text: string; source?: ChatMessage['source']; legacy?: ChatMessage['legacy']; tabs?: ChatMessage['tabs']; prompt?: ChatMessage['prompt']; sender?: string; unavailable?: boolean; count?: unknown; time?: string; worked?: number; tools?: ToolSummary[]; advisor?: AdvisorCall; api: Api; session: string; highlightNeeds?: boolean; onPrefill?: PrefillDraft }) {
+export function Message({ id, role, kind, title, text, source, legacy, tabs, prompt, sender, unavailable, count, time, worked, tools, api, session, actions = true, images, imageKey, live, runningShown, watch, advisor, reviewAction, highlightNeeds, onPrefill, agent }: { agent?: string; reviewAction?: ReactNode; watch?: WatchRun; live?: boolean; runningShown?: boolean; images?: number; imageKey?: string; actions?: boolean; id: string; role: string; kind?: unknown; title?: string; text: string; source?: ChatMessage['source']; legacy?: ChatMessage['legacy']; tabs?: ChatMessage['tabs']; prompt?: ChatMessage['prompt']; sender?: string; unavailable?: boolean; count?: unknown; time?: string; worked?: number; tools?: ToolSummary[]; advisor?: AdvisorCall; api: Api; session: string; highlightNeeds?: boolean; onPrefill?: PrefillDraft }) {
   if (kind === 'watch' && watch) return <WatchGroup id={id} run={watch} time={time} api={api} session={session} />
   // Before the text rules below: the body of an agent's message can look like a review, a status or a shell command.
   if (role === 'user' && !kind && source === 'tether' && prompt === 'agent-message') return <AgentMessage id={id} text={text} sender={sender} unavailable={unavailable} time={time} />
@@ -156,14 +156,14 @@ export function Message({ id, role, kind, title, text, source, legacy, tabs, pro
   if (kind === 'terminal' && !id.startsWith('shell:') && !text.trim().includes('\n') && text.trim().length <= 240) return <p className="notice-line command-result" data-msg-id={id}><Check size={15} />
     <span>{text.trim().split('`').map((part, index) => index % 2 ? <code key={index}>{part}</code> : <Linked key={index} text={part} />)}</span></p>
   if (kind === 'terminal') return <div data-msg-id={id}><TerminalSnapshot text={text} shell={id.startsWith('shell:')} /></div>
-  const shell = role === 'user' && !kind ? shellCommand(text) : null
+  const shell = role === 'user' && !kind && hasShellMode(agent) ? shellCommand(text) : null
   if (shell) return <div className="terminal-block shell-run" data-msg-id={id} role="group" aria-label="Shell command result">
     <div className="shell-run-head"><code className="shell-run-prompt"><span className="shell-sigil" aria-hidden="true">$</span> {shell.command}</code><span className={`exit-chip ${shell.exit ? 'failed' : 'ok'}`}>Exit {shell.exit}</span></div>
     {shell.output && <pre className="terminal-snapshot" tabIndex={0} aria-label="Command output"><code>{shell.output}</code></pre>}
     <CopyButton text={shell.output || shell.command} label="Copy command output" className="copy-chip" />
   </div>
   // A "!" line the person sent: the agent ran it in its terminal. Show it as the prompt line of the output below it.
-  const command = role === 'user' && !kind ? /^!\s*(\S[\s\S]*)$/.exec(text) : null
+  const command = role === 'user' && !kind && hasShellMode(agent) ? /^!\s*(\S[\s\S]*)$/.exec(text) : null
   if (command) return <div className="shell-command" data-msg-id={id} role="group" aria-label="Shell command"><span className="shell-sigil" aria-hidden="true">$</span><code>{command[1]}</code></div>
   if (role === 'user' && !kind && (source === 'tether' || legacy)) {
     const review = parseReview(text)

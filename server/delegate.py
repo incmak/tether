@@ -219,11 +219,10 @@ def validate(body, entries, models=None):
     if channel is not None:
         if channel not in ('tui', 'acp'):
             raise ValueError('Choose tui or acp for channel.')
-        if channel == 'acp' and agent == 'codex':
-            raise ValueError('The acp channel is only supported for Claude and Antigravity.')
-        if channel == 'acp' and agent == 'claude':
+        if channel == 'acp' and agent in ('claude', 'codex'):
             import claude_acp
-            if why := claude_acp.refusal():
+            import codex_acp
+            if why := (claude_acp if agent == 'claude' else codex_acp).refusal():
                 raise ValueError(why)
     _check_effort(agent, body.get('model'), body.get('effort'))
     review = normalize_review(body.get('review', False))
@@ -520,9 +519,12 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
                    or (agent == 'antigravity' and credential == antigravity_provider.VERTEX)):
         raise ValueError('Vertex AI test tabs cannot join review links.')
     _check_launch_model(agent, body.get('model'), credential, entries=entries, run=run)
-    acp = agent in ('claude', 'antigravity') and body.get('channel') == 'acp'
+    acp = body.get('channel') == 'acp'
     if acp:
         import agy_acp
+        if profile:
+            import codex_acp
+            raise ValueError(codex_acp.PLAN_ONLY)
         if credential not in (None, antigravity_provider.VERTEX):
             raise ValueError(agy_acp.UNSUPPORTED_CREDENTIAL)
         agy_acp.require_trusted(folder, credential=credential, agent=agent)
@@ -573,7 +575,7 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         import agy_acp
         start_head = review_scope.head(folder) if review == 'source' else None
         agy_acp.record_project_revision(pane, run=run)
-        acp_full_auto, fallback_notice = False, None  # Claude starts in the mode its own settings give, as in a terminal
+        acp_full_auto, fallback_notice = False, None  # Claude and Codex start in the mode their own settings give
         if agent == 'antigravity':
             want_full_auto = agy_full_auto()
             sandbox = terminal_input._sandbox_decision(credential, want_full_auto)

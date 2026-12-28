@@ -22,22 +22,19 @@ import share_store
 ABC_SHA256 = hashlib.sha256(b'abcdef').hexdigest()
 
 
-def drain_previews(test, timeout=10):
-    """Wait for preview jobs that finished uploads queued. The worker opens the catalog in the test's folder, so it
-    must finish before the folder is removed (B22)."""
-    jobs = share_previews._queue
-    with jobs.all_tasks_done:
-        jobs.all_tasks_done.wait_for(lambda: not jobs.unfinished_tasks, timeout)
-    test.assertEqual(jobs.unfinished_tasks, 0, 'Share preview jobs still run after the test.')
+def no_preview_tools():
+    """Uploads start no preview tools: these tests do not check previews (test_share_previews does), and the worker
+    would still use the test's folder when it is removed (B22, B1864)."""
+    return patch.object(share_previews, 'tools', return_value={})
 
 
 class ShareAPItests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.addCleanup(drain_previews, self)  # runs before the folder is removed
         self.root = Path(self.temp.name) / 'share'
-        for item in (patch.object(auth, 'MODE', 'proxy'), patch.object(paths, 'SHARE', self.root), patch.object(share_api, '_store', None)):
+        for item in (patch.object(auth, 'MODE', 'proxy'), patch.object(paths, 'SHARE', self.root), patch.object(share_api, '_store', None),
+                     no_preview_tools()):
             item.start()
             self.addCleanup(item.stop)
         self.http = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
@@ -48,13 +45,12 @@ class ShareAPItests(unittest.TestCase):
     def stop_server(self):
         self.http.shutdown()
         self.http.server_close()
-        self.thread.join(5)
-        self.assertFalse(self.thread.is_alive())
+        self.thread.join()
 
     def request(self, method, action, body=None, headers=None):
         sent = {'Host': 'phone.test', 'Origin': 'http://phone.test', 'X-Codex-Mobile': '1'}
         sent.update(headers or {})
-        connection = http.client.HTTPConnection('127.0.0.1', self.http.server_address[1], timeout=5)
+        connection = http.client.HTTPConnection('127.0.0.1', self.http.server_address[1])
         try:
             connection.request(method, share_api.PREFIX + action, body, sent)
             response = connection.getresponse()
@@ -171,7 +167,7 @@ class ShareAPItests(unittest.TestCase):
         for headers in ({'X-Codex-Mobile': ''}, {'Origin': 'http://evil.test'}, {'Origin': ''}):
             self.assertEqual(self.request('POST', 'upload', b'x', headers)[0], 403)
         # http.client does not inject the application header.
-        connection = http.client.HTTPConnection('127.0.0.1', self.http.server_address[1], timeout=5)
+        connection = http.client.HTTPConnection('127.0.0.1', self.http.server_address[1])
         try:
             connection.request('POST', share_api.PREFIX + 'delete', b'{}', {'Host': 'phone.test', 'Origin': 'http://phone.test'})
             self.assertEqual(connection.getresponse().status, 403)
@@ -191,7 +187,7 @@ class ShareAPItests(unittest.TestCase):
         self.assertEqual(self.request('POST', 'thumb/missing', b'x', {'Content-Type': 'image/jpeg', 'Content-Length': str(512 * 1024 + 1)})[0], 413)
         # Half-close the request so the server sees EOF rather than a client timeout.
         for with_length in (True, False):
-            sock = socket.create_connection(self.http.server_address, timeout=5)
+            sock = socket.create_connection(self.http.server_address)
             try:
                 headers = ('Content-Length: 10\r\n' if with_length else '')
                 raw = ('POST /mobile/api/share/upload HTTP/1.0\r\nHost: phone.test\r\nOrigin: http://phone.test\r\n'
@@ -234,10 +230,9 @@ class ResumableAPITests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.addCleanup(drain_previews, self)  # runs before the folder is removed
         self.root = Path(self.temp.name) / 'share'
         for item in (patch.object(auth, 'MODE', 'proxy'), patch.object(paths, 'SHARE', self.root),
-                     patch.object(share_api, '_store', None),
+                     patch.object(share_api, '_store', None), no_preview_tools(),
                      patch.object(share_store.shutil, 'disk_usage', return_value=type('Disk', (), {'free': 10**12})())):
             item.start()
             self.addCleanup(item.stop)

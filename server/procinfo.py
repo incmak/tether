@@ -713,9 +713,32 @@ def socket_owner(local_port, remote_port, uid, *, timeout=1, addresses=None, uni
     return pid_with_socket(inode, uid) if inode is not None else None
 
 
+_RUN = subprocess.run
+
+
+def _linux_table(proc):
+    """What `ps -eo pid=,ppid=,comm=` prints, without a child process: on a busy machine ps waited 0.4 s (B1924).
+    Only a process that ended or that this user may not see is left out, as in ps. Any other error is raised, because
+    a table with holes would make live agents look closed."""
+    processes = {}
+    for name in os.listdir(proc):
+        if not name.isdigit():
+            continue
+        try:
+            text = read_bytes(f'{proc}/{name}/stat')
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+        # The name can hold spaces and parentheses: it ends at the last ')'. The state and the parent follow it.
+        head, _, tail = text.rpartition(b')')
+        comm_name = head.partition(b'(')[2].decode(errors='replace').strip(' ')
+        if comm_name:
+            processes[int(name)] = (int(tail.split(None, 2)[1]), comm_name)
+    return processes
+
+
 def table(run=subprocess.run, fresh=False, *, strict=False):
     """All processes as {pid: (ppid, name)}. On macOS the ps snapshot is shared for a second; fresh=True reads it
-    again (Linux always reads ps)."""
+    again. Linux always reads /proc again; a caller with its own run gets ps through it."""
     if DARWIN:
         result = {}
         for pid, row in _darwin_snapshot(fresh=fresh).items():
@@ -727,6 +750,8 @@ def table(run=subprocess.run, fresh=False, *, strict=False):
                 if strict:
                     result[pid] = (row['ppid'], '')
         return result
+    if run is _RUN:
+        return _linux_table(ROOT)
     command = ['ps', '-eo', 'pid=,ppid=,comm=']
     ps = run(command, capture_output=True, text=True, timeout=5)
     if ps.returncode:

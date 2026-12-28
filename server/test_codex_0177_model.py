@@ -527,7 +527,9 @@ class CodexReviewRound3Test(unittest.TestCase):
                 ('Ultra', 'GPT-6.1 Terra', '/model gpt-6.1-terra --reasoning=ultra'),
                 # A label the catalog does not list gets the general form, never a slug made from the label.
                 ('max', 'GPT-7-Nova', '/model <model> --reasoning=max')):
-            with self.subTest(effort=effort, label=label), patch('codex_level.models', return_value=CATALOG):
+            # A tab whose catalog may not be the installed one: Tether drives the picker, never the typed form (B1345).
+            with self.subTest(effort=effort, label=label), patch('codex_level.models', return_value=CATALOG), \
+                    patch.object(model_picker, 'installed_codex', return_value=False):
                 result, keys, opened = self.apply(['›\n'], '1', effort, label=label)
                 self.assertIsInstance(result, model_picker.PickerError)
                 self.assertIn('B1345', str(result))

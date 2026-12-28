@@ -108,11 +108,17 @@ def read_project(pid):
     return {'override': data['override'], 'level': data['level']}
 
 
+_WRITES_LOCK = threading.Lock()
 _WRITES = {}  # path → writes by this process: two quick writes can share an inode and a coarse file time
 
 
+def count_write(path):
+    with _WRITES_LOCK:
+        _WRITES[str(path)] = _WRITES.get(str(path), 0) + 1
+
+
 def _write(path, text):
-    _WRITES[str(path)] = _WRITES.get(str(path), 0) + 1
+    count_write(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
     try:
@@ -347,6 +353,7 @@ VALUE_OPTIONS = {'-c', '--config', '-p', '--profile', '-m', '--model', '-C', '--
                  '--ask-for-approval', '-i', '--image', '--enable', '--disable'}
 CACHE_SECONDS = 5
 _cache = {'at': 0.0, 'value': None}
+_today_lock = threading.Lock()
 _today_seen = {}  # rollout file name -> True when it is a Codex exec session (a file never changes its first line)
 _lock = threading.Lock()
 
@@ -475,21 +482,22 @@ def today_count(now=None, codex_home=None):
         names = [entry.name for entry in os.scandir(folder) if entry.name.endswith('.jsonl')]
     except OSError:
         return 0
-    for key in [key for key in _today_seen if not key.startswith(f'{folder}/')]:
-        del _today_seen[key]  # yesterday's files
-    for name in names:
-        key = f'{folder}/{name}'
-        if key not in _today_seen:
-            try:
-                with open(folder / name, 'rb') as source:
-                    head = source.read(4096)
-            except OSError:
-                continue
-            exec_run = b'"originator":"codex_exec"' in head or b'"source":"exec"' in head
-            if not exec_run and b'\n' not in head:  # the first line is not complete yet: look again next time
-                continue
-            _today_seen[key] = exec_run
-        count += _today_seen[key]
+    with _today_lock:
+        for key in [key for key in _today_seen if not key.startswith(f'{folder}/')]:
+            del _today_seen[key]  # yesterday's files
+        for name in names:
+            key = f'{folder}/{name}'
+            if key not in _today_seen:
+                try:
+                    with open(folder / name, 'rb') as source:
+                        head = source.read(4096)
+                except OSError:
+                    continue
+                exec_run = b'"originator":"codex_exec"' in head or b'"source":"exec"' in head
+                if not exec_run and b'\n' not in head:  # the first line is not complete yet: look again next time
+                    continue
+                _today_seen[key] = exec_run
+            count += _today_seen[key]
     return count
 
 

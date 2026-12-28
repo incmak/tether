@@ -14,12 +14,15 @@ import unittest
 import unittest.mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import auth
 import dev_previews
 from dev_previews import DevPreviews, Guard, Refused
+from own_time import own_time
 
 UID = 1000
+HANG = 60  # seconds: ends a test when the proxy never answers or never closes. A working proxy does not come near it.
 PROC_TCP = """  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 5001 1 0000000000000000 100 0 0 10 0
    1: 00000000:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 5002 1 0000000000000000 100 0 0 10 0
@@ -594,16 +597,6 @@ class Upstream(BaseHTTPRequestHandler):
             except OSError:
                 pass
             self.close_connection = True
-        elif self.path == '/slow-head':
-            try:
-                self.connection.sendall(b'HTTP/1.1 200 OK\r\n')
-                for index in range(40):
-                    time.sleep(0.1)
-                    self.connection.sendall(b'X-Drip-%d: 1\r\n' % index)
-                self.connection.sendall(b'Content-Length: 2\r\n\r\nok')
-            except OSError:
-                pass
-            self.close_connection = True
         elif self.path.startswith('/raw/'):
             answers = {
                 'two-lengths': b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nhello',
@@ -666,7 +659,7 @@ class ProxyCase(unittest.TestCase):
         if origin and method not in ('GET', 'HEAD') and 'Origin' not in headers:
             # A browser sends Origin with every write. tailscale serve adds X-Forwarded-Proto: https.
             headers['Origin'] = ('https://' if headers.get('X-Forwarded-Proto') == 'https' else 'http://') + self.host
-        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=HANG)
         connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
         data = response.read()
@@ -682,7 +675,7 @@ class ProxyCase(unittest.TestCase):
         self.marker = cookies[1].split(';')[0] if len(cookies) > 1 else None
         return link, response
 
-    def raw(self, request, wait=10):
+    def raw(self, request, wait=HANG):
         """Send bytes as they are and return everything the proxy answers until it closes."""
         client = socket.create_connection(('127.0.0.1', self.port), timeout=wait)
         self.addCleanup(client.close)
@@ -1225,43 +1218,40 @@ class LimitTests(ProxyCase):
     def make_guard(self):
         return Guard(connections=3, sockets=1, accept=0.3, head=0.6, write=0.5, upstream_head=0.8, lease_check=0.2)
 
-    def free_slots(self, want, wait=6):
+    def free_slots(self, want, wait=HANG):
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline and self.guard.connections._value != want:
             time.sleep(0.05)
         return self.guard.connections._value
 
     def test_a_dripping_request_head_has_one_deadline(self):
-        client = socket.create_connection(('127.0.0.1', self.port), timeout=5)
+        now = time.monotonic()
+        self.enterContext(own_time(dev_previews, monotonic=lambda: now))
+        client = socket.create_connection(('127.0.0.1', self.port), timeout=HANG)
         self.addCleanup(client.close)
         client.sendall(b'GET / HTTP/1.1\r\nHost: x\r\n')
-        started, closed = time.monotonic(), False
+        hang = time.monotonic() + HANG
+        while not self.guard.deadlines and time.monotonic() < hang:
+            time.sleep(0.01)
+        self.assertTrue(self.guard.deadlines, 'the proxy set no deadline for the request head')
         try:
-            while time.monotonic() - started < 4:
-                time.sleep(0.2)  # each read gets bytes in time; the head as a whole does not
+            for _ in range(3):
+                now += 0.25  # each read gets bytes in time; the head as a whole does not
                 client.sendall(b'X-Drip: 1\r\n')
-                client.settimeout(0.01)
-                try:
-                    if client.recv(1) == b'':
-                        closed = True
-                        break
-                except socket.timeout:
-                    pass
-        except OSError:
-            closed = True
-        self.assertTrue(closed, 'the dripping connection stayed open')
-        self.assertLess(time.monotonic() - started, 3)
+            self.assertEqual(client.recv(1), b'', 'the proxy answered a head that never ended')
+        except ConnectionError:
+            pass  # closed while a drip was on its way
         self.assertEqual(self.free_slots(3), 3)
 
     def test_connections_have_a_limit(self):
-        self.guard.head = 30  # the idle connections below stay
-        idle = [socket.create_connection(('127.0.0.1', self.port), timeout=5) for _ in range(3)]
+        self.guard.head = 10 * HANG  # the idle connections below stay, and no head deadline closes the extra one
+        idle = [socket.create_connection(('127.0.0.1', self.port), timeout=HANG) for _ in range(3)]
         for sock in idle:
             self.addCleanup(sock.close)
         self.assertEqual(self.free_slots(0), 0)
-        started = time.monotonic()
-        self.assertEqual(self.raw(b'GET / HTTP/1.1\r\nHost: x\r\n\r\n', wait=5), b'')  # closed, no worker
-        self.assertLess(time.monotonic() - started, 3)
+        extra = socket.create_connection(('127.0.0.1', self.port), timeout=HANG)
+        self.addCleanup(extra.close)
+        self.assertEqual(extra.recv(1), b'')  # closed, no worker
         idle[0].close()
         self.assertTrue(self.raw(b'GET / HTTP/1.1\r\nHost: x\r\n\r\n').startswith(b'HTTP/1.1 401 '))
         for sock in idle:
@@ -1271,17 +1261,17 @@ class LimitTests(ProxyCase):
     def test_websockets_have_a_limit(self):
         self.sign_in()
         upgrade = self.head(path='/ws') + b'Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n'
-        first = socket.create_connection(('127.0.0.1', self.port), timeout=5)
+        first = socket.create_connection(('127.0.0.1', self.port), timeout=HANG)
         self.addCleanup(first.close)
         first.sendall(upgrade)
         self.assertTrue(first.recv(4096).startswith(b'HTTP/1.1 101 '))
         self.assertTrue(self.raw(upgrade).startswith(b'HTTP/1.1 503 '))
         self.assertEqual(self.request('GET', '/')[0].status, 200)  # plain requests still pass
         first.close()
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + HANG
         while time.monotonic() < deadline and self.guard.sockets._value != 1:
             time.sleep(0.05)
-        second = socket.create_connection(('127.0.0.1', self.port), timeout=5)
+        second = socket.create_connection(('127.0.0.1', self.port), timeout=HANG)
         self.addCleanup(second.close)
         second.sendall(upgrade)
         self.assertTrue(second.recv(4096).startswith(b'HTTP/1.1 101 '))
@@ -1291,7 +1281,7 @@ class LimitTests(ProxyCase):
         client = socket.socket()
         self.addCleanup(client.close)
         client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-        client.settimeout(5)
+        client.settimeout(HANG)
         client.connect(('127.0.0.1', self.port))
         client.sendall(self.head(path='/flood') + b'\r\n')
         self.assertTrue(client.recv(12).startswith(b'HTTP/1.1 200'))
@@ -1303,7 +1293,7 @@ class LimitTests(ProxyCase):
         client = socket.socket()
         self.addCleanup(client.close)
         client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
-        client.settimeout(5)
+        client.settimeout(HANG)
         client.connect(('127.0.0.1', self.port))
         client.sendall(self.head(path='/ws') + b'Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n')
         self.assertTrue(client.recv(4096).startswith(b'HTTP/1.1 101 '))
@@ -1316,12 +1306,26 @@ class LimitTests(ProxyCase):
         self.assertEqual(self.guard.sockets._value, 1)
 
     def test_a_dripping_answer_head_has_one_deadline(self):
+        # B1871: the dev server's answer and the proxy's clock are under the test's control, so the load of the host
+        # does not matter. Each read gives one line of the head and takes 0.3 s; the whole head would take 12 s.
         self.sign_in()
-        started = time.monotonic()
-        response, data = self.request('GET', '/slow-head')
+        now, waits = time.monotonic(), []
+        drips = [b'HTTP/1.1 200 OK\r\n'] + [b'X-Drip: 1\r\n'] * 40 + [b'Content-Length: 2\r\n\r\nok']
+
+        class Dripping(socket.socket):
+            def recv(self, _size):
+                nonlocal now
+                waits.append(self.gettimeout())
+                now += 0.3
+                return drips.pop(0) if drips else b''
+
+        self.enterContext(own_time(dev_previews, monotonic=lambda: now))
+        self.enterContext(unittest.mock.patch.object(
+            dev_previews, 'socket', SimpleNamespace(**{**vars(socket), 'socket': Dripping})))
+        response, data = self.request('GET', '/')
         self.assertEqual(response.status, 502)
         self.assertIn(b'took too long', data)
-        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual([round(wait, 3) for wait in waits], [0.8, 0.5, 0.2])  # each read gets only what is left
         self.assertEqual(self.free_slots(3), 3)
 
 

@@ -71,7 +71,7 @@ def _has_completion_hooks(data, script):
             words = shlex.split(handler['command'])
             if len(words) == 3 and words[0] == '/usr/bin/env' and executable(words[0]):
                 words = words[1:]
-            if (len(words) != 2 or not re.fullmatch(r'python(?:3(?:\.\d+)?)?', Path(words[0]).name)
+            if (len(words) != 2 or not re.fullmatch(r'python(?:3(?:\.\d+t?)?)?', Path(words[0]).name)
                     or not executable(words[0])):
                 return False
             command_script = Path(words[1])

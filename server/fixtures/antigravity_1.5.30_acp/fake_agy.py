@@ -52,7 +52,7 @@ class Fake:
         self.deaf = threading.Event()
         child_pid_file = os.environ.get('FAKE_AGY_CHILD_PID')
         if child_pid_file:
-            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(1800)'])  # longer than the module limit of run_tests.py
             Path(child_pid_file).write_text(f'{child.pid}\n')
 
     def send(self, frame):
@@ -76,14 +76,14 @@ class Fake:
     def update(self, session, update):
         self.send({'method': 'session/update', 'params': {'sessionId': session, 'update': update}})
 
-    def ask_client(self, method, params, timeout=30):
+    def ask_client(self, method, params):
         with self.write_lock:
             self.next_id += 1
             rid = str(self.next_id)  # agy 1.5.30 sends string ids that start at "1"
             box = {'event': threading.Event()}
             self.waiting[rid] = box
         self.send({'id': rid, 'method': method, 'params': params})
-        box['event'].wait(timeout)
+        box['event'].wait()
         self.waiting.pop(rid, None)
         return box.get('frame')
 
@@ -171,10 +171,10 @@ class Fake:
             self.say(turn, rest)
             self.end(turn, 'end_turn')
         elif word == 'wait':
-            turn['cancel'].wait(60)
+            turn['cancel'].wait()
             self.end(turn, 'cancelled')
         elif word == 'run':
-            out = subprocess.run([sys.executable, '-c', rest], capture_output=True, text=True, timeout=30)
+            out = subprocess.run([sys.executable, '-c', rest], capture_output=True, text=True)
             self.say(turn, (out.stdout + out.stderr).strip())
             self.end(turn, 'end_turn')
         elif word in ('fs', 'bad-permission'):
@@ -192,14 +192,14 @@ class Fake:
             box = {}
 
             def wait_answer():
-                box['frame'] = self.ask_client('session/request_permission', params, timeout=120)
+                box['frame'] = self.ask_client('session/request_permission', params)
 
             waiter = threading.Thread(target=wait_answer, daemon=True)
             waiter.start()
             while waiter.is_alive() and not turn['cancel'].is_set():
                 waiter.join(0.05)
             if turn['cancel'].is_set():
-                waiter.join(5)  # the client answers "cancelled" after session/cancel
+                waiter.join()  # the client answers "cancelled" after session/cancel
                 self.end(turn, 'cancelled')
                 return
             outcome = ((box.get('frame') or {}).get('result') or {}).get('outcome') or {}
@@ -211,10 +211,10 @@ class Fake:
             self.say(turn, f'tool {status}')
             self.end(turn, 'end_turn')
         elif word == 'late':
-            turn['cancel'].wait(60)
+            turn['cancel'].wait()
             params = copy.deepcopy(fixture('permission_command.json')['params'])
             params['sessionId'] = session
-            reply = self.ask_client('session/request_permission', params, timeout=10)
+            reply = self.ask_client('session/request_permission', params)
             self.say(turn, 'late: ' + json.dumps((reply or {}).get('result', {}).get('outcome')))
             self.end(turn, 'cancelled')
         elif word == 'ask-fail':
@@ -224,12 +224,12 @@ class Fake:
             self.update(session, {**params['toolCall'], 'sessionUpdate': 'tool_call'})
             box = {}
             waiter = threading.Thread(target=lambda: box.update(frame=self.ask_client(
-                'session/request_permission', params, timeout=10)), daemon=True)
+                'session/request_permission', params)), daemon=True)
             waiter.start()
             while not self.waiting and waiter.is_alive():
                 waiter.join(0.01)
             self.update(session, {'sessionUpdate': 'tool_call_update', 'toolCallId': call_id, 'status': 'failed'})
-            waiter.join(15)
+            waiter.join()
             self.say(turn, 'after fail: ' + json.dumps(((box.get('frame') or {}).get('result') or {}).get('outcome')))
             self.end(turn, 'end_turn')
         elif word == 'ask-many':
@@ -245,7 +245,7 @@ class Fake:
                 boxes.append(box)
 
                 def wait_one(p=params, b=box):
-                    b['frame'] = self.ask_client('session/request_permission', p, timeout=120)
+                    b['frame'] = self.ask_client('session/request_permission', p)
 
                 t = threading.Thread(target=wait_one, daemon=True)
                 t.start()
@@ -260,7 +260,7 @@ class Fake:
             params = copy.deepcopy(fixture('permission_command.json')['params'])
             params['sessionId'] = session
             params['toolCall']['toolCallId'] = ['not', 'a', 'string']
-            reply = self.ask_client('session/request_permission', params, timeout=10)
+            reply = self.ask_client('session/request_permission', params)
             self.update(session, {'sessionUpdate': 'agent_message_chunk',
                                   'content': {'type': 'text', 'text': 'y' * (2 << 20)}})
             self.say(turn, 'junk: ' + json.dumps((reply or {}).get('error', {}).get('code')))

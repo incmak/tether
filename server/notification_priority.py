@@ -116,7 +116,14 @@ def turn_source(agent, records, *, identify=None, distinguish_missing=False, wit
             assistant_seen = False
             finished_at = None
             return None
-        return result(source, record) if not latest_user or source == 'user' else None
+        if latest_user and source != 'user':
+            return None
+        found = result(source, record)
+        if with_time and agent == 'antigravity' and source == 'tether' and found[1] is None:
+            # created_at has whole seconds: take the end of that second, so the prompt is not older than its send (B1281).
+            at = _timestamp({'timestamp': record.get('created_at')})
+            found = (source, None if at is None else at + 1, finished_at)
+        return found
 
     if agent == 'antigravity':
         # Exports update old steps out of order. Keep each step's newest version.

@@ -252,7 +252,8 @@ def _finished(target, info, run, timeline, last_turn, user_prompt_at):
     return bool(reply.strip()) and attention.reply_ask(reply)[0] != 'yes'
 
 
-def _draft_scope(target, record):
+def draft_scope(target, record=None):
+    """The _web_draft scope of the tab's current chat: its thread, or the keys it used before it had one."""
     pane, agent = target['id'], target['agent']
     scope = [[pane, None, agent]]
     if thread := helper_tabs._thread(target):
@@ -439,7 +440,7 @@ def close(caller, target, record, role, detail, *, fresh, run, status, capture, 
     case, styled = inspect(target, info, record)
     detail['case'] = case
     digest = detail['digest']
-    scope = _draft_scope(target, record)
+    scope = draft_scope(target, record)
     scoped_web = _read_web_draft(pane, web_draft, scope=scope)
     drafts = _drafts(target, case, styled, run, web_draft, detail['version'], detail['pane_width'])
     title = delegate.source_title(target, fallback=pane)
@@ -471,7 +472,7 @@ def close(caller, target, record, role, detail, *, fresh, run, status, capture, 
                                   via='coordinator' if role == 'coordinator' else 'owner', action='close')
             live_case, live_styled = inspect(current, info, live_record)
             if (live_case != case or digest != detail['digest'] or live_role != role
-                    or _draft_scope(current, live_record) != scope
+                    or draft_scope(current, live_record) != scope
                     or _drafts(current, live_case, live_styled, run, web_draft, detail['version'],
                                detail['pane_width']) != drafts
                     or _read_web_draft(pane, web_draft, scope=scope) != scoped_web):

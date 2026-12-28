@@ -3,6 +3,7 @@
 A chat history only ever grows at the end, so each file is parsed once; later calls read just the bytes
 appended since, instead of re-parsing hundreds of megabytes on every update.
 """
+import copy
 import json
 import os
 import stat
@@ -15,7 +16,9 @@ from functools import lru_cache
 from pathlib import Path
 import re
 import sqlite3
+import zlib
 
+import activity
 import injected_prompts
 import paths
 
@@ -30,10 +33,11 @@ def _cache_entries():
 # Measured with 123 live panes and about 0.9 MB per cached entry. Allow room for multiple parsers per pane.
 MAX_FILES = _cache_entries()
 _THRASH_INTERVAL = 60
-# The chat view never asks for more than the latest 2,000 messages (see window_limit in server.py), so only a little more than
-# that is kept per conversation; trimming happens in batches, and `dropped` keeps the true total.
+# The latest messages stay ready to read. Older ones are packed in batches as the rows the chat shows, so the reader can
+# still scroll back to the first message (B1931); `dropped` counts those rows. A page unpacks one or two chunks.
 KEEP_MESSAGES = 2500
 TRIM_SLACK = 500
+ARCHIVE_ROWS = 100
 _states = OrderedDict()
 _locks = {}
 _registry_lock = threading.Lock()
@@ -45,14 +49,35 @@ def _lock_for(path):
         return _locks.setdefault(path, threading.Lock())
 
 
+def pack(messages):
+    """The rows the chat shows for these messages, in chunks of (ids on lines, time of the first row, compressed rows)."""
+    rows = activity.group_actions(activity.merge(messages))
+    chunks = [rows[at:at + ARCHIVE_ROWS] for at in range(0, len(rows), ARCHIVE_ROWS)]
+    return [('\n'.join(str(row['id']) for row in chunk), chunk[0].get('time'), zlib.compress(json.dumps(chunk).encode(), 1))
+            for chunk in chunks]
+
+
+def unpack(chunk):
+    return json.loads(zlib.decompress(chunk[2]))
+
+
 def keep_tail(state):
-    """Trim the oldest messages of a `{'messages': [...], 'dropped': n}` state once it is well over the cap."""
+    """Archive the oldest messages of a `{'messages': [...], 'dropped': n}` state once it is well over the cap."""
     if not isinstance(state, dict) or 'messages' not in state:
         return  # only message-list states are capped
-    excess = len(state['messages']) - KEEP_MESSAGES
-    if excess > TRIM_SLACK:
-        del state['messages'][:excess]
-        state['dropped'] += excess
+    messages = state['messages']
+    cut = len(messages) - KEEP_MESSAGES
+    if cut <= TRIM_SLACK:
+        return
+    # The chat shows a run of tool calls as one row, so do not cut inside a run. A very long run is cut anyway.
+    for at in range(cut, cut + TRIM_SLACK):
+        if messages[at].get('kind') != 'action' or messages[at - 1].get('kind') != 'action':
+            cut = at
+            break
+    chunks = pack(messages[:cut])
+    del messages[:cut]
+    state.setdefault('archive', []).extend(chunks)
+    state['dropped'] += sum(chunk[0].count('\n') + 1 for chunk in chunks)
 
 
 def records(stream, start, end=None):
@@ -135,12 +160,28 @@ def advance(path, cached, fresh, consume, trim, *, info=None, with_offset=False,
     return cached
 
 
+_PLAIN = frozenset((str, int, float, bool, type(None), bytes))
+
+
+def _copied(value):
+    """A copy of nested containers. Text and numbers are shared: they cannot change."""
+    kind = type(value)
+    if kind in _PLAIN:
+        return value
+    if kind is dict:
+        return {key: item if type(item) in _PLAIN else _copied(item) for key, item in value.items()}
+    if kind is list or kind is tuple:
+        return kind([item if type(item) in _PLAIN else _copied(item) for item in value])
+    return copy.deepcopy(value)
+
+
 def read(path, fresh, consume, trim=None, *, namespace=None, with_offset=False):
     """Bring the cached state for `path` up to date and return it.
 
     `fresh()` builds an empty state; `consume(state, index, record)` folds one decoded record in, where `index`
-    is the record's zero-based line number; `trim(state)` bounds its size after each read. The returned state is
-    shared: callers must copy before changing it. Use a namespace to keep a second parser's state for the same file.
+    is the record's zero-based line number; `trim(state)` bounds its size after each read. The returned state is a copy
+    that no later read changes, but other callers get the same one: copy before changing it. Use a namespace to keep a second
+    parser's state for the same file.
     With `with_offset=True`, consume also gets the byte offset of the line.
     """
     global _last_thrash_warning
@@ -149,7 +190,9 @@ def read(path, fresh, consume, trim=None, *, namespace=None, with_offset=False):
     trim = keep_tail if trim is None else trim  # looked up now, so it can be replaced; pass False to disable
     warn = None
     with _lock_for(path):
-        cached = advance(path, _states.get(key), fresh, consume, trim, with_offset=with_offset)
+        with _registry_lock:
+            cached = _states.get(key)
+        cached = advance(path, cached, fresh, consume, trim, with_offset=with_offset)
         if cached is None:
             return fresh()
         with _registry_lock:
@@ -164,7 +207,12 @@ def read(path, fresh, consume, trim=None, *, namespace=None, with_offset=False):
                     _last_thrash_warning = now  # reserve the one warning of this interval; write it after the locks
                     warn = (f'Warning: transcript cache evicted a recently used entry at its ceiling of {MAX_FILES}. '
                             'Set TETHER_HISTORY_CACHE_ENTRIES to raise the ceiling.')
-        state = cached['state']
+        # Another thread can fold new records into cached['state'] while this caller still reads (B1735).
+        # A 2,500-message chat copies in under 10 ms, and only after the file grew.
+        view = cached.get('view')
+        if view is None or view[0] != cached['offset']:
+            view = cached['view'] = cached['offset'], _copied(cached['state'])
+        state = view[1]
     if warn:
         try:  # a slow or closed log must not block other reads or fail this one
             print(warn, file=sys.stderr)

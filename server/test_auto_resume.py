@@ -274,7 +274,10 @@ class AutoResumeTests(unittest.TestCase):
         self.prefs = {}
         self.enterContext(patch.object(auto_resume.prefs_sync, 'load', side_effect=lambda: {'prefs': self.prefs}))
         self.find_chat = self.enterContext(patch.object(auto_resume.history, 'find_chat', return_value={'cwd': '/Users/test'}))
-        self.isdir = self.enterContext(patch.object(auto_resume.os.path, 'isdir', return_value=True))
+        # Only the tabs' folders are mocked: from Python 3.14, Path.mkdir(exist_ok=True) asks os.path.isdir too.
+        self.isdir, real_isdir = Mock(return_value=True), os.path.isdir
+        self.enterContext(patch.object(auto_resume.os.path, 'isdir', side_effect=lambda folder: (
+            real_isdir(folder) if Path(folder).is_relative_to(self.cache) else self.isdir(folder))))
         self.tmux = FakeTmux()
         self.entry = dict(id='%1', agent='claude', thread=THREAD, writable=True,
                           tmux_session='$1', label='work', position='0.0', cwd='/Users/test',

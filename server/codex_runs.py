@@ -103,10 +103,11 @@ def _parse(path, force=False):
     try:
         stat = path.stat()
         key = (str(path), stat.st_size, stat.st_mtime_ns)
-        cached = _parsed.get(str(path))
-        if not force and cached and cached[0] == key:
-            _parsed.move_to_end(str(path))
-            return cached[1]
+        with _lock:
+            cached = _parsed.get(str(path))
+            if not force and cached and cached[0] == key:
+                _parsed.move_to_end(str(path))
+                return cached[1]
         with path.open('rb') as stream:
             head = stream.read(HEAD)
             offset = max(0, stat.st_size - TAIL)
@@ -167,10 +168,11 @@ def _parse(path, force=False):
                         any(value['steps'][-1][key] != step[key] for key in ('kind', 'text'))):
                     value['steps'].append(step)
                     value['steps'] = value['steps'][-6:]
-    _parsed[str(path)] = (key, value)
-    _parsed.move_to_end(str(path))
-    while len(_parsed) > 128:
-        _parsed.popitem(last=False)
+    with _lock:
+        _parsed[str(path)] = (key, value)
+        _parsed.move_to_end(str(path))
+        while len(_parsed) > 128:
+            _parsed.popitem(last=False)
     return value
 
 

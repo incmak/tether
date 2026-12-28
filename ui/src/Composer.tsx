@@ -1,4 +1,5 @@
 import { terminalText } from './terminalText'
+import { hasShellMode } from './shellCommand'
 import { shortFolder } from './paneState'
 import { keyLabel } from './keys'
 import { history, loadHistory, remember } from './history'
@@ -19,6 +20,7 @@ import { PasteChip } from './Pasted'
 import { inlinePaste, joinPastes, longPaste, pasteOf } from './pasteText'
 import type { Paste } from './pasteText'
 import { wheelSideways } from './wheelSideways'
+import { keepTypingFocus } from './keyboardState'
 import type { DraftEdit } from './chatDrafts'
 import type { Draft } from './prefs'
 
@@ -141,7 +143,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
   const [uploading, setUploading] = useState('')
   const suggest = useRef<SuggestHandle>(null)
   // A line that starts with "!" runs as a shell command in the agent's terminal on the server. The box shows it as a terminal prompt.
-  const shellMode = pane.agent !== 'shell' && draft.startsWith('!')
+  const shellMode = hasShellMode(pane.agent) && draft.startsWith('!')
   const terminalInput = shellMode || pane.agent === 'shell'
   const canAttach = pane.agent !== 'shell' && pane.writable && !shellMode
   // Long pastes wait as badges above the box. Tap one to read it in place.
@@ -435,11 +437,6 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
     }
     return false
   }
-  // A tap on a button in the composer keeps the focus in the text box. Without this, on a phone the tap first closes
-  // the keyboard, the layout jumps, and the tap misses the button. On a desktop the box keeps the caret.
-  function keepFocus(event: React.MouseEvent) {
-    if (document.activeElement === textarea.current && event.target !== textarea.current && (event.target as HTMLElement).closest('button')) event.preventDefault()
-  }
   function terminalKey(key: string) {
     const box = textarea.current
     if (!box || disabled || sending || box.readOnly) return
@@ -458,7 +455,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
       box.setSelectionRange(at, at)
     }
   }
-  return <div className="composer-area">{!disabled && recoverable.length > 0 && <details className="draft-recovery">
+  return <div className="composer-area" onMouseDown={keepTypingFocus}>{!disabled && recoverable.length > 0 && <details className="draft-recovery">
     <summary>Recover drafts</summary>
     <ul>{recoverable.map(([key, saved], index) => {
       const id = `${hintId}-draft-${index}`
@@ -468,9 +465,9 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
         <button type="button" aria-describedby={id} onClick={() => { onRecover(key); textarea.current?.focus() }}>Restore draft</button>
       </li>
     })}</ul>
-  </details>}{pane.agent === 'shell' && <div ref={wheelSideways} className="shell-key-strip" role="group" aria-label="Terminal keys" onMouseDown={keepFocus}>
+  </details>}{pane.agent === 'shell' && <div ref={wheelSideways} className="shell-key-strip" role="group" aria-label="Terminal keys">
     {([['Escape', 'esc', 'Send Escape to terminal'], ['Tab', 'tab', 'Insert tab'], ['C-c', 'ctrl+c', 'Stop command'], ['ArrowUp', '↑', 'Previous command'], ['ArrowDown', '↓', 'Next command'], ['ArrowLeft', '←', 'Move cursor left'], ['ArrowRight', '→', 'Move cursor right']] as const).map(([key, label, title]) => <button key={key} type="button" title={title} aria-label={title} disabled={disabled || sending || listening || transcribing} onClick={() => terminalKey(key)}>{label}</button>)}
-  </div>}<Suggestions ref={suggest} api={api} pane={pane} draft={draft} setDraft={setDraft} focus={() => textarea.current?.focus()} run={text => { setDraft(text); void submit(undefined, text, true) }} sendAnyway={() => void submit(undefined, undefined, true)} /><form className={`composer${shellMode ? ' shell-mode' : ''}${compact ? ' compact' : ''}`} ref={form} onSubmit={submit} onMouseDown={keepFocus}
+  </div>}<Suggestions ref={suggest} api={api} pane={pane} draft={draft} setDraft={setDraft} focus={() => textarea.current?.focus()} run={text => { setDraft(text); void submit(undefined, text, true) }} sendAnyway={() => void submit(undefined, undefined, true)} /><form className={`composer${shellMode ? ' shell-mode' : ''}${compact ? ' compact' : ''}`} ref={form} onSubmit={submit}
     onFocus={event => {
       if (collapseTimer.current !== null) { window.clearTimeout(collapseTimer.current); collapseTimer.current = null }
       pendingCollapse.current = false
@@ -502,7 +499,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
       const raw = event.clipboardData.getData('text/plain'), pasted = terminalText(raw), box = event.currentTarget
       if (canAttach && !box.readOnly && longPaste(pasted)) { event.preventDefault(); setPastes(current => [...current, pasteOf(pasted, !draft.slice(0, box.selectionStart).trim())]) }
       else if (!box.readOnly && pasted !== raw) { event.preventDefault(); const start = box.selectionStart, end = box.selectionEnd; setDraft(draft.slice(0, start) + pasted + draft.slice(end)); requestAnimationFrame(() => { box.setSelectionRange(start + pasted.length, start + pasted.length) }) } }} ref={textarea} aria-label={pane.agent === 'shell' ? 'Run a command' : shellMode ? 'Shell command' : `Message ${chatTitle(pane)}`} aria-describedby={shellMode ? hintId : undefined} spellCheck={!terminalInput} autoCapitalize={terminalInput ? 'none' : undefined} autoCorrect={terminalInput ? 'off' : undefined} placeholder={hint ?? (pane.agent === 'shell' ? 'Run a command' : `Message ${chatTitle(pane)}`)} rows={1} value={draft} readOnly={listening || transcribing || sending} disabled={disabled} onChange={event => setDraft(event.target.value)} /></div>
-    <div className="composer-controls"><div>{!attachFirst && attachTools}{!uploading && !listening && !transcribing && options}<span className="composer-status" aria-live="polite">{uploading || (dictation.preparing ? 'Starting the mic…' : listening ? `${source === 'server' ? 'Server voice' : 'Browser voice'} · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : transcribing ? 'Converting (server)…' : pane.agent === 'shell' ? 'Terminal input' : shellMode ? 'Shell mode' : '')}</span>{!draft && !files.length && !pastes.length && pane.agent !== 'shell' && !listening && !transcribing && !uploading && <span className="composer-keys" aria-hidden="true"><span><kbd>↵</kbd> send</span><span><kbd>⇧↵</kbd> new line</span><span><kbd>/</kbd> commands</span><span><kbd>!</kbd> shell</span></span>}</div><div>
+    <div className="composer-controls"><div>{!attachFirst && attachTools}{!uploading && !listening && !transcribing && options}<span className="composer-status" aria-live="polite">{uploading || (dictation.preparing ? 'Starting the mic…' : listening ? `${source === 'server' ? 'Server voice' : 'Browser voice'} · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : transcribing ? 'Converting (server)…' : pane.agent === 'shell' ? 'Terminal input' : shellMode ? 'Shell mode' : '')}</span>{!draft && !files.length && !pastes.length && pane.agent !== 'shell' && !listening && !transcribing && !uploading && <span className="composer-keys" aria-hidden="true"><span><kbd>↵</kbd> send</span><span><kbd>⇧↵</kbd> new line</span><span><kbd>/</kbd> commands</span>{hasShellMode(pane.agent) && <span><kbd>!</kbd> shell</span>}</span>}</div><div>
       {micOk && canRecord && (transcribing
         ? <button type="button" className="icon-button mic active" aria-label="Stop converting and keep the live text" onClick={() => dictation.cancelConverting()}><X size={19} /></button>
         : <button type="button" className={`icon-button mic ${listening ? 'active' : ''}`} aria-label={listening ? 'Stop recording' : 'Start voice input'} aria-pressed={listening} aria-keyshortcuts="Alt+V" title={`${listening ? 'Stop recording' : 'Voice input'} (${keyLabel('⌥V')})`} disabled={disabled || sending} onClick={() => void toggleMic()}>{listening ? <Square size={18} /> : <Mic size={20} />}</button>)}

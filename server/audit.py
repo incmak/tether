@@ -137,7 +137,7 @@ def _tab_name(pane):
                     cmd = command.strip()
                     agent = _AGENT_COMMANDS.get(cmd)
                     channel = None
-                    if cmd in ('agy', 'exe') or bool(re.fullmatch(r'python3(\.\d+)?', cmd)):
+                    if cmd in ('agy', 'exe') or bool(re.fullmatch(r'python3(\.\d+t?)?', cmd)):
                         ch = subprocess.run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{@agent_channel}'],
                                             capture_output=True, text=True, timeout=1)
                         if ch.returncode == 0 and ch.stdout.strip() == 'acp':

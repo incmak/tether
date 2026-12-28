@@ -77,15 +77,18 @@ def words_file():
 
 def words():
     """The UI words, or None when the build has no word list. Read again when the file changes."""
+    global _words
     target = words_file()
     try:
         stat = target.stat()
     except OSError:
         return None
     key = (str(target), stat.st_mtime_ns, stat.st_size)
-    if _words['key'] != key:
-        _words.update(key=key, set=frozenset(target.read_text(encoding='utf-8').lower().split()))
-    return _words['set']
+    cached = _words
+    if cached['key'] != key:
+        # One new dict, so another thread never sees a new key with the old words.
+        cached = _words = {'key': key, 'set': frozenset(target.read_text(encoding='utf-8').lower().split())}
+    return cached['set']
 
 
 def redact(text, known):
