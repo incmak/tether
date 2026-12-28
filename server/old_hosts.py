@@ -89,11 +89,17 @@ class Watcher:
             if not quiet or seen is None or seen[0] != snap.get('seq'):
                 self._quiet[key] = (snap.get('seq'), now)
                 continue
-            if now - seen[1] < QUIET or held_messages.entries(pane) or self._draft(entry):
+            if now - seen[1] < QUIET or self._busy(entry, snap, seen[0]):
                 continue
-            self._replace(entry, entries, key)
+            self._replace(entry, key, seen[0])
 
-    def _replace(self, entry, entries, key):
+    def _busy(self, entry, snap, seq):
+        """Something the update must not cut off: a turn, a question, tasks, a kept message or a draft, or any change
+        to the host since the tab went quiet."""
+        return (snap.get('state') != 'idle' or snap.get('turn') is not None or snap.get('pending') or snap.get('tasks')
+                or snap.get('seq') != seq or 'queue' in snap or held_messages.entries(entry['id']) or self._draft(entry))
+
+    def _replace(self, entry, key, seq):
         pane = entry['id']
         self._retry[key] = self._clock() + BACKOFF  # also after a start that left an old host
         self._quiet.pop(key, None)
@@ -101,6 +107,19 @@ class Watcher:
             try:
                 lease = pane_transition.claim(pane, UPDATING, LEASE)
             except pane_transition.Conflict:
+                return
+            try:  # check again: a send, a draft or a short turn may have come while this waited for the lock
+                self._changed()
+                entries = list(self._entries())
+                entry = next((row for row in entries if row['id'] == pane and row.get('thread') == entry.get('thread')
+                              and row.get('acp_instance') == entry.get('acp_instance')), None)
+                _sess, snap = agy_acp._require_session(entry, pool=self._pool, fresh=True, run=self._run) if entry else (None, {})
+                busy = bool(entry is None or snap.get('instance') != key[1] or self._busy(entry, snap, seq))
+            except (agy_acp.HostError, RuntimeError, OSError) as exc:
+                busy = exc
+            if busy:
+                lease.release()
+                _log(f'{pane} not updated: it changed{f": {busy}" if busy is not True else ""}')
                 return
         try:
             reply = self._update(entry, entries, run=self._run, sleep=self._sleep)
@@ -114,11 +133,15 @@ class Watcher:
         _log(f"{pane} updated{': ' + reply['warning'] if reply.get('warning') else ''}")
 
     def _loop(self, step, every):
+        last = None
         while True:
             try:
                 step()
+                last = None
             except Exception as exc:  # the thread must keep running
-                _log(f'{step.__name__} failed: {exc!r}')
+                if repr(exc) != last:  # once per new error, not every second
+                    _log(f'{step.__name__} failed: {exc!r}')
+                last = repr(exc)
             self._sleep(every)
 
     def start(self):

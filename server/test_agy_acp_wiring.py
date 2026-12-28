@@ -766,6 +766,30 @@ class QueueAdapterTests(unittest.TestCase):
             agy_acp.unqueue(self.entry, id=ident, pool=self.pool)
         self.assertEqual(self.queued(), [])
 
+    def test_an_older_host_message_is_not_taken_back_from_another_chat_of_the_tab(self):
+        self.host.queue = None
+        agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
+        ident = self.queued()[0]['id']
+        other = '99999999-2222-3333-4444-555555555555'
+        self.host.session_id = other  # the tab switched chats: a Cancel from the old page is stale
+        for thread in (self.entry['thread'], other):
+            with self.subTest(thread), self.assertRaises(agy_acp.HostStale):
+                agy_acp.unqueue(dict(self.entry, thread=thread), id=ident, pool=self.pool)
+        self.assertEqual([e['text'] for e in held_messages.entries('%42')], ['one'])
+
+    def test_stop_does_not_run_when_the_hold_cannot_be_saved(self):
+        self.host.queue = None
+        agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
+        with mock.patch.object(held_messages, '_save', side_effect=OSError('disk full')), \
+                self.assertRaisesRegex(RuntimeError, 'did not stop'):
+            agy_acp.stop_turn(self.entry, turn='turn-1', pool=self.pool)
+        self.assertNotIn('cancel', [r['op'] for r in self.host.received])
+        held_messages._CACHE.clear()  # a server restart: the turn still runs and its message still waits for it
+        self.assertEqual(held_messages.waiting_panes(), ['%42'])
+        agy_acp.stop_turn(self.entry, turn='turn-1', pool=self.pool)
+        held_messages._CACHE.clear()  # after a Stop that ran, nothing goes out by itself, also after a restart
+        self.assertEqual(held_messages.waiting_panes(), [])
+
     def test_after_stop_an_older_host_message_goes_back_to_the_box(self):
         self.host.queue = None
         agy_acp.send_prompt(self.entry, 'one', pool=self.pool)

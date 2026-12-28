@@ -24,6 +24,8 @@ def _path():
 
 
 def _load():
+    """The saved messages. RuntimeError when the file cannot be read: Tether then neither sends, replaces a host, nor
+    writes over it, and tries the file again on the next call."""
     path = _path()
     if path in _CACHE:
         return _CACHE[path]
@@ -32,8 +34,8 @@ def _load():
         data = {pane: [_entry(e) for e in entries] for pane, entries in raw.items() if isinstance(entries, list)}
     except FileNotFoundError:
         data = {}
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        data = {}  # an unreadable file holds nothing that Tether can show or send
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise RuntimeError('Tether could not read the queued messages of direct tabs.') from exc
     for entries in data.values():
         for entry in entries:
             if entry['sending']:  # the server stopped during this send: the agent may have it
@@ -109,28 +111,31 @@ def update(pane, ident, **fields):
 
 
 def hold_all(pane):
+    """Hold every message of this pane. False when the hold could not be saved: it then holds in memory only, and a
+    server restart before the next save would send the messages after all."""
     with _LOCK:
         data = _load()
         if not any(not e['held'] for e in data.get(pane, ())):
-            return
+            return True
         for entry in data[pane]:
             entry['held'] = True
         try:
             _save(data)
+            return True
         except OSError:
-            pass  # held in memory only: the next save keeps it, a server restart before then does not
+            return False
 
 
-def take(pane, ident=None, *, session=None):
-    """Take back one entry by id, or with no id every held one of this session. Returns {'text', 'unsure'}, or None
-    when the id is not here. Refuses (RuntimeError) an entry that is being sent now."""
+def take(pane, ident=None, *, session):
+    """Take back one entry of this session by id, or with no id every held one. Returns {'text', 'unsure'}, or None
+    when the id is not here for this session. Refuses (RuntimeError) an entry that is being sent now."""
     with _LOCK:
         data = _load()
         items = data.get(pane, [])
         if ident is None:
             taken = [e for e in items if e['held'] and not e['sending'] and e['session'] == session]
         else:
-            taken = [e for e in items if e['id'] == ident]
+            taken = [e for e in items if e['id'] == ident and e['session'] == session]
             if not taken:
                 return None
             if taken[0]['sending']:

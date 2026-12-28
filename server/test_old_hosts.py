@@ -112,6 +112,49 @@ class UpgradeTests(unittest.TestCase):
         self.scan_after(61)
         self.assertEqual(refusals, ['%42', '%42'])
 
+    def test_a_change_while_it_waits_for_the_lock_stops_the_update(self):
+        test = self
+
+        class Lock:  # the change comes in while the watcher waits for the send lock
+            change = None
+
+            def __enter__(self):
+                change, Lock.change = Lock.change, None
+                if change:
+                    change()
+
+            def __exit__(self, *_):
+                return False
+
+        cases = [('draft', lambda: setattr(test, 'draft', 'half')),
+                 ('kept', lambda: held_messages.add('%42', '9' * 32, ENTRY['thread'], 'one')),
+                 ('short turn', lambda: test.snap.update(seq=8)),
+                 ('turn', lambda: test.snap.update(state='working')),
+                 ('question', lambda: test.snap.update(pending=[{'id': 'p'}])),
+                 ('new host', lambda: test.snap.update(instance='a' * 32)),
+                 ('tab gone', lambda: test.entries.clear())]
+        for name, change in cases:
+            with self.subTest(name):
+                for ident in [e['id'] for e in held_messages.entries('%42')]:
+                    held_messages.remove('%42', ident)
+                self.draft, self.entries[:] = '', [dict(ENTRY)]
+                self.snap.update(seq=7, state='idle', pending=[], instance='9' * 32)
+                self.watcher = old_hosts.Watcher(entries=lambda: self.entries, lock=Lock(), draft=lambda e: self.draft,
+                                                 changed=lambda: None, clock=self.clock, update=self.update)
+                self.scan_after(0)
+                self.scan_after(30)
+                Lock.change = change
+                self.scan_after(31)
+                self.assertEqual(self.updates, [])
+                self.assertIsNone(pane_transition.reason('%42'))
+
+    def test_an_unreadable_queue_file_stops_the_update(self):
+        (paths.acp_runtime() / 'tether-held.json').write_text('{not json')
+        self.scan_after(0)
+        with self.assertRaises(RuntimeError):
+            self.scan_after(61)
+        self.assertEqual(self.updates, [])
+
     def test_a_pane_that_changes_already_is_left_alone(self):
         lease = pane_transition.claim('%42', pane_transition.WAKING, 600)
         self.addCleanup(lease.release)
@@ -172,9 +215,35 @@ class UpdateHostTests(unittest.TestCase):
         for change in ({'agent_channel': None}, {'agent': 'antigravity'}, {'friday_think': True}, {'friday_ask': True},
                        {'friday_draft': 'x'}, {'pending_conversation': True}, {'thread': None},
                        {'sleeping': {'thread': ENTRY['thread']}}):
-            with self.subTest(change), self.assertRaises(restart_tab.Refused):
-                restart_tab.update_host(dict(ENTRY, **change), [])
+            # The tab's newer row decides: the one that chose the tab may predate the change.
+            chosen = dict(ENTRY, thread=change.get('thread', ENTRY['thread']))
+            with self.subTest(change), self.assertRaisesRegex(restart_tab.Refused, 'cannot update'):
+                restart_tab.update_host(chosen, [dict(ENTRY, **change)])
         self.assertEqual(self.calls, [])
+
+
+class HeldMessagesTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.enterContext(mock.patch.object(paths, 'acp_runtime', return_value=Path(tmp.name)))
+
+    def test_a_read_error_keeps_the_saved_messages(self):
+        held_messages.add('%42', '9' * 32, ENTRY['thread'], 'one')
+        held_messages.add('%7', '9' * 32, ENTRY['thread'], 'other tab')
+        path = paths.acp_runtime() / 'tether-held.json'
+        saved = path.read_text()
+        held_messages._CACHE.clear()
+        with mock.patch.object(Path, 'read_text', side_effect=OSError('busy')):
+            for call in (lambda: held_messages.entries('%42'), held_messages.waiting_panes,
+                         lambda: held_messages.add('%42', '9' * 32, ENTRY['thread'], 'two'),
+                         lambda: held_messages.hold_all('%42'),
+                         lambda: held_messages.take('%42', session=ENTRY['thread'])):
+                with self.assertRaises(RuntimeError):
+                    call()
+        self.assertEqual(path.read_text(), saved)
+        self.assertEqual([e['text'] for e in held_messages.entries('%42')], ['one'])
+        self.assertEqual(sorted(held_messages.waiting_panes()), ['%42', '%7'])
 
 
 class UpdateHostOwnerTests(unittest.TestCase):

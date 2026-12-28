@@ -295,16 +295,16 @@ def update_host(entry, entries, *, run=subprocess.run, sleep=time.sleep):
     """Replace the host of an idle direct Claude or Codex tab with one on this server's code (B1944). The same checks
     as a restart refuse it while the tab has a turn, a question, a draft, background tasks or scheduled jobs, and
     the old host closes only while it is idle."""
+    # Check this tab's row in entries, a newer list than the one that chose it. The owner check knows the tab by it.
     thread = entry.get('thread')
+    entry = next((row for row in entries if row['id'] == entry['id'] and row.get('thread') == thread
+                  and row.get('acp_instance') == entry.get('acp_instance')), None)
+    if entry is None:
+        raise Refused(409, 'This tab changed. Tether checks it again later.')
     if (entry.get('agent_channel') != 'acp' or entry.get('agent') not in ('claude', 'codex') or entry.get('sleeping')
             or entry.get('friday_think') or entry.get('friday_ask') or entry.get('friday_draft')
             or entry.get('pending_conversation') or not isinstance(thread, str) or not terminal_input.UUID.fullmatch(thread)):
         raise Refused(409, 'This tab cannot update its direct connection.')
-    # The owner check knows this tab by its row in entries, a newer list than the one that chose it.
-    entry = next((row for row in entries if row['id'] == entry['id'] and row.get('thread') == thread
-                  and row.get('acp_instance') == entry.get('acp_instance') and row.get('agent_channel') == 'acp'), None)
-    if entry is None:
-        raise Refused(409, 'This tab changed. Tether checks it again later.')
     sleep_state.check_thread_owner(thread, entries, replacing=entry, run=run)
     _require_idle(entry, run, 'restart')
     return _restart_direct(entry, run, sleep, why=' to update its direct connection')
