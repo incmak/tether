@@ -889,8 +889,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const showTerm = useEffectEvent(() => setTermState(true))
   useEffect(() => onShowTerminal(pane.id, showTerm), [pane.id])
   const sticky = useRef(scrollByPane.get(pane.id)?.bottom ?? true)
-  // Set when older rows were added above the reader: the place of the reader's row in the list before they show.
-  const prepend = useRef<{ id: string; top: number } | null>(null)
+  // Set while older rows join above the reader: the held row, its place in the list, and the ids of the rows that are on their way.
+  const prepend = useRef<{ id: string; top: number; rows: Set<string> } | null>(null)
   const pin = useRef<{ top: number; height: number; client: number } | null>(null)
   const moved = useRef(false)
   // The terminal view replaces the scroller; a new one starts at the top, so the old pin does not apply to it.
@@ -1315,6 +1315,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       element.scrollIntoView({ block: element.offsetHeight > view.clientHeight * .6 ? 'start' : 'center' })  // a tall message starts at the top
       if (element.offsetHeight > view.clientHeight * .6) view.scrollTop -= 16
       hold.current = { top: view.scrollTop, until: Date.now() + 1500 }
+      // A page that is still joining above now holds this row, not the one that was read before the pick.
+      if (prepend.current && content.current) Object.assign(prepend.current, { id, top: element.getBoundingClientRect().top - content.current.getBoundingClientRect().top })
       element.classList.add('search-hit')
       setTimeout(() => element.classList.remove('search-hit'), 2400)
     }, 80)
@@ -1337,13 +1339,16 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       if (prepend.current) {
         const { id, top } = prepend.current, row = list.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(id)}"]`)
         const added = row ? row.getBoundingClientRect().top - list.getBoundingClientRect().top - top : 0
-        if (!row || Math.abs(added) >= 1 || sticky.current) {
+        if (Math.abs(added) >= 1 && !sticky.current) {
+          view.scrollTop += added
+          if (hold.current) hold.current.top += added
+          prepend.current.top += added
+        }
+        // The placeholder rows leave one render before the last page's rows come: hold on until those are here (B1945).
+        const { rows } = prepend.current
+        if (!row || sticky.current || [...list.querySelectorAll('[data-msg-id]')].some(shown => rows.has(shown.getAttribute('data-msg-id')!.replace(/^watch:/, '')))) {
           prepend.current = null
           view.style.overflowAnchor = ''
-          if (!sticky.current) {
-            view.scrollTop += added
-            if (hold.current) hold.current.top += added
-          }
         }
       }
       if (hold.current && Date.now() < hold.current.until) {
@@ -1646,13 +1651,14 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
           const view = viewport.current, list = content.current
           const row = view && list && !sticky.current ? takeReadingAnchor(view) : null
           const element = row && list?.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(row.id)}"]`)
-          // A search pick goes to its own row, so there is no row to hold.
-          if (view && list && row && element && !target.current && addedAbove(latestJoined.current, join(latestJoined.current), row.id)) {
+          const shown = latestJoined.current, next = join(shown)
+          if (view && list && row && element && addedAbove(shown, next, row.id)) {
             // The browser must not also hold the row, or it would move twice.
             view.style.overflowAnchor = 'none'
-            const held = prepend.current = { id: row.id, top: element.getBoundingClientRect().top - list.getBoundingClientRect().top }
-            // Rows without any height never move the reader's row: give the hold back to the browser.
-            setTimeout(() => { if (prepend.current === held) { prepend.current = null; view.style.overflowAnchor = '' } }, 1000)
+            const before = new Set(shown.rows.map(message => message.id))
+            const held = prepend.current = { id: row.id, top: element.getBoundingClientRect().top - list.getBoundingClientRect().top, rows: new Set(next.rows.map(message => message.id).filter(id => !before.has(id))) }
+            // Rows that never show do not end the hold: give it back to the browser. A slow render took 3.5 s.
+            setTimeout(() => { if (prepend.current === held) { prepend.current = null; view.style.overflowAnchor = '' } }, 5000)
           }
           setJoined(join)
           return true
