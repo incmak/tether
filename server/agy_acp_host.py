@@ -71,6 +71,8 @@ import procinfo
 PROTOCOL_VERSION = 1
 MAX_LINE = 1 << 20
 MAX_PROMPT_CHARS = 100_000
+MAX_QUEUE = 20  # messages that may wait for the turn to end
+QUEUE_BYTES = 256 << 10  # their size as JSON: the snapshot must fit one socket message
 EVENT_BUFFER = 2000
 EVENT_BYTES = 8 << 20
 MAX_UPDATE_BYTES = 256 << 10
@@ -154,6 +156,8 @@ class _CrashTimer(threading.Timer):
 AUTO_TURN = 'the agent started a turn by itself'  # why a queued prompt was not written
 INTERNAL = 'internal'  # authority of the host itself: shutdown, Ctrl-C in the pane
 STARTUP = 'startup'  # authority of the start: refused once a signal comes
+QUEUED = 'queued'  # authority of a queued message: its caller passed the peer check when Tether took the message
+HOST_AUTHORITY = (INTERNAL, STARTUP, QUEUED)  # every other authority is a Client
 
 
 class StartError(Exception):
@@ -761,6 +765,7 @@ class Host:
         self.modes = None
         self.turn = None  # {'token', 'started_at', 'sent', 'cancelling'}
         self.pending = {}  # request id -> entry; each entry names the turn it belongs to
+        self.queue = []  # messages sent while the agent worked (B1930); see _queue_prompt
         self.last_turn = None  # how the last turn ended: {'token', 'stop_reason', 'error', 'ended_at'} (B1477)
         self.poisoned = set()  # (type, id) of request ids that agy sent twice in this turn
         self.tool_titles = {}
@@ -919,7 +924,11 @@ class Host:
             'modes': self.modes, 'pending': [self.public_pending(e) for e in self.pending.values()],
             'tasks': [dict(task) for task in self.tasks.values()],
             'seq': self.seq, 'last_turn': dict(self.last_turn) if self.last_turn else None,
+            'queue': self.public_queue(),  # Tether also reads from this key that the host can queue
         }
+
+    def public_queue(self):
+        return [dict(entry) for entry in self.queue]
 
     # the loop ------------------------------------------------------------------------------------------------------
     @property
@@ -1004,6 +1013,7 @@ class Host:
             ready = [(key.data, mask) for key, mask in events if mask & selectors.EVENT_READ]
         self._busy = False
         self._read_phase(ready, accept=True)
+        self._send_next()
         for _ in range(2):
             if self.conn is None:
                 break
@@ -1298,6 +1308,7 @@ class Host:
         self.sel.register(self.listener, selectors.EVENT_READ, ('listener', None))
         self._watch_stdin()
         self.set_state('working' if self.turn is not None else 'idle')  # a resumed Claude may have started a turn
+        self._load_queue()
         self._write_ready()
         self.say(f'ready: session {self.session_id}. {HINT}')
 
@@ -1519,6 +1530,11 @@ class Host:
         path = self.runtime_dir / f'{self.instance}.ready.json'
         data = json.dumps({'instance': self.instance, 'pid': os.getpid(), 'pane': self.pane,
                            'socket': os.fspath(self.socket_path), 'session_id': self.session_id, 'agent': self.agent})
+        self.ready_path, self.ready_id = path, self._write_file(path, data)
+
+    @staticmethod
+    def _write_file(path, data):
+        """Write a private file through a new temp file. Returns its (device, inode)."""
         tmp = path.with_name(f'.{path.name}.{secrets.token_hex(8)}.tmp')
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
@@ -1533,20 +1549,20 @@ class Host:
             except OSError:
                 pass
             raise
-        self.ready_path, self.ready_id = path, (info.st_dev, info.st_ino)
+        return info.st_dev, info.st_ino
 
     # the commit point ----------------------------------------------------------------------------------------------
     def _write_refusal(self, auth, hold=True):
         """Why a write with this authority may not go out now; None when it may; HOLD (only when ``hold``) when it
         must wait for input to be applied first. Run right before each write, never cached.
         INTERNAL: the host itself (shutdown, Ctrl-C in the pane): only a live stream is needed.
-        STARTUP: the start: also no close and no signal.
+        STARTUP and QUEUED: the start, and a queued message: also no close and no signal.
         A Client: also the client is connected and not refused, and its peer passes a check now. The check reads
         /proc and can take time, so the signals, shutdown and the inputs are read again after it.
         """
         if self._session_ended is not None:
             return 'session_ended'
-        client = auth if auth is not INTERNAL and auth is not STARTUP else None
+        client = None if auth in HOST_AUTHORITY else auth
         if client is not None and (client.dropped or client.refused or client.hung_up()):
             return 'refused'
         if self.conn is None or self.conn.closed or self._agy_gone:
@@ -1590,7 +1606,7 @@ class Host:
 
     def _verify(self, auth):
         """Check an external caller now. Raises OpError('refused')."""
-        if auth is INTERNAL or auth is STARTUP:
+        if auth in HOST_AUTHORITY:
             return
         if auth.dropped or auth.refused:
             self._revoke(auth)
@@ -1967,8 +1983,13 @@ class Host:
         if len(text) > MAX_PROMPT_CHARS:
             raise OpError('invalid', f'The prompt is longer than {MAX_PROMPT_CHARS} characters.')
         self._check_open()
-        if self.state != 'idle' or self.turn is not None:
+        if self.state != 'idle' or self.turn is not None or self._next_queued() is not None:
+            if request.get('queue') is True:
+                return self._queue_prompt(text, auth)
             raise OpError('busy', f'{self.name} is working. Stop it or wait for the turn to end.')
+        return self._send_prompt(text, auth, reply)
+
+    def _send_prompt(self, text, auth, reply):
         turn = {'token': uuid.uuid4().hex, 'started_at': self.clock(), 'sent': False, 'cancelling': False}
         reply = self._track_op(reply)
 
@@ -2035,6 +2056,134 @@ class Host:
             self._open_ops.discard(reply)
             raise OpError('gone', f'{self.prog} has stopped.') from None
         return PENDING
+
+    # the message queue ---------------------------------------------------------------------------------------------
+    # A message sent while a turn runs waits here, and the host sends it when the turn ends (B1930). The agent never
+    # sees a waiting message, so Cancel is exact and the message goes out once. An entry is 'held' after Stop, a
+    # failed send or a host restart: the host never sends a held entry; it waits until the user takes it back.
+    def _next_queued(self):
+        return next((entry for entry in self.queue if not entry['held']), None)
+
+    def _queue_prompt(self, text, auth):
+        self._commit(auth)
+        entry = {'id': uuid.uuid4().hex, 'text': text, 'time': self.clock(), 'held': False, 'sending': False,
+                 'unsure': False}
+        if len(self.queue) >= MAX_QUEUE or _size(self.queue + [entry]) > QUEUE_BYTES:
+            raise OpError('full', 'Too much text waits in the queue. Cancel a queued message or wait for the turn to end.')
+        self.queue.append(entry)
+        if not self._save_queue():
+            self.queue.remove(entry)
+            raise OpError('failed', 'Tether could not save the queued message, so it did not take it.')
+        self._emit_queue()
+        return {'queued': True, 'id': entry['id']}
+
+    def _emit_queue(self):
+        self.emit({'type': 'queue', 'queue': self.public_queue()})
+
+    def _send_next(self):
+        """Send the first queued message when nothing runs. Each pump calls this after it applied all input."""
+        entry = self._next_queued()
+        if entry is None or self.state != 'idle' or self.turn is not None or self._auto or self.pending \
+                or not self._open():
+            return
+
+        def sent(result=None, error=None):
+            if error is None:
+                self.queue.remove(entry)
+            else:  # not one whole line reached the agent. 'busy': it started a turn by itself, so try again after it
+                entry.update(sending=False, held=entry['held'] or error.code != 'busy')
+            self._save_queue()
+            self._emit_queue()
+
+        entry['sending'] = True
+        if not self._save_queue():  # after a crash, the old file would say that this message was never sent
+            entry['sending'] = False
+            self._hold_queue()
+            return
+        # a host that dies from here on cannot tell whether the agent has the message
+        try:
+            self._send_prompt(entry['text'], QUEUED, sent)
+        except OpError as exc:
+            sent(error=exc)
+
+    def _hold_queue(self):
+        """Stop: no message that waits now is sent any more."""
+        if self._next_queued() is None:
+            return
+        for entry in self.queue:
+            entry['held'] = True
+        self._save_queue()
+        self._emit_queue()
+
+    def unqueue(self, request, auth):
+        """Take back one message by id, or with ``held`` every message that will not be sent. Returns its text."""
+        self._check_session(request)
+        self._commit(auth)
+        if request.get('held') is True:
+            taken = [entry for entry in self.queue if entry['held'] and not entry['sending']]
+        else:
+            taken = [entry for entry in self.queue if entry['id'] == request.get('message')]
+            if not taken:
+                raise OpError('stale', 'This message is no longer in the queue.')
+            if taken[0]['sending']:
+                raise OpError('busy', f'{self.name} is receiving this message now.')
+        if taken:
+            self.queue = [entry for entry in self.queue if entry not in taken]
+            self._save_queue()
+            self._emit_queue()
+        return {'text': '\n\n'.join(entry['text'] for entry in taken), 'unsure': any(entry['unsure'] for entry in taken)}
+
+    def _queue_path(self):
+        return self.runtime_dir / f'{self.instance}.queue.json'
+
+    def _save_queue(self):
+        """Keep the queue in this instance's own file, so a host that dies loses no message. False when it failed."""
+        path = self._queue_path()
+        try:
+            if self.queue:
+                self._write_file(path, json.dumps({
+                    'session_id': self.session_id, 'pid': os.getpid(), 'start': self._start_ticks(os.getpid()),
+                    'queue': self.queue}))
+            else:
+                path.unlink(missing_ok=True)
+            return True
+        except OSError as exc:
+            self.say(f'could not save the message queue: {exc}')
+            return False
+
+    @staticmethod
+    def _start_ticks(pid):
+        try:
+            return str(procinfo.start_ticks(pid))
+        except (OSError, ValueError, IndexError):
+            return None
+
+    def _load_queue(self):
+        """Take over the messages that an earlier host of this session left when it stopped. They are held: the user
+        decides, because the conversation may have moved on."""
+        found = []
+        for path in sorted(self.runtime_dir.glob('*.queue.json')):
+            try:
+                data = json.loads(path.read_text())
+                entries = [{'id': str(e['id']), 'text': str(e['text']), 'time': float(e['time']), 'held': True,
+                            'sending': False, 'unsure': bool(e['unsure'] or e['sending'])} for e in data['queue']]
+                running = self._start_ticks(int(data['pid']))
+                if data['session_id'] != self.session_id or running is not None and data['start'] in (None, running):
+                    continue  # another conversation, or a host that still runs
+                if len(self.queue) + len(entries) > MAX_QUEUE or _size(self.queue + entries) > QUEUE_BYTES:
+                    continue
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            self.queue += entries
+            found.append(path)
+        if not found:
+            return
+        self.queue.sort(key=lambda entry: entry['time'])
+        if self._save_queue():
+            for path in found:
+                path.unlink(missing_ok=True)
+        self.say(f'{len(self.queue)} queued message(s) were not sent before the restart')
+        self._emit_queue()
 
     def answer(self, request, auth, reply):
         """Answer one approval. It counts only once agy's pipe has the whole answer, and only if, when its first byte
@@ -2215,6 +2364,7 @@ class Host:
         if need_delivery:
             turn['cancelling'] = True
         claimed = self._take_pending(list(self.pending.values()))
+        self._hold_queue()
         if need_delivery:
             new_delivery = {
                 'turn': turn, 'state': 'queued', 'callers': 0, 'waiters': [], 'frame': None,
@@ -2489,6 +2639,8 @@ class Host:
             return self.snapshot()
         if op == 'prompt':
             return self.prompt(request, client, reply)
+        if op == 'unqueue':
+            return self.unqueue(request, client)
         if op == 'answer':
             return self.answer(request, client, reply)
         if op == 'answer_elicitation':
@@ -2510,6 +2662,8 @@ class Host:
             self._check_session(request)
             self._check_open()
             self._commit(client)
+            if request.get('only_idle') and self.queue:
+                raise OpError('busy', 'A queued message waits in this tab. Cancel it or let it go out first.')
             if request.get('only_idle') and not self._idle():
                 raise OpError('busy', f'{self.name} is working. Wait until it finishes.')
             self._shutdown = 'close'

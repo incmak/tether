@@ -177,6 +177,7 @@ class RestartTests(unittest.TestCase):
                                 ({'state': 'Approval', 'approval': {'id': '123'}}, 'Answer the agent first.'),
                                 ({'attention': {'kind': 'question'}}, 'Answer the agent first.'),
                                 ({'tasks': [{'kind': 'shell'}]}, 'Stop its background tasks first: a restart ends them.'),
+                                ({'closeHold': 'unsent'}, 'A message in this tab was not sent. Take it back first.'),
                                 ({'crons': [{'id': 'job'}]}, 'This tab has scheduled jobs. A restart ends them.')]:
             with self.subTest(fields=fields), patch.dict(self.status, fields):
                 self.assert_refused(message)

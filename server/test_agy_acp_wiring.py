@@ -107,6 +107,8 @@ class _FakeHostServer:
         self.pending = []
         self.config_options = json.loads(json.dumps(CONFIG_OPTIONS))
         self.received = []
+        self.queue = None  # a list: this host can queue messages (B1930)
+        self.last_turn = None
         self.lose_prompt_reply = False  # take the prompt, then drop the connection without an answer
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -141,6 +143,8 @@ class _FakeHostServer:
             'modes': {'currentModeId': agy_acp.current_mode({'config_options': self.config_options})},
             'pending': self.pending,
             'seq': len(self.received),
+            'last_turn': self.last_turn,
+            **({} if self.queue is None else {'queue': self.queue}),
         }
 
     def _serve(self):
@@ -169,6 +173,18 @@ class _FakeHostServer:
                         reply = {'id': rid, 'ok': True, 'result': self.snapshot()}
                     elif op == 'prompt' and self.lose_prompt_reply:
                         break
+                    elif op == 'prompt' and self.state != 'idle' and self.queue is not None and req.get('queue') is True:
+                        self.queue.append({'id': f'q{len(self.queue)}', 'text': req['text'], 'time': 1766900000.5,
+                                           'held': False, 'sending': False, 'unsure': False})
+                        reply = {'id': rid, 'ok': True, 'result': {'queued': True, 'id': self.queue[-1]['id']}}
+                    elif op == 'unqueue':
+                        taken = [e for e in self.queue if (e['held'] if req.get('held') else e['id'] == req.get('message'))]
+                        if taken or req.get('held'):
+                            self.queue = [e for e in self.queue if e not in taken]
+                            reply = {'id': rid, 'ok': True, 'result': {'text': '\n\n'.join(e['text'] for e in taken),
+                                                                       'unsure': any(e['unsure'] for e in taken)}}
+                        else:
+                            reply = {'id': rid, 'ok': False, 'code': 'stale', 'error': 'This message is no longer in the queue.'}
                     elif op == 'prompt':
                         if self.state != 'idle':
                             reply = {'id': rid, 'ok': False, 'code': 'busy', 'error': 'Antigravity is working.'}
@@ -662,6 +678,108 @@ class ScreenWriteRefusalAndSocketDispatchTests(unittest.TestCase):
         terminal_input.menu_choose(self.entry, 1, label='Proceed', revision=rev)
         self.assertEqual(self.host.received[-1]['op'], 'answer')
         self.assertEqual(self.host.received[-1]['option_id'], 'yes_opt')
+
+
+class QueueAdapterTests(unittest.TestCase):
+    """B1930: a message sent while a direct tab works waits in its host."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.host = _FakeHostServer(tmp.name, instance='9' * 32)
+        self.addCleanup(self.host.close)
+        self.host.state, self.host.queue = 'working', []
+        self.host.turn = {'token': 'turn-1', 'started_at': time.time(), 'sent': True, 'cancelling': False}
+        self.pool = agy_acp.HostPool()
+        self.addCleanup(self.pool.close_all)
+        patcher = mock.patch.object(paths, 'acp_runtime', return_value=Path(tmp.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.entry = {'id': '%42', 'agent': 'claude', 'agent_channel': 'acp', 'acp_instance': self.host.instance,
+                      'thread': self.host.session_id}
+
+    def queued(self):
+        self.pool.connect('%42', expected_instance=self.host.instance).snapshot(fresh=True)
+        return agy_acp.chat_queue(self.entry, pool=self.pool)
+
+    def test_a_message_sent_mid_turn_is_queued_and_taken_back_by_id(self):
+        proof = {}
+        for text in ('one', 'two'):
+            self.assertEqual(agy_acp.send_prompt(self.entry, text, proof=proof, pool=self.pool), 'queued')
+        self.assertTrue(proof['delivered'])
+        self.assertEqual(self.queued(), [{'id': 'q0', 'text': 'one', 'kind': 'queued', 'time': '2025-12-28T05:33:20.500000Z'},
+                                         {'id': 'q1', 'text': 'two', 'kind': 'queued', 'time': '2025-12-28T05:33:20.500000Z'}])
+        self.assertEqual(agy_acp.unqueue(self.entry, id='q0', pool=self.pool), {'text': 'one', 'unsure': False})
+        with self.assertRaises(agy_acp.HostStale):  # given out once
+            agy_acp.unqueue(self.entry, id='q0', pool=self.pool)
+        self.assertEqual([e['text'] for e in self.queued()], ['two'])
+
+    def test_a_queue_of_another_conversation_is_not_shown(self):
+        agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
+        self.entry['thread'] = '99999999-2222-3333-4444-555555555555'
+        self.assertEqual(self.queued(), [])
+
+    def test_an_idle_only_send_does_not_queue_or_overtake(self):
+        with self.assertRaisesRegex(RuntimeError, 'is working'):
+            agy_acp.send_prompt(self.entry, 'later', idle_only=True, pool=self.pool)
+        agy_acp.send_prompt(self.entry, 'first', pool=self.pool)
+        self.host.state, self.host.turn = 'idle', None
+        with self.assertRaisesRegex(RuntimeError, 'is working'):
+            agy_acp.send_prompt(self.entry, 'later', idle_only=True, pool=self.pool)
+        with mock.patch.object(agy_acp, 'set_mode') as set_mode, self.assertRaisesRegex(RuntimeError, 'is working'):
+            agy_acp.send_prompt(dict(self.entry, agent='codex'), '/plan later', idle_only=True, pool=self.pool)
+        set_mode.assert_not_called()
+
+    def test_an_older_host_refuses_and_says_to_restart_the_tab(self):
+        self.host.queue = None
+        with self.assertRaisesRegex(RuntimeError, 'restart it when it is idle'):
+            agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
+        self.assertNotIn('queue', self.host.received[-1])
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(agy_acp.take_unsent(self.entry, pool=self.pool), {})
+
+    def test_stop_returns_what_the_host_held_unless_it_may_have_been_sent(self):
+        held = {'id': 'h', 'text': 'one', 'time': 1.0, 'held': True, 'sending': False, 'unsure': False}
+        self.host.queue = [held, dict(held, id='i', text='two')]
+        self.assertEqual(agy_acp.take_unsent(self.entry, pool=self.pool), {'restored': 'one\n\ntwo'})
+        self.assertEqual(self.queued(), [])
+        self.host.queue = [dict(held, unsure=True)]
+        self.assertEqual(agy_acp.take_unsent(self.entry, pool=self.pool), {})
+        self.assertEqual([(e['held'], e['unsure']) for e in self.queued()], [(True, True)])
+
+    def test_status_works_while_a_message_waits_and_holds_the_close_when_one_was_not_sent(self):
+        waiting = {'id': 'h', 'text': 'one', 'time': 1.0, 'held': False}
+        snap = dict(self.host.snapshot(), state='idle', turn=None, queue=[waiting])
+        self.assertEqual(agy_acp.build_status(snap)['state'], 'Working')
+        status = agy_acp.build_status(dict(snap, queue=[dict(waiting, held=True)]))
+        self.assertEqual((status['state'], status['closeHold']), ('Idle', 'unsent'))
+        self.assertIn('was not sent', helper_close.background_work_reason(status))
+        self.assertNotIn('closeHold', agy_acp.build_status(dict(snap, queue=[])))
+
+    def test_the_page_gets_a_command_with_its_mark_and_no_folder_note(self):
+        note = server.shell_log._FOLDER_NOTE % '/srv/other'
+        self.host.queue = [{'id': 'a', 'text': '!ls', 'time': 1.0, 'held': False},
+                           {'id': 'b', 'text': note + 'two', 'time': 2.0, 'held': False}]
+        self.assertEqual([(e['text'], e['kind']) for e in self.queued()], [('!ls', 'queued'), ('two', 'queued')])
+
+    def test_an_open_stream_sees_each_queue_change(self):
+        seen = []
+        entry = {'id': 'q', 'text': 'one', 'time': 1.0, 'held': False, 'unsure': False}
+        session = self.pool.connect('%42', expected_instance=self.host.instance)
+        with mock.patch.object(agy_acp, 'POOL', self.pool):
+            for queue in ([], [entry], [dict(entry, held=True)], [dict(entry, held=True, unsure=True)]):
+                session._on_event({'type': 'queue', 'queue': queue})  # nothing else in the snapshot changes
+                seen.append(server.change_signature(self.entry))
+            self.assertEqual(server.change_signature(self.entry), seen[-1])
+        self.assertEqual(len(set(seen)), 4)
+
+    def test_a_tab_with_messages_is_not_finished(self):
+        self.host.state, self.host.turn = 'idle', None
+        self.host.last_turn = {'stop_reason': 'end_turn', 'error': None, 'ended_at': 5.0}
+        self.assertEqual(agy_acp.finished_at(self.entry, pool=self.pool), 5.0)
+        for held in (False, True):
+            self.host.queue = [{'id': 'q', 'text': 'one', 'time': 1.0, 'held': held}]
+            self.assertIsNone(agy_acp.finished_at(self.entry, pool=self.pool))
 
 
 class ModuleIntegrationTests(unittest.TestCase):

@@ -493,10 +493,10 @@ export function LiveSheet({ api, pane, show, taskDetails, crons, scheduled, onCl
 }
 interface SearchMatch { id: string; role: string; source?: 'tether'; kind?: string; time?: string; from_end: number; snippet: string }
 // Finds words in the whole conversation (not only the loaded part). Tapping a result loads enough of the chat and scrolls to it.
-export function SearchSheet({ api, pane, shell, onClose, onPick }: { api: Api; pane: Pane; shell: boolean; onClose: () => void; onPick: (match: SearchMatch, maxLimit: number) => void }) {
+export function SearchSheet({ api, pane, shell, onClose, onPick }: { api: Api; pane: Pane; shell: boolean; onClose: () => void; onPick: (match: SearchMatch) => void }) {
   const modal = useModal(true, onClose)
   const [query, setQuery] = useState(() => lastSearch.get(pane.id) ?? '')
-  const [result, setResult] = useState<{ matches: SearchMatch[]; total: number; max_limit: number; query: string } | null>(null)
+  const [result, setResult] = useState<{ matches: SearchMatch[]; total: number; query: string } | null>(null)
   const [error, setError] = useState('')
   const [previousQuery, setPreviousQuery] = useState(query)
   if (query !== previousQuery) {
@@ -508,7 +508,7 @@ export function SearchSheet({ api, pane, shell, onClose, onPick }: { api: Api; p
     if (!query.trim()) return
     const abort = new AbortController()
     const timer = setTimeout(() => {
-      api<{ matches: SearchMatch[]; total: number; max_limit: number }>(`search?session=${encodeURIComponent(pane.id)}&q=${encodeURIComponent(query.trim())}${shell ? '&mode=shell' : ''}`, undefined, abort.signal)
+      api<{ matches: SearchMatch[]; total: number }>(`search?session=${encodeURIComponent(pane.id)}&q=${encodeURIComponent(query.trim())}${shell ? '&mode=shell' : ''}`, undefined, abort.signal)
         .then(data => { setResult({ ...data, query: query.trim() }); setError('') }, failure => { if (!abort.signal.aborted) setError(errorText(failure)) })
     }, 250)
     return () => { clearTimeout(timer); abort.abort() }
@@ -525,8 +525,8 @@ export function SearchSheet({ api, pane, shell, onClose, onPick }: { api: Api; p
     {error && <p className="live-empty" role="alert">Could not search: {error}</p>}
     {result && <p className="search-count" role="status">{result.total === 0 ? 'No messages found.' : `${result.total} ${result.total === 1 ? 'message' : 'messages'}${result.total > result.matches.length ? `, newest ${result.matches.length} shown` : ''}`}</p>}
     {result && !!result.matches.length && <ul className="search-results">{result.matches.map(match => <li key={match.id}>
-      <button type="button" disabled={match.from_end > result.max_limit} onClick={() => onPick(match, result.max_limit)}>
-        <small>{match.source === 'tether' ? 'Tether' : match.kind === 'advisor' ? 'Advisor' : match.kind === 'actions' ? 'Tools' : match.role === 'user' ? 'You' : 'Agent'}{match.time ? ` · ${since(Date.parse(match.time) / 1000)}` : ''}{match.from_end > result.max_limit ? ' · too far back to open' : ''}</small>
+      <button type="button" onClick={() => onPick(match)}>
+        <small>{match.source === 'tether' ? 'Tether' : match.kind === 'advisor' ? 'Advisor' : match.kind === 'actions' ? 'Tools' : match.role === 'user' ? 'You' : 'Agent'}{match.time ? ` · ${since(Date.parse(match.time) / 1000)}` : ''}</small>
         <span>{marked(match.snippet)}</span>
       </button></li>)}</ul>}
   </dialog>

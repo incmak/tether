@@ -1680,6 +1680,6 @@ def claude_snapshot(entry, clean):
                     'limit': context.get('context_window_size')}, rates, metrics.get('reported_at'), period_only=True)
     report.update(allowance_inherited=False, allowance_reported_at=allowance.get('reported_at'), allowance_source='account',
                   model=(metrics.get('model') or {}).get('display_name') or (metrics.get('model') or {}).get('id') or '')
-    return {'messages': merge_quota_notices(dict(entry, agent='claude'), messages), 'dropped': state['dropped'],
+    return {'messages': merge_quota_notices(dict(entry, agent='claude'), messages), 'dropped': state['dropped'], 'archive': state.get('archive'),
             'busy': entry.get('busy', False), 'usage': report, 'plan': state.get('plan'), 'ask': state.get('ask'), 'claude_name': state.get('name'),
             'scheduled': {key: dict(value) for key, value in state.get('scheduled', {}).items()}, 'queued': queued}

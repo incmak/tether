@@ -1,6 +1,7 @@
 """Mobile transcript and message bridge to one existing Codex CLI thread."""
 import child_python  # noqa: F401  First: the imports below keep the Python that child commands name.
 import json_guard  # noqa: F401  Before any thread encodes JSON.
+import bisect
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -1572,6 +1573,7 @@ def settings():
 STATUS_CACHE = {}  # entry id -> (when, status, codex_fresh)
 STATUS_LOCK = threading.Lock()
 STATUS_PANE_LOCKS = {}
+FIRST_FRAMES = {}  # entry id -> the hold epoch from before load_screens captured it, for a pane with no status yet
 
 
 def read_screen_status(entry, *, on_screen=None, run=None):
@@ -1603,10 +1605,11 @@ def cached_status(entry, *, fresh=False):
                 codex_fresh = fresh_codex_screen(screen)
 
             on_screen = observe_banner if entry.get('agent') == 'codex' else None
-            quiet = quiet_frames.FRAMES.run(entry['id']) if status is not None and not fresh and not stale else None
+            before = FIRST_FRAMES.pop(entry['id'], None) if status is None else status
+            quiet = quiet_frames.FRAMES.run(entry['id']) if before is not None and not fresh and not stale else None
             try:
                 sampled = read_screen_status(entry, on_screen=on_screen, run=quiet)
-                if quiet and sampled.get('holdEpoch') != status.get('holdEpoch'):
+                if quiet and sampled.get('holdEpoch') != before.get('holdEpoch'):
                     sampled = read_screen_status(entry, on_screen=on_screen)  # a new epoch needs a screen read after it
                 status = auto_resume.overlay(entry, sampled)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):  # a pane that just closed must not fail the whole tab list
@@ -1755,7 +1758,7 @@ def watch_auto_resume():
 
 # These press keys on Claude's screen. A direct Claude tab has no such screen, so they are refused there.
 CLAUDE_SCREEN_WRITES = frozenset(f'/mobile/api/{name}' for name in (
-    'dialog', 'pick', 'type', 'unqueue', 'clear-draft'))
+    'dialog', 'pick', 'type', 'clear-draft'))
 # Writes that add, remove or rename tmux panes or sessions. After one succeeds, the next list must come from tmux,
 # so a page that refreshes right away sees the new pane (or no longer sees the closed one).
 TMUX_WRITES = {sleep_tabs.PATH, coordinator.PATH, quick_tab.START_PATH, quick_tab.MOVE_PATH, '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue', '/mobile/api/review-link', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/tab-channel', '/mobile/api/shell', '/mobile/api/session',
@@ -2012,7 +2015,7 @@ def build_listing():
         if 'task' in row and (digest := task_tree_answer.prompt_digest(by_id[row['id']], row,
                                                                        reply_turn=notification_reply_turn)):
             row['answer_digest'] = digest
-    task_tree.annotate_done(rows, by_id, options, task_user_prompt_at)
+    task_tree.annotate_done(rows, by_id, options, task_user_prompt_at, each=SESSION_ROW_POOL.map)
     listing = {'sessions': rows, 'default_thread': settings()['thread']}
     try:
         found_groups, unstacked_at = groups_read.result()
@@ -2107,6 +2110,14 @@ def sessions_listing():
             if future.done():
                 return future.result()  # The build can itself raise TimeoutError.
             return _late(earlier)
+
+
+def first_listing():
+    """Start the first list while the rest of the startup runs, so the first page does not wait for all of it (B1938)."""
+    try:
+        sessions_listing()
+    except Exception as exc:  # the next request builds it again
+        print(f'The first session list failed: {exc!r}', file=sys.stderr, flush=True)
 
 
 def etag_matches(header, tag):
@@ -2216,8 +2227,26 @@ def apply_brief_name(entry, name):
         return True
 
 
+def load_screens(entries):
+    """Read the screens of quiet panes together before their rows are built (B1938). A pane with no status yet gets the
+    hold epoch from before that capture, so cached_status can tell that a hold began after the screen was read."""
+    entries = [entry for entry in entries if entry.get('owner_pid') and entry.get('writable')
+               and entry.get('agent_channel') != agy_acp.CHANNEL]
+    bridge, before = ask_bridge.enabled(), {}
+    for entry in entries:
+        if entry['id'] not in STATUS_CACHE:
+            held = entry['agent'] == 'claude' and (bridge or ask_bridge.pending.held(entry['id']))
+            before[entry['id']] = {'holdEpoch': ask_bridge.pending.sample_epoch(entry)} if held else {}
+    captured = quiet_frames.FRAMES.load([entry['id'] for entry in entries], SESSION_ROW_POOL.map)
+    FIRST_FRAMES.update({pane: before[pane] for pane in captured if pane in before})
+
+
 def session_rows(entries):
     """Build session rows concurrently, preserving discovery order."""
+    try:
+        load_screens(entries)
+    except Exception:  # each row then reads its own screen
+        logging.getLogger(__name__).exception('Could not read the screens together.')
     return list(SESSION_ROW_POOL.map(session_row, entries))
 
 
@@ -3124,7 +3153,8 @@ def codex_footer(config, metrics):
     return result
 
 
-def snapshot(config=None):
+def snapshot(config=None, *, screen=True):
+    """The chat of a tab. Without `screen` it reads files only: the same rows, but no terminal capture and no Codex usage."""
     config = config or settings()
     direct = agy_acp.is_acp(config)
     row = agy_acp.row_fields(config)
@@ -3132,13 +3162,13 @@ def snapshot(config=None):
         return {'messages': [], 'busy': False, 'thread': None, 'usage': usage(), 'agent': config['agent'], 'writable': False,
                 'session': config.get('id'), **row}
     if config.get('agent') == 'claude':
-        if not direct:
+        if screen and not direct:
             terminal_replies.capture_banner(config, lambda entry: capture_screen(entry, 2000))  # the banner scrolls away in a long session
         data = claude_snapshot(config, display_text)
         data = dict(data, messages=terminal_replies.merge(config, data['messages']))
         return dict(data, thread=config['thread'], agent='claude', writable=config['writable'], session=config['id'], **row)
     if config.get('agent') == 'antigravity' and config.get('transcript'):
-        if config.get('agy_credential') != antigravity_provider.VERTEX and config.get('agent_channel') != agy_acp.CHANNEL:
+        if screen and config.get('agy_credential') != antigravity_provider.VERTEX and config.get('agent_channel') != agy_acp.CHANNEL:
             terminal_replies.capture_banner(config, capture)
         data = antigravity_snapshot(config, display_text, records, usage)
         shown = antigravity_model(config, data.get('usage'))
@@ -3164,31 +3194,32 @@ def snapshot(config=None):
                 'unsupported': ('Multiple Codex sessions share this directory; their conversation mapping is ambiguous. Use Termius until each is mapped explicitly.'
                                 if config.get('ambiguous') else ''
                                 if config.get('agent') == 'shell' or config.get('agent_channel') == agy_acp.CHANNEL else 'This session does not expose a supported chat transcript. Use Termius for this session.')}
-    if not direct:
+    if screen and not direct:
         terminal_replies.capture_banner(config, capture)
     path = Path(config['transcript'])
     metrics = usage()
     if not path.is_file():
-        metrics = codex_metrics(config, None)
+        metrics = codex_metrics(config, None) if screen else usage()
         return {'messages': terminal_replies.merge(config, merge_quota_notices(dict(config, agent='codex'), [])), 'busy': False, 'thread': config['thread'], 'usage': metrics, 'footer': codex_footer(config, metrics),
                 'agent': 'codex', 'writable': config.get('writable', True), 'session': config.get('id'), **row}
     state = history.read(path, codex_state, codex_consume, with_offset=True)
-    messages, busy = state['messages'], state['busy']
+    messages, busy, dropped, archive = state['messages'], state['busy'], state['dropped'], state.get('archive')
     try:
-        cleared = not direct and fresh_codex_screen(capture(config))
+        cleared = screen and not direct and fresh_codex_screen(capture(config))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         cleared = False
     if cleared:  # /clear starts a new conversation that has no history file yet; the old one must not show through
-        messages, busy = [], False
-    metrics = codex_metrics(config, state['usage'], state.get('model', ''), state.get('effort', ''), state.get('credits'),
-                            tier=state.get('tier', ''))
-    return {'messages': terminal_replies.merge(config, merge_quota_notices(dict(config, agent='codex'), activity.group_actions(activity.merge(list(messages))))), 'dropped': state['dropped'], 'busy': busy, 'thread': config['thread'], 'usage': metrics,
+        messages, busy, dropped, archive = [], False, 0, None
+    if screen:
+        metrics = codex_metrics(config, state['usage'], state.get('model', ''), state.get('effort', ''), state.get('credits'),
+                                tier=state.get('tier', ''))
+    return {'messages': terminal_replies.merge(config, merge_quota_notices(dict(config, agent='codex'), activity.group_actions(activity.merge(list(messages))))), 'dropped': dropped, 'archive': archive, 'busy': busy, 'thread': config['thread'], 'usage': metrics,
             'agent': 'codex', 'writable': config.get('writable', True), 'session': config.get('id'), 'footer': codex_footer(config, metrics), **row}
 
 
-def marked_snapshot(entry):
+def marked_snapshot(entry, **options):
     asleep = entry.get('sleeping')
-    data = sleeping_snapshot(entry) if asleep else snapshot(entry)
+    data = sleeping_snapshot(entry) if asleep else snapshot(entry, **options)
     messages = data.get('messages')
     return dict(data, messages=injected_prompts.mark(sleep_state.read_entry(entry), messages)) if isinstance(messages, list) else data
 
@@ -3207,7 +3238,7 @@ def sleeping_snapshot(entry):
             metrics = usage(*(state['usage'] or ({}, [], None)))
             metrics.update(model=state['model'], effort=state.get('effort', ''), tier=state.get('tier', ''),
                            credits=state.get('credits'))
-            data = dict(messages=merge_quota_notices(config, messages), usage=metrics, dropped=state['dropped'],
+            data = dict(messages=merge_quota_notices(config, messages), usage=metrics, dropped=state['dropped'], archive=state.get('archive'),
                         footer=footer.codex(metrics))
     return dict(data, thread=config['thread'], agent=config['agent'], writable=False, busy=False,
                 session=entry['id'], sleeping=sleep_state.public(entry))
@@ -4454,7 +4485,9 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
             data = dict(data, busy=False)  # the status already read agy's report and dropped a stale one (B1621)
         else:
             state['state'] = 'Working'
-    if config['agent'] == 'claude':
+    if not asleep and agy_acp.is_acp(config):
+        data = dict(data, queued=agy_acp.chat_queue(config))  # the host holds the queue, not the agent (B1930)
+    elif config['agent'] == 'claude':
         transcript = config.get('transcript')
         queued = data.get('queued', ())
         if state['state'] not in QUEUE_STATES:
@@ -4485,9 +4518,10 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
         # The screen shows only the bottom of a tall question: show the whole question from the transcript.
         state = dict(state, attention=dict(state['attention'], ask=ask))
     data = continuations.decorate(config, data)
-    messages = data.get('messages')
-    earlier = max(0, len(messages) - limit) if isinstance(messages, list) else 0
+    early, messages = split_archived(data)
+    earlier = len(early) + max(0, len(messages) - limit) if isinstance(messages, list) else 0
     dropped = data.pop('dropped', 0) if isinstance(data, dict) else 0
+    data.pop('archive', None)
     if earlier:
         data = dict(data, messages=messages[-limit:])
     result = dict(data, earlier=earlier + dropped, limit=limit, max_limit=MAX_WINDOW, started=thread_started.started(sleep_state.read_entry(config)), **state)
@@ -4512,6 +4546,71 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
         if text and before == change_signature(config):
             result['preview'] = {'text': text}
     return result
+
+
+def split_archived(data):
+    """(rows that belong among the archived ones, the rest). Saved notices, shell results and continued history
+    are placed by time. Those from before the first transcript row in memory land in front of it, but the
+    archived rows (history.keep_tail) come between them."""
+    messages = data.get('messages')
+    if not data.get('archive') or not isinstance(messages, list):
+        return [], messages
+    first = next((at for at, row in enumerate(messages) if str(row.get('id'))[:1].isdigit()), len(messages))
+    return messages[:first], messages[first:]
+
+
+OLDER_PAGE = 60
+OLDER_CHARS = 200_000  # a page of very long messages stops here, so every page stays quick on a phone link
+
+
+def older_payload(config, thread, before, limit=OLDER_PAGE, until=None):
+    """The page of chat rows just before the row with id `before`, in the order chat_payload shows them (B1931).
+    A page has at most `limit` rows and about OLDER_CHARS of text.
+    With `until`, every row back to that id and a few before it. `earlier` counts the rows before the page.
+    None when the chat shows another conversation or no longer has the row: the client then starts over."""
+    data = marked_snapshot(config, screen=False)
+    if not isinstance(data.get('messages'), list) or (data.get('thread') or None) != (thread or None):
+        return None
+    data = continuations.decorate(config, dict(data, messages=shell_log.merge(config['id'], data['messages'])))
+    archive = data.get('archive') or []
+    early, recent = split_archived(data)
+    starts, placed = [], [[] for _ in archive]
+    for chunk in archive:
+        starts.append(max(activity.stamp(chunk[1]), starts[-1] if starts else 0))
+    for row in early:
+        placed[max(0, bisect.bisect_right(starts, activity.stamp(row.get('time'))) - 1)].append(row)
+    entry = sleep_state.read_entry(config)
+
+    def ids(at):
+        return [row.get('id') for row in recent] if at == len(archive) else [*archive[at][0].split('\n'), *(row.get('id') for row in placed[at])]
+
+    def rows(at):
+        if at == len(archive):
+            return recent
+        return activity.insert_by_time(injected_prompts.mark(entry, history.unpack(archive[at])), placed[at])
+
+    def index(messages, identifier):
+        return next((at for at, row in enumerate(messages) if row.get('id') == identifier), None)
+    at = next((at for at in range(len(archive), -1, -1) if before in ids(at)), None)
+    if at is None:
+        return None
+    page = rows(at)
+    page = page[:index(page, before)]
+    while at and (len(page) < limit if until is None else index(page, until) is None):
+        at -= 1
+        page = rows(at) + page
+    if until is None:
+        start, size = max(0, len(page) - limit), 0
+        for place in range(len(page) - 1, start - 1, -1):
+            size += len(page[place].get('text') or '')
+            if size > OLDER_CHARS:
+                start = min(place + 1, len(page) - 1)  # at least one row
+                break
+    elif (start := index(page, until)) is None:
+        return None
+    else:
+        start = max(0, start - 10)
+    return {'messages': page[start:], 'earlier': start + sum(len(ids(part)) for part in range(at)), 'thread': data.get('thread')}
 
 
 def find_messages(messages, query, limit=60):
@@ -4571,7 +4670,8 @@ def change_signature(config):
         if sess is not None:
             snap = sess.snapshot()
             acp_sig = (snap.get('instance'), snap.get('state'), snap.get('seq'),
-                       tuple(p.get('approval_id') for p in snap.get('pending', [])))
+                       tuple(p.get('approval_id') for p in snap.get('pending', [])),
+                       tuple((e.get('id'), e.get('held'), e.get('unsure')) for e in agy_acp.queue_entries(snap)))
     return (*parts, injected_prompts.revision(config), epoch, asleep, acp_sig)
 
 
@@ -5840,6 +5940,18 @@ class Handler(BaseHTTPRequestHandler):
                 sends = send_timing.report(config['id']) if query.get('sends') == ['1'] else {}
                 payload = chat_payload(config, query.get('mode') == ['shell'], window_limit(query), preview=query.get('preview') == ['1'] and query.get('watch') == ['1'])
                 self.respond(200, with_version(dict(payload, **sends) if sends else payload))
+            elif path == '/mobile/api/older':
+                query = parse_qs(urlsplit(self.path).query)
+                config = choose(query.get('session', [None])[0])
+                try:
+                    limit = max(1, min(int(query.get('limit', [OLDER_PAGE])[0]), 200))
+                except ValueError:
+                    limit = OLDER_PAGE
+                page = older_payload(config, query.get('thread', [''])[0], query.get('before', [''])[0], limit, query.get('until', [None])[0])
+                if page is None:
+                    self.respond(409, {'error': 'The chat changed. Its older messages load again.'})
+                else:
+                    self.respond(200, page)
             elif path == '/mobile/api/screen':
                 query = parse_qs(urlsplit(self.path).query)
                 config = choose(query.get('session', [None])[0])
@@ -7203,6 +7315,8 @@ class Handler(BaseHTTPRequestHandler):
                             self.respond(409, {'error': agy_acp.screen_write_refused(config)})
                             return
                         agy_acp.stop_turn(config, turn=body.get('turn'))
+                        self.respond(200, {'accepted': True, **agy_acp.take_unsent(config)})
+                        return
                     elif config['agent'] == 'claude':
                         screen_prompt = body.get('screenPrompt')
                         if body.get('card') is True:
@@ -7233,6 +7347,8 @@ class Handler(BaseHTTPRequestHandler):
                         from terminal_input import stop_antigravity
                         if config.get('agent_channel') == agy_acp.CHANNEL:
                             stop_antigravity(config, turn=body.get('turn'))
+                            self.respond(200, {'accepted': True, **agy_acp.take_unsent(config)})
+                            return
                         else:
                             stop_antigravity(config)
                     elif config.get('agent_channel') == agy_acp.CHANNEL:
@@ -7368,7 +7484,12 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     with SEND_LOCK, screen_write(config, body):
                         pane_transition.check(config['id'])
-                        if config['agent'] == 'codex':
+                        if agy_acp.is_acp(config):
+                            if not isinstance(body.get('id'), str):
+                                self.respond(409, {'error': 'Reload this page before you cancel a queued message.'})
+                                return
+                            text = agy_acp.unqueue(config, id=body['id'])['text']
+                        elif config['agent'] == 'codex':
                             text = codex_queue.pull_back(config, body.get('expect'), body.get('count'), started=started)
                         else:
                             text = unqueue(config)
@@ -7983,6 +8104,7 @@ if __name__ == '__main__':
     auth.check_startup(host)
     ask_bridge.pending.attach(paths.ASK_RESERVATIONS)  # before the first request: a live hook keeps its pane reserved
     http = TetherHTTPServer((host, port), Handler)
+    threading.Thread(target=first_listing, name='first-listing', daemon=True).start()
     print(child_python.described(), flush=True)
     login_flow.runner.sweep()
     browser_cdp.start(notify, agent_finder=lambda pane: next(
