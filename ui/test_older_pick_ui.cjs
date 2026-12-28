@@ -1,4 +1,4 @@
-// A search pick keeps its row in place while the last page of older rows joins above it (B1945).
+// A search pick, or a reader near the top, keeps its row in place while the last page of older rows joins above it (B1945).
 // The real server reads a seeded transcript. The test holds the last page and slows React's scheduler, so the
 // placeholder rows leave in one frame and the new rows come in a later one, as they do in a long chat.
 const assert = require('node:assert/strict')
@@ -27,7 +27,7 @@ function seed(root) {
   fs.appendFileSync(path.join(root, name), lines.join('\n') + '\n')
 }
 
-async function pick(browser, info, width) {
+async function pick(browser, info, width, nearTop) {
   const context = await browser.newContext({ viewport: { width, height: width < 800 ? 640 : 800 }, serviceWorkers: 'block' })
   try {
     await context.addCookies([{ ...info.cookie, url: new URL(info.url).origin }])
@@ -43,11 +43,12 @@ async function pick(browser, info, width) {
     const page = await context.newPage()
     page.setDefaultTimeout(20000)
     const rows = page.locator('.chat-page .messages [data-msg-id]')
+    let read = PICK
     const place = () => page.evaluate(text => {
       const view = document.querySelector('.chat-page .chat-scroll'), row = [...view.querySelectorAll('[data-msg-id]')].find(item => item.innerText.includes(text))
       const top = row.getBoundingClientRect().top - view.getBoundingClientRect().top
       return { top, seen: top > -row.offsetHeight && top < view.clientHeight }
-    }, PICK)
+    }, read)
     await page.goto(info.url + '?session=' + encodeURIComponent(info.pane))
     await rows.first().waitFor()
     const hit = await page.evaluate(async ({ pane, text }) => {
@@ -69,8 +70,18 @@ async function pick(browser, info, width) {
     await result.waitFor()
     await result.click()
     await page.locator('.chat-page .search-hit').waitFor()
+    if (nearTop) {
+      // The placeholder rows are taller than this scroll offset, so the scroller stops at 0 when they leave.
+      await page.locator('.chat-page .chat-scroll').hover()
+      await page.mouse.wheel(0, -100000)
+      await page.waitForFunction(() => document.querySelector('.chat-page .chat-scroll').scrollTop === 0)
+      await page.mouse.wheel(0, 50)
+      await page.waitForFunction(() => document.querySelector('.chat-page .chat-scroll').scrollTop === 50)
+      assert.ok(await page.locator('.older-rows').evaluate(rows => rows.offsetHeight > 50))
+      read = (await rows.first().innerText()).match(/Row \d+\./)[0]
+    }
     const before = await place()
-    assert.equal(before.seen, true, `the pick shows at ${width}`)
+    assert.equal(before.seen, true, `${read} shows at ${width}`)
     assert.equal(await page.locator('.older-rows').count(), 1, 'the last page is still on its way')
     await page.evaluate(() => { window.slowReact = true })
     release()
@@ -79,11 +90,11 @@ async function pick(browser, info, width) {
     const after = await place()
     assert.equal(await page.locator('.older-rows').count(), 0)
     assert.ok(last > 0, 'the last page came on its own after the pick')
-    assert.ok(Math.abs(after.top - before.top) <= 2, `the pick stays in place at ${width}: ${JSON.stringify({ before, after })}`)
+    assert.ok(Math.abs(after.top - before.top) <= 2, `${read} stays in place at ${width}: ${JSON.stringify({ before, after })}`)
   } finally { await context.close() }
 }
 
-test('a search pick stays in place while the last older page joins', { timeout: 110000 }, async t => {
+test('the row in view stays in place while the last older page joins', { timeout: 110000 }, async t => {
   const server = startServer(dist)
   t.after(() => server.stop())
   const info = await server.ready
@@ -91,6 +102,7 @@ test('a search pick stays in place while the last older page joins', { timeout: 
   const browser = await getBrowser({ local: true })
   t.after(() => browser.close())
   for (const width of [320, 1280]) {
-    await t.test(`at ${width}`, () => pick(browser, info, width))
+    await t.test(`a search pick at ${width}`, () => pick(browser, info, width))
+    await t.test(`a reader near the top at ${width}`, () => pick(browser, info, width, true))
   }
 })

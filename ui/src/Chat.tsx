@@ -1340,9 +1340,12 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         const { id, top } = prepend.current, row = list.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(id)}"]`)
         const added = row ? row.getBoundingClientRect().top - list.getBoundingClientRect().top - top : 0
         if (Math.abs(added) >= 1 && !sticky.current) {
+          const from = view.scrollTop
           view.scrollTop += added
-          if (hold.current) hold.current.top += added
-          prepend.current.top += added
+          // Near the top the scroller stops at 0: what it could not move stays due until the rows come.
+          const went = view.scrollTop - from
+          if (hold.current) hold.current.top += went
+          prepend.current.top += went
         }
         // The placeholder rows leave one render before the last page's rows come: hold on until those are here (B1945).
         const { rows } = prepend.current
