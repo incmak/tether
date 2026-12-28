@@ -1222,6 +1222,8 @@ def _build_elicitation_content(elicitation, answers):
                     content[key] = l2v[text]
                 elif other_key:
                     content[other_key] = text
+                    if desc['note_value'] is not None:
+                        content[key] = desc['note_value']
                 elif desc['type'] == 'integer':
                     try:
                         content[key] = int(text)

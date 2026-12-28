@@ -1763,7 +1763,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     try {
       const result = await api<{ mode?: string }>('mode', { session: pane.id, thread: data?.thread ?? null, holdEpoch: controlEpoch, mode: target })
       changed = true
-      if ((activePane.agent === 'antigravity' || codexMode) && result.mode) {
+      if ((activePane.agent === 'antigravity' || codexDirect) && result.mode) {
         const next = { ...footer, mode: result.mode }
         cacheFooter(footerId, next)
         setFooter({ key: footerId, value: next })
