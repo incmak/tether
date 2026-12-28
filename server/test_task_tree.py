@@ -1,5 +1,6 @@
 """Task tree rules and HTTP integration with a fake tmux and controlled clocks."""
 import unittest_isolated  # noqa: F401
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import io
 import json
@@ -1091,6 +1092,23 @@ class DoneRuleTests(unittest.TestCase):
             task_tree.annotate_done([row], {'%1': root}, {})
         self.assertTrue(row['done'])
         self.assertNotIn('done_by', row)
+
+    def test_marks_read_in_parallel_stay_with_their_own_tabs(self):
+        entries = {f'%{n}': chat(n) for n in range(1, 13)}
+        run = FakeTmux(list(entries.values()))
+        for pane, entry in entries.items():
+            run.rows[pane].update({'@tether_done': entry['thread'], '@tether_done_at': '100'})
+        rows = [{'id': pane, 'state': 'Idle'} for pane in entries]
+
+        def prompt_at(entry):
+            number = int(entry['id'][1:])
+            time.sleep((13 - number) / 500)  # the last tab answers first
+            if number % 3 == 0:
+                raise injected_prompts.ReceiptsUnreadable('unreadable')
+            return 200 if number % 3 == 1 else 50
+        with patch.object(task_tree, 'done_items', return_value=set()), ThreadPoolExecutor(6) as pool:
+            task_tree.annotate_done(rows, entries, helper_tabs.read_panes(run), prompt_at, each=pool.map)
+        self.assertEqual([row['id'] for row in rows if row.get('done_mark')], ['%2', '%5', '%8', '%11'])
 
     def test_a_later_user_prompt_invalidates_agent_and_user_done_marks(self):
         with tempfile.TemporaryDirectory() as folder:
