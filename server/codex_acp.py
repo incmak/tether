@@ -21,9 +21,12 @@ NOT_TRUSTED = ('Codex does not trust {cwd}. Open the folder in a Codex terminal 
 PLAN_ONLY = 'Direct Codex tabs run on the ChatGPT plan only. Use a terminal tab for another Codex provider.'
 # Commands of the Codex terminal screen that the adapter does not have. It would send them to the model as text.
 TERMINAL_COMMANDS = frozenset(('/ps', '/stop', '/new', '/clear', '/resume', '/fork', '/model', '/permissions', '/approvals',
-                               '/plan', '/fast', '/diff', '/agent', '/theme', '/quit', '/exit'))
+                               '/fast', '/diff', '/agent', '/theme', '/quit', '/exit'))
 TERMINAL_COMMAND_REFUSED = ('{command} needs the Codex terminal screen, and this tab uses a direct connection. '
                             'To use it, choose Switch to terminal in the tab menu.')
+# The adapter keeps Plan mode apart from the permission mode. Tether shows both as one mode, as in a Claude tab.
+PLAN_CONFIG = 'collaboration_mode'
+IN_PLAN_MODE = 'This chat is in Plan mode. Choose another mode in this tab, then switch it to the terminal.'
 # Set by the agent session that started this process, if any. A new session must not inherit them.
 SESSION_ENV = (*claude_acp.SESSION_ENV, 'CODEX_THREAD_ID', 'CODEX_CI', 'CODEX_SANDBOX', 'CODEX_SANDBOX_NETWORK_DISABLED')
 # The adapter's modes as `codex` flags, for a tab that goes back to the terminal.

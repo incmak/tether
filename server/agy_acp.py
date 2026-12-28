@@ -795,6 +795,17 @@ def current_mode(snapshot):
     return None
 
 
+def in_plan(snapshot):
+    """True when a direct Codex chat is in Plan mode. Its permission mode (current_mode) stays set beside it."""
+    opt = _find_config((snapshot or {}).get('config_options'), codex_acp.PLAN_CONFIG)
+    return bool(opt) and opt.get('currentValue') == 'plan'
+
+
+def shown_mode(snapshot):
+    """The mode that the user sees: Plan, or the permission mode."""
+    return 'plan' if in_plan(snapshot) else current_mode(snapshot)
+
+
 def mode_key(entry, mode):
     """The name the UI uses for an agent's mode id."""
     return claude_acp.MODE_KEYS.get(mode, mode) if entry.get('agent') == 'claude' else mode
@@ -835,7 +846,7 @@ def discover_pane(pane, *, allowed_pids=None, agy_root=None, runtime_dir=None, p
     snap = sess.snapshot()
     session_id = snap.get('session_id')
     state = snap.get('state')
-    mode = current_mode(snap)
+    mode = shown_mode(snap)
     agent_info = snap.get('agent') if isinstance(snap.get('agent'), dict) else {}
     version = agent_info.get('version') if isinstance(agent_info.get('version'), str) else None
     out = {
@@ -966,6 +977,13 @@ def _format_tool_call_text(tool_call, name_of_agent='Antigravity'):
     return text or f'{name_of_agent} requests permission.'
 
 
+def _plan_text(tool_call):
+    """The plan that Codex asks to implement (codex-acp PlanReviewReporter), or ''."""
+    raw = tool_call.get('rawInput') if isinstance(tool_call, dict) and tool_call.get('kind') == 'switch_mode' else None
+    plan = raw.get('plan') if isinstance(raw, dict) else None
+    return plan.strip() if isinstance(plan, str) else ''
+
+
 def _option_warning(opt):
     meta = opt.get('_meta') if isinstance(opt, dict) else None
     if isinstance(meta, dict):
@@ -994,6 +1012,9 @@ def _menu_revision(instance, session_id, approval_id, request_id, tool_call_id):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+CODEX_NOTE_HINT = 'Provide a different answer in the note field.'  # the card has no field with that name
+
+
 def _parse_elicitation_schema(elicitation):
     """Parse an ACP `elicitation/create` form schema (`qN` / `qN_other` or generic properties) into
     Tether AskBridge questions plus a reverse field map for building `content`."""
@@ -1004,6 +1025,11 @@ def _parse_elicitation_schema(elicitation):
     # The free-text companion field: agy names it `q0_other`, the Claude adapter `question_0_custom`.
     other_companions = {base: k for k in keys for base, sep, tail in [k.rpartition('_')]
                         if tail in ('other', 'custom') and base in props}
+    # The Codex adapter marks its fields: a note names its question, and the title of a question is its text.
+    codex = {k: prop['_meta']['codex'] for k, prop in props.items() if isinstance(prop, dict)
+             and isinstance(prop.get('_meta'), dict) and isinstance(prop['_meta'].get('codex'), dict)}
+    other_companions.update({meta['questionId']: k for k, meta in codex.items()
+                             if meta.get('role') == 'user_note' and meta.get('questionId') in props})
     primary_keys = [k for k in keys if k not in other_companions.values()]
     if not primary_keys:
         primary_keys = keys
@@ -1018,6 +1044,8 @@ def _parse_elicitation_schema(elicitation):
             continue
         title = str(prop.get('title') or '').strip()
         desc = str(prop.get('description') or '').strip()
+        if key in codex:
+            title, desc = desc, title
         if not desc and message and len(primary_keys) == 1 and other_companions.get(key) == f'{key}_custom':
             desc = message  # The Claude adapter puts a single question in the message; the title is its header.
         q_text = desc or title or (message if len(primary_keys) == 1 and message else key)
@@ -1048,12 +1076,15 @@ def _parse_elicitation_schema(elicitation):
 
         options = []
         label_to_value = {}
+        note_value = None  # the option that Codex pairs with its note field
         seen_labels = set()
         for item in raw_opts:
             if isinstance(item, dict):
                 val = item.get('const', item.get('value', item.get('title')))
                 lbl = str(item.get('title') or item.get('label') or val or '').strip()
                 opt_desc = str(item.get('description') or '').strip()
+                if key in codex and opt_desc == CODEX_NOTE_HINT:
+                    opt_desc, note_value = '', val
             else:
                 val = item
                 lbl = str(item).strip()
@@ -1077,6 +1108,7 @@ def _parse_elicitation_schema(elicitation):
             'type': ptype or 'string',
             'multi': multi,
             'label_to_value': label_to_value,
+            'note_value': note_value,
         }
     return questions, field_map
 
@@ -1156,6 +1188,8 @@ def _build_elicitation_content(elicitation, answers):
                     # Explicit custom text MUST NEVER be matched against option labels (l2v).
                     if other_key:
                         content[other_key] = typed
+                        if desc['note_value'] is not None:
+                            content[key] = desc['note_value']
                     elif desc['type'] == 'integer':
                         try:
                             content[key] = int(typed)
@@ -1245,7 +1279,8 @@ def build_status(snap):
                         {'id': 'deny', 'label': 'Chat about this', 'tone': 'default'},
                     ],
                 }
-                summary = str(elicit.get('message') or questions[0]['question'])[:400]
+                # The message of Codex is the same for every question, so the question itself says more.
+                summary = str(agent_name(snap) != 'Codex' and elicit.get('message') or questions[0]['question'])[:400]
                 return {
                     'state': 'Input needed',
                     'approval': None,
@@ -1311,7 +1346,9 @@ def build_status(snap):
         approve_id = next((o['id'] for o in options if o.get('kind') == 'allow_once'), None)
         reject_id = next((o['id'] for o in options if o.get('kind') == 'reject_once'), None)
         text = _format_tool_call_text(req.get('tool_call'), agent_name(snap))
+        plan = _plan_text(req.get('tool_call')) if agent_name(snap) == 'Codex' else ''
         approval_card = {
+            **({'plan': {'id': token, 'text': plan}} if plan else {}),
             'id': token,
             'text_id': token,
             'text': text,
@@ -1378,7 +1415,7 @@ def active_mode(entry, *, pool=None):
     pool = pool or POOL
     sess = pool.connect(entry['id'], expected_instance=entry.get('acp_instance'))
     if sess is not None:
-        mode = current_mode(sess.snapshot())
+        mode = shown_mode(sess.snapshot())
         if mode:
             return mode_key(entry, mode)
     return entry.get('acp_mode') or entry.get('agy_mode')
@@ -1392,7 +1429,7 @@ def footer_info(entry, *, pool=None):
         return {'mode': mode} if mode else {}
     snap = sess.snapshot()
     result = {}
-    mode = current_mode(snap)
+    mode = shown_mode(snap)
     if mode:
         result['mode'] = mode_key(entry, mode)
     if entry.get('agent') == 'codex':  # the ids, as a terminal tab shows them from its rollout
@@ -1438,6 +1475,17 @@ def send_prompt(entry, message, *, proof=None, idle_only=False, pool=None, run=N
         raise RuntimeError(CLAUDE_MCP_REFUSED)
     if entry.get('agent') == 'codex' and (command := message.split(None, 1)[0]) in codex_acp.TERMINAL_COMMANDS:
         raise RuntimeError(codex_acp.TERMINAL_COMMAND_REFUSED.format(command=command))
+    if entry.get('agent') == 'codex' and command == '/plan':  # the adapter's own /plan toggles, and takes no text
+        if idle_only:
+            _, snap = _require_session(entry, pool=pool, fresh=True, run=run)
+            if snap.get('state') != 'idle' or snap.get('turn') is not None:
+                raise RuntimeError(f'{agent_name(entry)} is working. Wait for the turn to end.')
+        set_mode(entry, 'plan', pool=pool, run=run)
+        message = message.strip()[len(command):].strip()
+        if not message:
+            if proof is not None:
+                proof['delivered'] = True
+            return 'submitted'
     sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
     if idle_only and (snap.get('state') != 'idle' or snap.get('turn') is not None):
         raise RuntimeError(f'{agent_name(entry)} is working. Wait for the turn to end.')
@@ -1794,15 +1842,23 @@ def set_mode(entry, mode, *, pool=None, run=None):
     if mode_opt is None:
         raise RuntimeError(f'{agent_name(entry)} did not expose mode options.')
     offered = [c['value'] for c in _flat_choices(mode_opt)]
+    planning = entry.get('agent') == 'codex' and _find_config(opts, codex_acp.PLAN_CONFIG) is not None
+    if planning:
+        offered.append('plan')
     if isinstance(mode, str) and entry.get('agent') == 'claude':
         mode = claude_acp.MODE_IDS.get(mode, mode)
     if not isinstance(mode, str) or mode not in offered:
         raise ValueError(f"Choose one of: {', '.join(mode_key(entry, item) for item in offered)}.")
-    reply = sess.call('set_config', timeout=35.0, session=snap['session_id'], config_id='mode', value=mode)
-    if not isinstance(reply, dict) or reply.get('ok') is not True:
-        raise RuntimeError((reply.get('error') if isinstance(reply, dict) else None) or 'Could not change mode.')
-    updated = (reply.get('result') or {}).get('config_options') or opts
-    return {'mode': mode_key(entry, current_mode({'config_options': updated}) or mode), 'config_options': updated}
+    if planning and mode == 'plan':
+        changes = [(codex_acp.PLAN_CONFIG, 'plan')]
+    else:  # the permission mode first: Plan mode must not end under a looser one than the user chose
+        changes = [('mode', mode), *([(codex_acp.PLAN_CONFIG, 'default')] if planning and in_plan(snap) else [])]
+    for config_id, value in changes:
+        reply = sess.call('set_config', timeout=35.0, session=snap['session_id'], config_id=config_id, value=value)
+        if not isinstance(reply, dict) or reply.get('ok') is not True:
+            raise RuntimeError((reply.get('error') if isinstance(reply, dict) else None) or 'Could not change mode.')
+        opts = (reply.get('result') or {}).get('config_options') or opts
+    return {'mode': mode_key(entry, shown_mode({'config_options': opts}) or mode), 'config_options': opts}
 
 
 def close_host(pane, *, expected_instance=None, allowed_pids=None, run=None, timeout=5.0, wait_exit=2.0, pool=None,
@@ -1863,7 +1919,7 @@ def split_model_effort(model, effort=None):
 
 def host_command(cwd, *, pane, resume=None, model=None, effort=None, mode=None, full_auto=False,
                  credential=None, agy_binary=None, runtime_dir=None, settings=None,
-                 port=None, tether_host=None, server_script=None, agent='antigravity'):
+                 port=None, tether_host=None, server_script=None, agent='antigravity', plan=False):
     """Build the shell command that launches `server/agy_acp_host.py` inside a tmux pane."""
     if credential not in (None, antigravity_provider.VERTEX):
         raise ValueError(UNSUPPORTED_CREDENTIAL)
@@ -1901,6 +1957,8 @@ def host_command(cwd, *, pane, resume=None, model=None, effort=None, mode=None, 
         argv += ['--config', f"{EFFORT_IDS.get(agent, 'thought_level')}={acp_effort}"]
     if mode:
         argv += ['--config', f'mode={mode}']
+    if plan:
+        argv += ['--config', f'{codex_acp.PLAN_CONFIG}=plan']
     return shlex.join(argv)
 
 

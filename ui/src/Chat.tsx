@@ -243,7 +243,7 @@ const scrollByPane = new Map<string, { top: number; limit: number; bottom: boole
 const MODES: Record<string, string> = { default: 'Manual', accept: 'Accept edits', plan: 'Plan', auto: 'Auto' }
 const AGY_MODES: Record<string, string> = { auto: 'Auto', 'accept-edits': 'Accept edits', plan: 'Plan', default: 'Default' }
 // A direct Codex tab: the mode ids of its connection (server/codex_acp.py MODE_FLAGS). A terminal Codex shows no mode.
-const CODEX_MODES: Record<string, string> = { 'read-only': 'Read only', 'workspace-write': 'Ask first', agent: 'Auto review', 'agent-full-access': 'Full access' }
+const CODEX_MODES: Record<string, string> = { 'read-only': 'Read only', 'workspace-write': 'Ask first', agent: 'Auto review', 'agent-full-access': 'Full access', plan: 'Plan' }
 const modeKey = (mode?: string | null) => (['accept', 'plan', 'auto', 'bypass'].find(key => (mode ?? '').toLowerCase().includes(key)) ?? 'default')
 // What the terminal is waiting for, as a drawer above the message box: the question, then each real option.
 interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; sentAt?: number; checkUntil?: number; unconfirmed?: boolean; sendId?: string; postedAt?: number; resend?: boolean; resent?: boolean; terminal?: { lastId: string | null; unconfirmed?: boolean } }
@@ -1524,6 +1524,12 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       }
     }
     if (ownAnswer && !retryOf) return write('menu', { session: pane.id, thread: data?.thread ?? null, holdEpoch: data?.holdEpoch, choice: ownAnswer.id, answer: text, revision: menuRevision })
+    // A direct Codex tab has no /plan TEXT of its own: turn Plan mode on, then send the text as a normal message.
+    if (!retryOf && codexDirect && /^\/plan(?:\s|$)/.test(text.trim())) {
+      if (!await chooseMode('plan', true)) return false
+      text = text.trim().slice(5).trim()
+      if (!text) return true
+    }
     const key = squash(text).slice(0, 80)
     // The send must go out even when the delivery check cannot read the chat.
     let images: ReturnType<typeof codexSendEvidence>
@@ -1748,13 +1754,15 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const agyModeLabel = agyCurrentMode ? (AGY_MODES[agyCurrentMode] ?? AGY_MODES.default) : ''
   const codexMode = codexDirect ? footer.mode ?? '' : ''
   const codexModeLabel = codexMode && (CODEX_MODES[modeBusy || codexMode] ?? codexMode)
-  async function chooseMode(target: string) {
+  async function chooseMode(target: string, always = false) {
     setModeMenu(false)
     const active = activePane.agent === 'antigravity' ? agyModeRaw : codexMode || modeKey(footer.mode)
-    if (target === active) return
+    if (target === active && !always) return true
+    let changed = false
     setModeBusy(target)
     try {
       const result = await api<{ mode?: string }>('mode', { session: pane.id, thread: data?.thread ?? null, holdEpoch: controlEpoch, mode: target })
+      changed = true
       if ((activePane.agent === 'antigravity' || codexMode) && result.mode) {
         const next = { ...footer, mode: result.mode }
         cacheFooter(footerId, next)
@@ -1765,6 +1773,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       setToast(prefixedErrorText(failure, 'Mode not changed: '))
     }
     readFooter.current(); setModeBusy('')
+    return changed
   }
   const background = (footer.agents ?? []).filter(agent => !agent.main)
   const codexRuns = useCodexRuns(api, activePane.id, activePane.agent !== 'shell')

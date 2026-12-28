@@ -59,7 +59,7 @@ from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, C
 from terminal_input import DeliveryUncertain, DraftUnverified, UnconfirmedDelivery, with_unsent_note
 from terminal_input import DraftChanged, InputDraftNotReady, input_draft, send_input_draft
 from terminal_input import TrustCardOpen, input_ready
-from quota_notices import error_message, merge as merge_quota_notices
+from quota_notices import clean as clean_error, error_message, merge as merge_quota_notices
 import tool_details
 import subagents
 import task_process
@@ -1544,15 +1544,19 @@ def display_text(text):
 
     text = re.sub(r'<user_shell_command>\s*<command>(.*?)</command>\s*<result>(.*?)</result>\s*</user_shell_command>',
                   shell_command, text, flags=re.DOTALL)
-    def answer(match):
-        try:
-            reply = json.loads(match.group(1))
-            return '\n'.join(item['answer'] for item in reply
-                             if isinstance(item, dict) and isinstance(item.get('answer'), str))
-        except (ValueError, TypeError):
-            return ''
-    return re.sub(r'<send_user_message_question_reply>(.*?)</send_user_message_question_reply>',
-                  answer, text, flags=re.DOTALL)
+    return _QUESTION_REPLY.sub(question_answers, text)
+
+
+_QUESTION_REPLY = re.compile(r'<send_user_message_question_reply>(.*?)</send_user_message_question_reply>', re.DOTALL)
+
+
+def question_answers(match):
+    """The answers in Codex's record of an answered question."""
+    try:
+        return '\n'.join(item['answer'] for item in json.loads(match[1])
+                         if isinstance(item, dict) and isinstance(item.get('answer'), str))
+    except (ValueError, TypeError):
+        return ''
 
 
 def settings():
@@ -2531,6 +2535,12 @@ def codex_consume(state, index, entry, *, offset=None):
                             duration = round((ended - started) * 1000)
                     activity.mark_worked(messages, duration, state.get('turn_start', 0),
                                          turn_error=payload.get('error') is not None)
+                    # A direct tab gets no separate error event, so a failed turn's reason is only in this record.
+                    failed = payload.get('error')
+                    text = clean_error(failed['message']) if isinstance(failed, dict) and isinstance(failed.get('message'), str) else ''
+                    last = messages[-1] if messages else {}
+                    if text and not (last.get('kind') == 'notice' and last.get('text') == text):
+                        messages.append(activity.notice(index, entry.get('timestamp'), text))
                 state.pop('turn_id', None)
                 state.pop('turn_since', None)
                 state['turn_start'] = index + 1
@@ -2570,6 +2580,10 @@ def codex_consume(state, index, entry, *, offset=None):
     for at, part in enumerate(codex_messages.parts(payload)):
         explicit_user = part.pop('_user', False)
         text = continuations.unwrap(part['text']) if explicit_user else display_text(part['text'])
+        if explicit_user and (reply := _QUESTION_REPLY.fullmatch(text.strip())):
+            text = question_answers(reply) or text  # Codex marks its own record of the answers as typed by the user.
+        if role == 'assistant' and '<proposed_plan>' in text:
+            text = _PLAN_TAG.sub('', text).strip()
         if not text.strip() or (not explicit_user and text.startswith('# AGENTS.md instructions')):
             continue
         message = dict(part, id=str(index) if at == 0 else f'{index}.{at}', text=text,
@@ -2581,6 +2595,9 @@ def codex_consume(state, index, entry, *, offset=None):
             pictures = 0
         messages.append(message)
 
+
+# Codex wraps a finished plan in these tag lines. They are not part of the plan.
+_PLAN_TAG = re.compile(r'(?m)^[ \t]*</?proposed_plan>[ \t]*(?:\n|\Z)')
 
 # Consume a run of ordinary characters at once. Escape pairs stay indivisible.
 _JSON_CWD = rb'"cwd":"([^"\\]*(?:\\.[^"\\]*)*)"'
@@ -4455,6 +4472,8 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
         data = dict(data, queued=codex_queue.for_chat(config, screens[-1]) if screens else None)
     if not (config['agent'] == 'claude' and plan_menu(state.get('approval') or state.get('attention'))):
         data.pop('plan', None)
+    if plan := (state.get('approval') or {}).get('plan'):  # a direct Codex tab sends its plan with the request
+        data['plan'] = plan
     ask = data.pop('ask', None) if isinstance(data, dict) else None
     if ask and state.get('attention') and not state['attention'].get('options'):
         # The screen shows only the bottom of a tall question: show the whole question from the transcript.

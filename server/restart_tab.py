@@ -327,7 +327,8 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
             fallback_notice = antigravity_provider.default_fallback_notice(sandbox)
         command = agy_acp.host_command(folder, pane=pane, resume=thread, model=cur_model, effort=cur_effort,
                                        mode=cur_mode, full_auto=acp_full_auto,
-                                       credential=entry.get('agy_credential'), agent=agent)
+                                       credential=entry.get('agy_credential'), agent=agent,
+                                       plan=agent == 'codex' and agy_acp.in_plan(snap))
         shell = default_shell(run, pane)
         title = delegate.source_title(entry, fallback=pane)
         if adapted:
@@ -470,6 +471,8 @@ def switch(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.sl
         choices = (model, effort if agent == 'codex' or effort in CLAUDE_EFFORTS else None, agy_acp.current_mode(snap))
         if not choices[2] or agent == 'codex' and choices[2] not in codex_acp.MODE_FLAGS:
             raise Refused(409, MODE_UNKNOWN)
+        if agent == 'codex' and agy_acp.in_plan(snap):  # a resumed terminal chat could start outside Plan mode
+            raise Refused(409, codex_acp.IN_PLAN_MODE)
     else:
         try:
             agy_acp.require_trusted(folder, agent=agent)
