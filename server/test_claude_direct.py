@@ -23,6 +23,7 @@ import server
 import sleep_tabs
 import subagent_stop
 import test_agy_acp_host as hosts
+import test_agy_acp_wiring as wiring
 
 THREAD = '12345678-1234-1234-1234-123456789abc'
 OPTIONS = [{'id': 'model', 'currentValue': 'opus', 'options': [{'value': 'opus', 'name': 'Opus'}]},
@@ -343,6 +344,63 @@ class RouteTests(unittest.TestCase):
                 patch.object(server.subagent_stop, 'stop', return_value={'ok': True, 'state': 'stopped'}) as stop:
             self.assertEqual(self.post('/mobile/api/subagent-stop', body), (200, {'ok': True, 'state': 'stopped'}))
         self.assertEqual(stop.call_args.args[:2], (self.config, 'b1'))
+
+
+class StartingTests(unittest.TestCase):
+    """A direct tab whose host does not answer yet, or has no session id yet, still opens as a normal chat (B1921)."""
+
+    READS = ('footer', 'live', 'subagents', 'search?q=x')
+    LOOKUPS = ('subagent?id=a1', 'subagent-task?id=b1', 'tool?id=t1', 'tool-image?id=t1', 'message-image?key=k1')
+
+    def setUp(self):
+        self.enterContext(patch.object(server.auth, 'MODE', 'token'))
+        self.enterContext(patch.object(server.auth, 'token', return_value='test-token'))
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.pool = agy_acp.HostPool()
+        self.addCleanup(self.pool.close_all)
+        self.enterContext(patch.object(agy_acp, 'POOL', self.pool))
+        self.enterContext(patch.object(paths, 'acp_runtime', return_value=self.folder))
+
+    def entry(self, agent):
+        base = {'id': '%7', 'tmux_session': 'main', 'label': 'main', 'position': '0.0', 'cwd': '/tmp', 'pane_pid': 1, 'pane_start': '1'}
+        return dict(base, **agy_acp.discover_pane('%7', pool=self.pool, runtime_dir=self.folder, agent=agent))
+
+    def get(self, entry, path):
+        handler = server.Handler.__new__(server.Handler)
+        handler.path = f'/mobile/api/{path}{"&" if "?" in path else "?"}session=%257'
+        handler.command, handler.client_address, handler.close_connection = 'GET', ('127.0.0.1', 0), False
+        handler.headers = {'Host': 'phone.test', 'Cookie': server.auth.COOKIE + '=' + server.auth.session_value()}
+        handler.respond = Mock()
+        with patch.object(server, 'sessions', return_value=[entry]), patch.object(server, 'settings', return_value=entry):
+            handler.do_GET()
+        handler.respond.assert_called_once()
+        return handler.respond.call_args.args[:2]
+
+    def check(self, agent, connected):
+        entry = self.entry(agent)
+        self.assertEqual('acp_instance' in entry, connected)
+        self.assertNotIn('transcript', entry)
+        status, chat = self.get(entry, 'chat')
+        self.assertEqual(status, 200)
+        self.assertEqual({key: chat[key] for key in ('messages', 'thread', 'agent', 'writable', 'session', 'agent_channel')},
+                         {'messages': [], 'thread': None, 'agent': agent, 'writable': False, 'session': '%7', 'agent_channel': 'acp'})
+        self.assertNotIn('unsupported', chat)
+        for path in self.READS:
+            with self.subTest(agent=agent, connected=connected, path=path):
+                self.assertEqual(self.get(entry, path)[0], 200)
+        for path in self.LOOKUPS:  # nothing to find yet: a refusal, not a dropped connection
+            with self.subTest(agent=agent, connected=connected, path=path):
+                self.assertIn('error', self.get(entry, path)[1])
+
+    def test_a_host_that_does_not_answer_yet(self):
+        for agent in agy_acp.ADAPTED:
+            self.check(agent, connected=False)
+
+    def test_a_host_without_a_session_id_yet(self):
+        host = wiring._FakeHostServer(self.folder, pane='%7', session_id=None)
+        self.addCleanup(host.close)
+        for agent in agy_acp.ADAPTED:
+            self.check(agent, connected=True)
 
 
 class StopTaskTests(unittest.TestCase):
