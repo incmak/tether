@@ -2096,7 +2096,11 @@ class Host:
             self._emit_queue()
 
         entry['sending'] = True
-        self._save_queue()  # a host that dies from here on cannot tell whether the agent has the message
+        if not self._save_queue():  # after a crash, the old file would say that this message was never sent
+            entry['sending'] = False
+            self._hold_queue()
+            return
+        # a host that dies from here on cannot tell whether the agent has the message
         try:
             self._send_prompt(entry['text'], QUEUED, sent)
         except OpError as exc:

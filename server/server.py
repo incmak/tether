@@ -4573,7 +4573,8 @@ def change_signature(config):
         if sess is not None:
             snap = sess.snapshot()
             acp_sig = (snap.get('instance'), snap.get('state'), snap.get('seq'),
-                       tuple(p.get('approval_id') for p in snap.get('pending', [])))
+                       tuple(p.get('approval_id') for p in snap.get('pending', [])),
+                       tuple((e.get('id'), e.get('held'), e.get('unsure')) for e in agy_acp.queue_entries(snap)))
     return (*parts, injected_prompts.revision(config), epoch, asleep, acp_sig)
 
 

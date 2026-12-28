@@ -1165,7 +1165,7 @@ button.live-chip:active { background: var(--line); }
 .reconnect-banner button { flex: none; min-height: var(--control); padding: 0 12px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--surface); color: var(--text); font: inherit; font-weight: 600; }
 .failed-message, .terminal-note { opacity: 1; }
 .failed-message > span { opacity: .75; }
-.failed-message small { color: var(--error); flex-wrap: wrap; }
+.failed-message small { color: var(--error); flex-wrap: wrap; justify-content: flex-end; }
 .failed-message .failed-reason { flex: 1 1 100%; text-align: right; }
 :is(.failed-message, .terminal-note) .failed-action { width: auto; height: var(--control); padding: 0 10px; gap: 4px; border-radius: var(--radius); color: var(--text); font-size: 12px; font-weight: 600; }
 .failed-message small button { margin: 0; }

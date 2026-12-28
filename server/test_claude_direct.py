@@ -169,6 +169,7 @@ class SwitchTests(unittest.TestCase):
         self.patch(claude_acp, 'refusal', return_value='')
         self.patch(restart_tab.sleep_state, 'check_thread_owner')
         self.patch(restart_tab.sleep_state, 'check_thread')
+        self.real_idle = restart_tab._require_idle
         self.idle = self.patch(restart_tab, '_require_idle')
         self.patch(restart_tab, '_folder', return_value='/srv/work')
         self.patch(restart_tab, 'default_shell', return_value='/bin/sh')
@@ -258,6 +259,13 @@ class SwitchTests(unittest.TestCase):
     def test_a_turn_that_starts_during_the_switch_stops_it(self):
         self.idle.side_effect = [None, restart_tab.Refused(409, 'busy')]
         self.assertEqual(self.refused('acp'), 'busy')
+
+    def test_an_unsent_message_stops_the_switch_to_terminal(self):
+        self.entry.update(agent_channel='acp', acp_instance='d' * 32)
+        self.idle.side_effect = self.real_idle
+        with patch.object(restart_tab.terminal_input, 'verify'), \
+                patch.object(restart_tab.terminal_input, 'live_status', return_value={'state': 'Idle', 'closeHold': 'unsent'}):
+            self.assertEqual(self.refused('tui'), 'A message in this tab was not sent. Take it back first.')
 
     def test_refusals_change_nothing(self):
         self.assertEqual(self.refused('tui'), 'This tab already uses that connection.')

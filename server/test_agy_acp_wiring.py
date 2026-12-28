@@ -108,6 +108,7 @@ class _FakeHostServer:
         self.config_options = json.loads(json.dumps(CONFIG_OPTIONS))
         self.received = []
         self.queue = None  # a list: this host can queue messages (B1930)
+        self.last_turn = None
         self.lose_prompt_reply = False  # take the prompt, then drop the connection without an answer
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -142,6 +143,7 @@ class _FakeHostServer:
             'modes': {'currentModeId': agy_acp.current_mode({'config_options': self.config_options})},
             'pending': self.pending,
             'seq': len(self.received),
+            'last_turn': self.last_turn,
             **({} if self.queue is None else {'queue': self.queue}),
         }
 
@@ -705,8 +707,8 @@ class QueueAdapterTests(unittest.TestCase):
         for text in ('one', 'two'):
             self.assertEqual(agy_acp.send_prompt(self.entry, text, proof=proof, pool=self.pool), 'queued')
         self.assertTrue(proof['delivered'])
-        self.assertEqual(self.queued(), [{'id': 'q0', 'text': 'one', 'time': '2025-12-28T05:33:20.500000Z'},
-                                         {'id': 'q1', 'text': 'two', 'time': '2025-12-28T05:33:20.500000Z'}])
+        self.assertEqual(self.queued(), [{'id': 'q0', 'text': 'one', 'kind': 'queued', 'time': '2025-12-28T05:33:20.500000Z'},
+                                         {'id': 'q1', 'text': 'two', 'kind': 'queued', 'time': '2025-12-28T05:33:20.500000Z'}])
         self.assertEqual(agy_acp.unqueue(self.entry, id='q0', pool=self.pool), {'text': 'one', 'unsure': False})
         with self.assertRaises(agy_acp.HostStale):  # given out once
             agy_acp.unqueue(self.entry, id='q0', pool=self.pool)
@@ -753,6 +755,31 @@ class QueueAdapterTests(unittest.TestCase):
         self.assertEqual((status['state'], status['closeHold']), ('Idle', 'unsent'))
         self.assertIn('was not sent', helper_close.background_work_reason(status))
         self.assertNotIn('closeHold', agy_acp.build_status(dict(snap, queue=[])))
+
+    def test_the_page_gets_a_command_with_its_mark_and_no_folder_note(self):
+        note = server.shell_log._FOLDER_NOTE % '/srv/other'
+        self.host.queue = [{'id': 'a', 'text': '!ls', 'time': 1.0, 'held': False},
+                           {'id': 'b', 'text': note + 'two', 'time': 2.0, 'held': False}]
+        self.assertEqual([(e['text'], e['kind']) for e in self.queued()], [('!ls', 'queued'), ('two', 'queued')])
+
+    def test_an_open_stream_sees_each_queue_change(self):
+        seen = []
+        entry = {'id': 'q', 'text': 'one', 'time': 1.0, 'held': False, 'unsure': False}
+        session = self.pool.connect('%42', expected_instance=self.host.instance)
+        with mock.patch.object(agy_acp, 'POOL', self.pool):
+            for queue in ([], [entry], [dict(entry, held=True)], [dict(entry, held=True, unsure=True)]):
+                session._on_event({'type': 'queue', 'queue': queue})  # nothing else in the snapshot changes
+                seen.append(server.change_signature(self.entry))
+            self.assertEqual(server.change_signature(self.entry), seen[-1])
+        self.assertEqual(len(set(seen)), 4)
+
+    def test_a_tab_with_messages_is_not_finished(self):
+        self.host.state, self.host.turn = 'idle', None
+        self.host.last_turn = {'stop_reason': 'end_turn', 'error': None, 'ended_at': 5.0}
+        self.assertEqual(agy_acp.finished_at(self.entry, pool=self.pool), 5.0)
+        for held in (False, True):
+            self.host.queue = [{'id': 'q', 'text': 'one', 'time': 1.0, 'held': held}]
+            self.assertIsNone(agy_acp.finished_at(self.entry, pool=self.pool))
 
 
 class ModuleIntegrationTests(unittest.TestCase):

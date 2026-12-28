@@ -1477,6 +1477,19 @@ class QueueTest(unittest.TestCase):
         go(host, 'first')
         self.assertEqual((later(host, 'one').code, host.queue), ('failed', []))
 
+    def test_a_message_is_held_when_its_send_cannot_be_recorded(self):
+        host = queue_host(self)
+        go(host, 'first')
+        later(host, 'one')
+        later(host, 'two')
+        with unittest.mock.patch.object(host, '_write_file', side_effect=OSError('disk full')):
+            end_turn(host)
+        host._pump()
+        self.assertEqual((prompts(host), host.state), (['first'], 'idle'))
+        self.assertEqual([(e['text'], e['held'], e['sending']) for e in host.queue],
+                         [('one', True, False), ('two', True, False)])
+        self.assertEqual(take(host, held=True).result['text'], 'one\n\ntwo')
+
     def test_an_idle_close_waits_for_the_queue(self):
         host = queue_host(self)
         go(host, 'first')

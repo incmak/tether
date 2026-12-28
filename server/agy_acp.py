@@ -37,6 +37,7 @@ import claude_acp
 import codex_acp
 import paths
 import procinfo
+import shell_log
 
 CHANNEL = 'acp'
 PILOT_LABEL = 'Antigravity, structured (pilot)'
@@ -860,7 +861,7 @@ def discover_pane(pane, *, allowed_pids=None, agy_root=None, runtime_dir=None, p
         'acp_pid': snap.get('pid'),
         **({} if agent in ADAPTED else {'acp_note': FILE_EDITS_LABEL, 'agy_root': str(root)}),
         'writable': bool(session_id) and state not in ('closing', 'exited'),
-        'busy': state == 'working' or snap.get('turn') is not None,
+        'busy': state == 'working' or snap.get('turn') is not None or _next_queued(snap) is not None,
     }
     if mode:
         out['acp_mode' if agent in ADAPTED else 'agy_mode'] = mode_key({'agent': agent}, mode)
@@ -1268,7 +1269,8 @@ def chat_queue(entry, *, pool=None):
     snap = sess.snapshot() if sess is not None and not sess.closed else {}
     if not snap or entry.get('thread') and snap.get('session_id') != entry['thread']:
         return []
-    return [{'id': e['id'], 'text': e['text'],
+    # kind: the text keeps a leading "!", as in a Codex queue (queueMatch.ts). The page never shows the folder note.
+    return [{'id': e['id'], 'text': shell_log.strip_folder_note(e['text']), 'kind': 'queued',
              'time': datetime.fromtimestamp(e['time'], timezone.utc).isoformat().replace('+00:00', 'Z'),
              **({'held': True} if e.get('held') else {}), **({'unsure': True} if e.get('unsure') else {})}
             for e in queue_entries(snap)]
