@@ -113,6 +113,7 @@ test('approval cards keep local state for one request and submit its ID', async 
       './zone': { useTetherZone: noop },
       './chatCache': { chatCache: new Map() },
       './chatDrafts': load('src/chatDrafts.ts', {}),
+      './olderMessages': load('src/olderMessages.ts', {}),
       './undoState': { useUndoNext: noop },
       './terminalView': { terminalPanes: new Set() },
       './backNav': { useBackStep: noop },

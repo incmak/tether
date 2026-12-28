@@ -39,13 +39,16 @@ def merge(messages):
     return merged
 
 
+def stamp(value):
+    """An ISO time as seconds, or 0 when it cannot be read."""
+    try:
+        return datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+    except (AttributeError, TypeError, ValueError):
+        return 0
+
+
 def insert_by_time(messages, items):
     """Put each item before the first message stamped later; every timestamp is parsed once."""
-    def stamp(value):
-        try:
-            return datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
-        except (AttributeError, TypeError, ValueError):
-            return 0
     result = list(messages)
     stamps = [stamp(message.get('time')) for message in result]
     for item in items:

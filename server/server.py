@@ -1,6 +1,7 @@
 """Mobile transcript and message bridge to one existing Codex CLI thread."""
 import child_python  # noqa: F401  First: the imports below keep the Python that child commands name.
 import json_guard  # noqa: F401  Before any thread encodes JSON.
+import bisect
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -3173,16 +3174,16 @@ def snapshot(config=None):
         return {'messages': terminal_replies.merge(config, merge_quota_notices(dict(config, agent='codex'), [])), 'busy': False, 'thread': config['thread'], 'usage': metrics, 'footer': codex_footer(config, metrics),
                 'agent': 'codex', 'writable': config.get('writable', True), 'session': config.get('id'), **row}
     state = history.read(path, codex_state, codex_consume, with_offset=True)
-    messages, busy = state['messages'], state['busy']
+    messages, busy, dropped, archive = state['messages'], state['busy'], state['dropped'], state.get('archive')
     try:
         cleared = not direct and fresh_codex_screen(capture(config))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         cleared = False
     if cleared:  # /clear starts a new conversation that has no history file yet; the old one must not show through
-        messages, busy = [], False
+        messages, busy, dropped, archive = [], False, 0, None
     metrics = codex_metrics(config, state['usage'], state.get('model', ''), state.get('effort', ''), state.get('credits'),
                             tier=state.get('tier', ''))
-    return {'messages': terminal_replies.merge(config, merge_quota_notices(dict(config, agent='codex'), activity.group_actions(activity.merge(list(messages))))), 'dropped': state['dropped'], 'busy': busy, 'thread': config['thread'], 'usage': metrics,
+    return {'messages': terminal_replies.merge(config, merge_quota_notices(dict(config, agent='codex'), activity.group_actions(activity.merge(list(messages))))), 'dropped': dropped, 'archive': archive, 'busy': busy, 'thread': config['thread'], 'usage': metrics,
             'agent': 'codex', 'writable': config.get('writable', True), 'session': config.get('id'), 'footer': codex_footer(config, metrics), **row}
 
 
@@ -3207,7 +3208,7 @@ def sleeping_snapshot(entry):
             metrics = usage(*(state['usage'] or ({}, [], None)))
             metrics.update(model=state['model'], effort=state.get('effort', ''), tier=state.get('tier', ''),
                            credits=state.get('credits'))
-            data = dict(messages=merge_quota_notices(config, messages), usage=metrics, dropped=state['dropped'],
+            data = dict(messages=merge_quota_notices(config, messages), usage=metrics, dropped=state['dropped'], archive=state.get('archive'),
                         footer=footer.codex(metrics))
     return dict(data, thread=config['thread'], agent=config['agent'], writable=False, busy=False,
                 session=entry['id'], sleeping=sleep_state.public(entry))
@@ -4485,9 +4486,10 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
         # The screen shows only the bottom of a tall question: show the whole question from the transcript.
         state = dict(state, attention=dict(state['attention'], ask=ask))
     data = continuations.decorate(config, data)
-    messages = data.get('messages')
-    earlier = max(0, len(messages) - limit) if isinstance(messages, list) else 0
+    early, messages = split_archived(data)
+    earlier = len(early) + max(0, len(messages) - limit) if isinstance(messages, list) else 0
     dropped = data.pop('dropped', 0) if isinstance(data, dict) else 0
+    data.pop('archive', None)
     if earlier:
         data = dict(data, messages=messages[-limit:])
     result = dict(data, earlier=earlier + dropped, limit=limit, max_limit=MAX_WINDOW, started=thread_started.started(sleep_state.read_entry(config)), **state)
@@ -4512,6 +4514,71 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
         if text and before == change_signature(config):
             result['preview'] = {'text': text}
     return result
+
+
+def split_archived(data):
+    """(rows that belong among the archived ones, the rest). Saved notices, shell results and continued history
+    are placed by time. Those from before the first transcript row in memory land in front of it, but the
+    archived rows (history.keep_tail) come between them."""
+    messages = data.get('messages')
+    if not data.get('archive') or not isinstance(messages, list):
+        return [], messages
+    first = next((at for at, row in enumerate(messages) if str(row.get('id'))[:1].isdigit()), len(messages))
+    return messages[:first], messages[first:]
+
+
+OLDER_PAGE = 60
+OLDER_CHARS = 200_000  # a page of very long messages stops here, so every page stays quick on a phone link
+
+
+def older_payload(config, thread, before, limit=OLDER_PAGE, until=None):
+    """The page of chat rows just before the row with id `before`, in the order chat_payload shows them (B1931).
+    A page has at most `limit` rows and about OLDER_CHARS of text.
+    With `until`, every row back to that id and a few before it. `earlier` counts the rows before the page.
+    None when the chat shows another conversation or no longer has the row: the client then starts over."""
+    data = marked_snapshot(config)
+    if not isinstance(data.get('messages'), list) or (data.get('thread') or None) != (thread or None):
+        return None
+    data = continuations.decorate(config, dict(data, messages=shell_log.merge(config['id'], data['messages'])))
+    archive = data.get('archive') or []
+    early, recent = split_archived(data)
+    starts, placed = [], [[] for _ in archive]
+    for chunk in archive:
+        starts.append(max(activity.stamp(chunk[1]), starts[-1] if starts else 0))
+    for row in early:
+        placed[max(0, bisect.bisect_right(starts, activity.stamp(row.get('time'))) - 1)].append(row)
+    entry = sleep_state.read_entry(config)
+
+    def ids(at):
+        return [row.get('id') for row in recent] if at == len(archive) else [*archive[at][0].split('\n'), *(row.get('id') for row in placed[at])]
+
+    def rows(at):
+        if at == len(archive):
+            return recent
+        return activity.insert_by_time(injected_prompts.mark(entry, history.unpack(archive[at])), placed[at])
+
+    def index(messages, identifier):
+        return next((at for at, row in enumerate(messages) if row.get('id') == identifier), None)
+    at = next((at for at in range(len(archive), -1, -1) if before in ids(at)), None)
+    if at is None:
+        return None
+    page = rows(at)
+    page = page[:index(page, before)]
+    while at and (len(page) < limit if until is None else index(page, until) is None):
+        at -= 1
+        page = rows(at) + page
+    if until is None:
+        start, size = max(0, len(page) - limit), 0
+        for place in range(len(page) - 1, start - 1, -1):
+            size += len(page[place].get('text') or '')
+            if size > OLDER_CHARS:
+                start = min(place + 1, len(page) - 1)  # at least one row
+                break
+    elif (start := index(page, until)) is None:
+        return None
+    else:
+        start = max(0, start - 10)
+    return {'messages': page[start:], 'earlier': start + sum(len(ids(part)) for part in range(at)), 'thread': data.get('thread')}
 
 
 def find_messages(messages, query, limit=60):
@@ -5840,6 +5907,18 @@ class Handler(BaseHTTPRequestHandler):
                 sends = send_timing.report(config['id']) if query.get('sends') == ['1'] else {}
                 payload = chat_payload(config, query.get('mode') == ['shell'], window_limit(query), preview=query.get('preview') == ['1'] and query.get('watch') == ['1'])
                 self.respond(200, with_version(dict(payload, **sends) if sends else payload))
+            elif path == '/mobile/api/older':
+                query = parse_qs(urlsplit(self.path).query)
+                config = choose(query.get('session', [None])[0])
+                try:
+                    limit = max(1, min(int(query.get('limit', [OLDER_PAGE])[0]), 200))
+                except ValueError:
+                    limit = OLDER_PAGE
+                page = older_payload(config, query.get('thread', [''])[0], query.get('before', [''])[0], limit, query.get('until', [None])[0])
+                if page is None:
+                    self.respond(409, {'error': 'The chat changed. Its older messages load again.'})
+                else:
+                    self.respond(200, page)
             elif path == '/mobile/api/screen':
                 query = parse_qs(urlsplit(self.path).query)
                 config = choose(query.get('session', [None])[0])

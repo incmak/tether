@@ -77,7 +77,8 @@ import { Composer } from './Composer'
 import { PanelTools, type PanelToolActions } from './PanelColumn'
 import { ReplyFeedbackProvider, useReplyFeedback } from './ReplyFeedback'
 import { dropRefusal, sendToComposer, useFileDrop } from './chatDrop'
-import { Bone, Skeleton, Spinner } from './Skeleton'
+import { joinLive, joinPage, leftRows, LIVE_ROWS, rememberRows } from './olderMessages'
+import { Bone, Skeleton } from './Skeleton'
 import { expandPlaceholders } from './pasteText'
 import { autoBlock } from './noticeText'
 import { ChoiceDock, HeadsUp, taskLabel, LiveSheet, SearchSheet } from './Dock'
@@ -210,7 +211,7 @@ const Transcript = memo(function Transcript({ api, session, pane, agent, onUpdat
 // A still copy of a next-door pane's chat, from the cache. It waits just off screen on its side (side 1 = right,
 // -1 = left), at the place the real chat opens, so a side swipe drags both chats together like photos in a gallery.
 const ChatPeek = memo(function ChatPeek({ id, data, api, side, peekRef }: { id: string; data: ChatData | undefined; api: Api; side: 1 | -1; peekRef: React.RefObject<HTMLDivElement | null> }) {
-  const messages = useMemo(() => chatMessages(data), [data])
+  const messages = useMemo(() => joinLive(leftRows.get(id), cleanChat(data), false).rows, [id, data])
   const peekWorking = !!data && shownState(data) === 'Working'  // B1368: a background wait shows as ended
   const ends = useMemo(() => turnEndsOf(messages, peekWorking), [messages, peekWorking])
   const liveWork = useMemo(() => liveWorkOf(messages, peekWorking), [messages, peekWorking])
@@ -235,7 +236,7 @@ const ChatPeek = memo(function ChatPeek({ id, data, api, side, peekRef }: { id: 
   </div></div></div><div className="chat-peek-dock" ref={dock} /></div>
 })
 // Where each pane was scrolled, so switching panes and coming back lands at the same place.
-const scrollByPane = new Map<string, { top: number; limit: number; bottom: boolean }>()
+const scrollByPane = new Map<string, { top: number; bottom: boolean }>()
 // Messages sent while the agent works wait in its input queue and reach the transcript only when it takes them.
 // Keep them here (per pane, so a pane switch keeps them) and show them as "Queued" until the transcript has them.
 // "⏵⏵ auto mode on · 2 shells" → "Auto"; "⏸ plan mode on" → "Plan"; "accept edits on" → "Accept edits".
@@ -436,8 +437,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const headerDragged = useRef(false)
   const headerFromTouch = useRef(false)
   const headerFromControl = useRef(false)
-  const [limit, setLimit] = useState(() => scrollByPane.get(pane.id)?.limit ?? 40)
-  const chatQuery = `session=${encodeURIComponent(pane.id)}&limit=${limit}&preview=${liveReplyPreview ? 1 : 0}${pane.agent === 'shell' ? '&mode=shell' : ''}`
+  const chatQuery = `session=${encodeURIComponent(pane.id)}&limit=${LIVE_ROWS}&preview=${liveReplyPreview ? 1 : 0}${pane.agent === 'shell' ? '&mode=shell' : ''}`
   // A chat without a box (a held desk slot or panel column, B693) is not on screen. The server counts watch=1 and an open
   // stream as watching, and push.py sends no notification for a watched chat, so this chat polls slowly without either.
   const [onScreen, setOnScreen] = useState(true)
@@ -603,7 +603,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       }
       if (chatCache.has(near.id) || prefetching.has(near.id)) continue
       prefetching.add(near.id)
-      const query = `session=${encodeURIComponent(near.id)}&limit=${scrollByPane.get(near.id)?.limit ?? 40}&preview=${liveReplyPreview ? 1 : 0}${near.agent === 'shell' ? '&mode=shell' : ''}`
+      const query = `session=${encodeURIComponent(near.id)}&limit=${LIVE_ROWS}&preview=${liveReplyPreview ? 1 : 0}${near.agent === 'shell' ? '&mode=shell' : ''}`
       api<ChatData>(`chat?${query}`).then(result => { if (!chatCache.has(near.id)) { cacheChat(near.id, result); previewReady() } }).catch(() => {}).finally(() => prefetching.delete(near.id))
     }
   }, [ready, pane.id, view?.panes, api, liveReplyPreview])
@@ -625,53 +625,14 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       const target = swipeTarget(currentX)
       const offset = !target || target === 'menu' ? currentX * 4 : Math.abs(currentX) > width ? Math.sign(currentX) * (width + (Math.abs(currentX) - width) * 4) : currentX
       swipe.current = { x: touch.clientX, y: touch.clientY, offset, mode: 'drag', lastX: touch.clientX, lastAt: event.timeStamp, speed: 0 }
-      pull.current = null
       return
     }
-    const offset = pullNote.current ? new DOMMatrix(getComputedStyle(pullNote.current).transform).m42 + 40 : 0
-    if (pullNote.current) { pullNote.current.style.transition = 'none'; pullNote.current.style.transform = `translate3d(0, ${offset - 40}px, 0)` }
-    pull.current = viewport.current && viewport.current.scrollTop <= 0 ? touch.clientY - Math.max(0, offset) : null
-    pullSpeed.current = { y: touch.clientY, at: event.timeStamp, speed: 0 }
     if (touch.clientX < 28 || touch.clientX > window.innerWidth - 28) return
     for (let node = event.target as HTMLElement | null; node && node !== event.currentTarget; node = node.parentElement) {
       if (node.scrollWidth > node.clientWidth + 1 && /auto|scroll/.test(getComputedStyle(node).overflowX)) return
     }
     if (window.getSelection()?.toString()) return
     swipe.current = { x: touch.clientX, y: touch.clientY, offset: 0, mode: 'wait', lastX: touch.clientX, lastAt: event.timeStamp, speed: 0 }
-  }
-  // Pull down at the top of the chat to load earlier messages.
-  const pull = useRef<number | null>(null)
-  const pullNote = useRef<HTMLParagraphElement>(null)
-  const pullDistance = useRef(0)
-  const pullLabel = useRef(0)
-  const pullSpeed = useRef({ y: 0, at: 0, speed: 0 })
-  const [pulled, setPullLabel] = useState(0)
-  const setPulled = (distance: number) => {
-    pullDistance.current = distance
-    const label = distance >= 70 ? 70 : distance > 0 ? 1 : 0
-    if (pullLabel.current !== label) { pullLabel.current = label; setPullLabel(label) }
-    if (pullNote.current) {
-      pullNote.current.style.transform = `translate3d(0, ${distance - 40}px, 0)`
-      pullNote.current.style.opacity = distance > 0 ? '1' : '0'
-    }
-  }
-  const pullMove = (event: React.TouchEvent) => {
-    if (pull.current === null || !data?.earlier) return
-    const y = event.touches[0].clientY, now = performance.now(), last = pullSpeed.current
-    last.speed = last.speed * 0.4 + (y - last.y) / Math.max(1, now - last.at) * 0.6
-    last.y = y; last.at = now
-    const distance = Math.max(0, y - pull.current)
-    if (viewport.current && viewport.current.scrollTop > 0) { pull.current = null; setPulled(0); return }
-    setPulled(distance > 110 ? 110 + (distance - 110) * 0.25 : distance)
-  }
-  const pullEnd = () => {
-    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    // eslint-disable-next-line react-hooks/purity -- Runs on touchend, not during render.
-    const commit = pull.current !== null && (pullDistance.current >= 70 || (!reduced && pullDistance.current > 10 && performance.now() - pullSpeed.current.at < 100 && pullSpeed.current.speed > 0.45))
-    const duration = reduced ? 0 : commit ? Math.max(140, Math.min(320, pullDistance.current / Math.max(0.5, Math.abs(pullSpeed.current.speed)))) : 200
-    if (commit) loadEarlier()
-    if (pullNote.current) pullNote.current.style.transition = `transform ${duration}ms cubic-bezier(.32,.72,0,1), opacity ${duration}ms`
-    pull.current = null; setPulled(0)
   }
   const reduceMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
   // A right swipe on the first pane opens the phone drawer. The tablet has a sessions control on its rail.
@@ -705,7 +666,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return
       if (Math.abs(dx) < Math.abs(dy) * 1.5) { swipe.current = null; return }  // a scroll, not a swipe
       if (window.getSelection()?.toString()) { swipe.current = null; return }  // a long press, then a drag: it extends the selection
-      start.mode = 'drag'; pull.current = null; setPulled(0)
+      start.mode = 'drag'
       // A next-door pane not seen yet has no footer copy: show this pane's message box as a stand-in.
       for (const peek of [peekNext.current, peekPrevious.current]) {
         const dock = peek?.querySelector<HTMLElement>('.chat-peek-dock')
@@ -721,7 +682,6 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     moveChat(target && target !== 'menu' ? Math.abs(dx) > width ? Math.sign(dx) * (width + (Math.abs(dx) - width) * 0.25) : dx : dx * 0.25)
   }
   const swipeEnd = (event: React.TouchEvent) => {
-    pullEnd()
     const start = swipe.current
     swipe.current = null
     if (!start || start.mode !== 'drag') return
@@ -782,7 +742,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   }, [headerSwipe])
   const swipeCancel = () => {
     if (swipe.current?.mode === 'drag') moveChat(0, reduceMotion() ? 0 : 220)
-    swipe.current = null; pull.current = null; setPulled(0)
+    swipe.current = null
   }
   const moveHeader = (x: number, width: number, ms = 0) => {
     const title = headerTitle.current
@@ -922,13 +882,12 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const showTerm = useEffectEvent(() => setTermState(true))
   useEffect(() => onShowTerminal(pane.id, showTerm), [pane.id])
   const sticky = useRef(scrollByPane.get(pane.id)?.bottom ?? true)
+  // Set when older rows were added above the reader: the place of the reader's row in the list before they show.
+  const prepend = useRef<{ id: string; top: number } | null>(null)
   const pin = useRef<{ top: number; height: number; client: number } | null>(null)
   const moved = useRef(false)
   // The terminal view replaces the scroller; a new one starts at the top, so the old pin does not apply to it.
   useLayoutEffect(() => () => { pin.current = null }, [term])
-  const scrollLimit = useRef(limit)
-  useLayoutEffect(() => { scrollLimit.current = limit }, [limit])
-  const anchor = useRef<{ height: number; top: number } | null>(null)
   const reading = useRef<{ width: number; anchor: ReadingAnchor | null; restoredTop: number | null }>({
     width: 0, anchor: null, restoredTop: null,
   })
@@ -957,12 +916,12 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     return moved.current
   }, [])
   const followBottom = useCallback(() => {
-    if (!sticky.current || anchor.current) return false
+    if (!sticky.current) return false
     const view = viewport.current
     if (view && leftBottom(view)) {
       sticky.current = false
       setJump(true)
-      scrollByPane.set(pane.id, { top: view.scrollTop, limit: scrollLimit.current, bottom: false })
+      scrollByPane.set(pane.id, { top: view.scrollTop, bottom: false })
       return false
     }
     const selection = window.getSelection()
@@ -1034,7 +993,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   }, [term, draftKey, pane.id])
   // The name the tab shows: the pane's own name, else the session's (a bare number is not a name).
   const claudeName = pane.pane_name || (session && !/^\d+$/.test(session.name) ? session.name : '')
-  const messages = useMemo(() => chatMessages(data), [data])
+  const [joinedRows, setJoined] = useState(() => joinLive(scrollByPane.get(pane.id)?.bottom === false ? leftRows.get(pane.id) : undefined, data, false))
+  let joined = joinedRows
+  if (joined.source !== data) setJoined(joined = joinLive(joined, data, !jump))
+  const messages = joined.rows
+  useLayoutEffect(() => { rememberRows(pane.id, jump ? joined : null) }, [pane.id, joined, jump])
   const canGrantReview = !!pane.review_grant
   const stoppedReview = useMemo(() => {
     if (!canGrantReview) return
@@ -1218,9 +1181,9 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     return () => window.clearTimeout(timer)
   }, [data, received, transcript, pane.id, pending, recheck, refresh, setPending])
   const readChat = useCallback(async () => {
-    const fresh = await api<ChatData>(`chat?session=${encodeURIComponent(pane.id)}&limit=${limit}&sends=1`).catch(() => null)
+    const fresh = await api<ChatData>(`chat?session=${encodeURIComponent(pane.id)}&limit=${LIVE_ROWS}&sends=1`).catch(() => null)
     return fresh && Array.isArray(fresh.messages) ? cleanChat(fresh)! : null
-  }, [api, pane.id, limit])
+  }, [api, pane.id])
   // End a delivery check with a read that starts after the check time. A chat that cannot be read decides nothing: try again.
   const checkAt = Math.min(...pending.flatMap(item => item.checkUntil ?? []))
   useEffect(() => {
@@ -1313,15 +1276,13 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       if (!restore.current.bottom) { const top = restore.current.top; hold.current = { top, until: Date.now() + 2000 }; view.scrollTop = top; setJump(true) }
       else toBottom(view)
       restore.current = null
-    } else if (anchor.current && data?.limit === limit) {
-      view.scrollTop = anchor.current.top + view.scrollHeight - anchor.current.height
-      anchor.current = null
     } else {
       // Keep the same rule as onScroll: follow layout/content growth, not an unchanged poll over a small scroll.
       const saved = pin.current, layout = !saved || view.scrollHeight !== saved.height || view.clientHeight !== saved.client
       if ((sticky.current && !saved) || (layout && followBottom())) toBottom(view)
     }
-  }, [data, followBottom, limit, term, toBottom])
+  }, [data, followBottom, term, toBottom])
+  const [picks, setPicks] = useState(0)
   // After a search pick: once the message is in the page, center it and flash it.
   useEffect(() => {
     const id = target.current, view = viewport.current
@@ -1339,7 +1300,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       setTimeout(() => element.classList.remove('search-hit'), 2400)
     }, 80)
     return () => clearTimeout(timer)
-  }, [data])
+  }, [messages, picks, term])
   // After a selection clears, the chat catches up with what arrived while it stood still.
   useEffect(() => {
     const caughtUp = () => { const view = viewport.current; if (frozen.current && view && followBottom()) toBottom(view) }
@@ -1354,6 +1315,18 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     const observer = new ResizeObserver(() => {
       const width = view.clientWidth
       const widthChanged = width > 0 && width !== position.width
+      if (prepend.current) {
+        const { id, top } = prepend.current, row = list.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(id)}"]`)
+        const added = row ? row.getBoundingClientRect().top - list.getBoundingClientRect().top - top : 0
+        if (!row || Math.abs(added) >= 1 || sticky.current) {
+          prepend.current = null
+          view.style.overflowAnchor = ''
+          if (!sticky.current) {
+            view.scrollTop += added
+            if (hold.current) hold.current.top += added
+          }
+        }
+      }
       if (hold.current && Date.now() < hold.current.until) {
         view.scrollTop = hold.current.top
         if (widthChanged) {
@@ -1619,12 +1592,63 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     setTimeout(() => element.classList.remove('search-hit'), 2400)
   }
   const started = startedLabel(data?.started)
-  function loadEarlier() {
-    if (!data?.earlier || data.limit !== limit) return
-    const view = viewport.current
-    if (view) anchor.current = { height: view.scrollHeight, top: view.scrollTop }
-    setLimit(value => value + 40)
-  }
+  // Older messages load before the reader reaches them: the placeholder rows above the first message are watched from a
+  // few screens away. They stay until the chat's first message is here, so a fast scroll meets them and not an empty top.
+  const [failedAt, setFailedAt] = useState('')  // the row whose older messages did not load
+  const olderLoading = useRef(new Set<string>())
+  const alive = useRef(true)
+  useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
+  const loadOlder = useCallback(async (before: string, thread: string | null, until?: string) => {
+    const load = `${before} ${until ?? ''}`  // a search pick must not wait for the page that is on its way
+    if (olderLoading.current.has(load)) return
+    olderLoading.current.add(load)
+    setFailedAt('')
+    try {
+      for (const wait of [1000, 3000, 0]) {
+        try {
+          const page = await api<{ messages: ChatMessage[]; earlier: number }>(`older?session=${encodeURIComponent(pane.id)}&thread=${encodeURIComponent(thread ?? '')}&before=${encodeURIComponent(before)}${until ? `&until=${encodeURIComponent(until)}` : ''}`)
+          if (!alive.current) return
+          const view = viewport.current, list = content.current
+          const row = view && list && !sticky.current ? takeReadingAnchor(view) : null
+          const element = row && list?.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(row.id)}"]`)
+          if (view && list && row && element) {
+            // The browser must not also hold the row, or it would move twice.
+            view.style.overflowAnchor = 'none'
+            prepend.current = { id: row.id, top: element.getBoundingClientRect().top - list.getBoundingClientRect().top }
+          }
+          setJoined(shown => joinPage(shown, before, chatMessages(page), page.earlier))
+          return
+        } catch (error) {
+          if (!alive.current) return
+          if (error instanceof ApiError && error.status === 409) {  // another conversation, or the row is gone: start from the live rows
+            setJoined(shown => joinLive(undefined, shown.source, false))
+            break
+          }
+          if (!wait) break
+          await new Promise(done => setTimeout(done, wait))
+          if (!alive.current) return
+        }
+      }
+      setFailedAt(before)
+      if (until && until === target.current) { target.current = null; setToast('Could not open that message. Try again.') }
+    } finally { olderLoading.current.delete(load) }
+  }, [api, pane.id, setToast])
+  const oldest = joined.rows[0]?.id, joinedThread = joined.source?.thread ?? null
+  const hasOlder = joined.earlier > 0 && !!oldest && activePane.agent !== 'shell'
+  const olderFailed = failedAt === oldest
+  const olderRows = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const view = viewport.current, rows = olderRows.current
+    if (!view || !rows || !hasOlder || olderFailed) return
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) void loadOlder(oldest, joinedThread)
+    }, { root: view, rootMargin: '5000px 0px 0px 0px' })
+    observer.observe(rows)
+    return () => observer.disconnect()
+  }, [hasOlder, oldest, joinedThread, olderFailed, loadOlder, term])
+  useEffect(() => {
+    if (joined.gap) void loadOlder(joined.gap.before, joinedThread, joined.gap.until)
+  }, [joined.gap, joined.source, joinedThread, loadOlder])
   // Claude's bottom strip, read every 5 seconds while this page is visible.
   const footerId = footerKey(pane.id, data ? data.thread : pane.thread)
   const [claudeFooter, setFooter] = useState<{ key: string; value: Footer }>(() => ({ key: footerId, value: footerCache.get(footerId) ?? {} }))
@@ -2064,7 +2088,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     {(offline || error) && (data || !error) && <div className="reconnect-banner" role="status"><WifiOff size={15} /><span>{offline ? 'You are offline. Tether reconnects when the network is back.' : error === SLOW_ANSWER ? `${host} is slow to answer. Tether keeps trying.` : `Cannot reach ${host}. Reconnecting…`}</span><RetryButton label="Retry now" className="" onRetry={refresh} /></div>}
     {activePane.agent === 'shell' && !sleeping && <ShellStartOptions api={api} ready={!!data} disabled={!writable || acting} onStart={agent => void start(agent)} />}
     <div className="chat-pager" id={tabPanelId} role={session && showTabs ? 'tabpanel' : undefined} aria-label={session && showTabs ? chatTitle(pane, session) : undefined}><div className="chat-page" ref={page}>
-    <ThreadPrimitive.Root className={opening ? 'thread opening' : 'thread'}><div className="chat-scroll" ref={viewport} onTouchStart={swipeStart} onTouchMove={event => { pullMove(event); swipeMove(event) }} onTouchEnd={swipeEnd} onTouchCancel={swipeCancel} onScroll={() => {
+    <ThreadPrimitive.Root className={opening ? 'thread opening' : 'thread'}><div className="chat-scroll" ref={viewport} onTouchStart={swipeStart} onTouchMove={swipeMove} onTouchEnd={swipeEnd} onTouchCancel={swipeCancel} onScroll={() => {
       const view = viewport.current
       if (!view) return
       if (hold.current && Date.now() < hold.current.until && Math.abs(view.scrollTop - hold.current.top) > 2) return
@@ -2080,7 +2104,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
           const saved = pin.current, layout = !saved || view.scrollHeight !== saved.height || view.clientHeight !== saved.client
           setJump(false)
           if (layout && followBottom()) toBottom(view)
-          scrollByPane.set(pane.id, { top: pin.current?.top ?? view.scrollTop, limit, bottom: true })
+          scrollByPane.set(pane.id, { top: pin.current?.top ?? view.scrollTop, bottom: true })
           return
         }
       } else if (hold.current || view.scrollTop !== position.restoredTop) {
@@ -2091,7 +2115,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         setJump(!sticky.current)
         rememberReadingPosition()
       }
-      scrollByPane.set(pane.id, { top: view.scrollTop, limit, bottom: sticky.current })
+      scrollByPane.set(pane.id, { top: view.scrollTop, bottom: sticky.current })
     }}><div className="messages" ref={content}>
       {error && !data && <div className="chat-empty chat-unloaded"><WifiOff size={27} strokeWidth={1.4} aria-hidden="true" />
         <div role="alert"><h2>This chat did not load</h2>
@@ -2101,9 +2125,13 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         <Bone className="sk-ask" /><div className="sk-answer"><span><Bone w="94%" /></span><span><Bone w="88%" /></span><span><Bone w="61%" /></span></div>
         <Bone className="sk-ask" w="32%" /><div className="sk-answer"><span><Bone w="90%" /></span><span><Bone w="47%" /></span></div>
       </Skeleton>}
-      <p ref={pullNote} className="pull-note" role="status" aria-hidden={pulled === 0}>{pulled >= 70 ? 'Release to load earlier' : 'Pull to load earlier'}</p>
-      {started && !data?.earlier && activePane.agent !== 'shell' && <p className="chat-started">Chat started {started}</p>}
-      {!!data?.earlier && <button className="load-earlier" disabled={data.limit !== limit} onClick={loadEarlier}>{data.limit !== limit ? <><Spinner /> Loading…</> : `Load earlier · ${data.earlier}`}</button>}
+      {started && data && !hasOlder && activePane.agent !== 'shell' && <p className="chat-started">Chat started {started}</p>}
+      {hasOlder && <div className="older-rows" ref={olderRows}>{olderFailed
+        ? <div className="older-failed" role="alert"><span>Older messages did not load.</span><RetryButton onRetry={() => loadOlder(oldest, joinedThread)} /></div>
+        : <Skeleton label="Loading older messages…" className="sk-chat">
+          <Bone className="sk-ask" /><div className="sk-answer"><span><Bone w="94%" /></span><span><Bone w="88%" /></span><span><Bone w="61%" /></span></div>
+          <Bone className="sk-ask" w="32%" /><div className="sk-answer"><span><Bone w="90%" /></span><span><Bone w="47%" /></span></div>
+        </Skeleton>}</div>}
       {data && activePane.agent !== 'shell' && !messages.length && <div className="chat-empty"><Terminal size={27} strokeWidth={1.4} /><h2>No messages yet</h2><p>{`Send a message to ${pane.label} to get started.`}</p>
         {writable && <div className="starter-actions" aria-label="Ways to start">
           <button type="button" onClick={() => startWith('Explain what this project does and how its files are laid out.')}><MessageSquare size={16} />Explain this project</button>
@@ -2118,11 +2146,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         <div className="assistant-message bang-run" role="status"><small><Terminal size={12} />Running{bang.seconds != null ? ` · ${bang.seconds}s` : ''}<button type="button" className="bang-stop" aria-label="Stop this command" disabled={!writable || acting} onClick={() => void sendKey('C-c')}><X size={13} />Stop</button></small><pre>{bang.output ? <Linked text={bang.output} /> : 'No output yet'}</pre></div></>}
       {shown === 'Working' && preview && <div className="assistant-message reply-preview"><small>typing</small><div>{preview}</div></div>}
       {askBar}
-    </div></div>{jump && <button className="jump-button icon-button" aria-label="Jump to latest message" onMouseDown={keepTypingFocus} onClick={() => { sticky.current = true; setJump(false); if (viewport.current) toBottom(viewport.current, true) }}><ArrowDown size={20} /></button>}<SelectionCopy messages={messages} onBacklog={onBacklogAdd && (text => onBacklogAdd(text, pane))} />{data && activePane.agent !== 'shell' && <MineBar view={viewport} messages={messages} earlier={data.limit === limit ? data.earlier : 0} onReveal={revealMine} onEarlier={loadEarlier} />}</ThreadPrimitive.Root>
-    {searching && <SearchSheet api={api} pane={activePane} shell={activePane.agent === 'shell'} onClose={() => setSearching(false)} onPick={(match, maxLimit) => {
-      setSearching(false); setTerm(false); target.current = match.id; sticky.current = false; anchor.current = null
-      const need = Math.min(maxLimit, Math.max(limit, match.from_end + 10))
-      if (need !== limit) setLimit(need); else void refresh()
+    </div></div>{jump && <button className="jump-button icon-button" aria-label="Jump to latest message" onMouseDown={keepTypingFocus} onClick={() => { sticky.current = true; setJump(false); if (viewport.current) toBottom(viewport.current, true) }}><ArrowDown size={20} /></button>}<SelectionCopy messages={messages} onBacklog={onBacklogAdd && (text => onBacklogAdd(text, pane))} />{data && activePane.agent !== 'shell' && <MineBar view={viewport} messages={messages} onReveal={revealMine} />}</ThreadPrimitive.Root>
+    {searching && <SearchSheet api={api} pane={activePane} shell={activePane.agent === 'shell'} onClose={() => setSearching(false)} onPick={match => {
+      setSearching(false); setTerm(false); target.current = match.id; sticky.current = false; setJump(true)
+      if (oldest && !messages.some(row => row.id === match.id)) void loadOlder(oldest, joinedThread, match.id)
+      setPicks(count => count + 1)
     }} />}
     {liveSheet && <LiveSheet api={api} pane={activePane} show={liveSheet} taskDetails={footer.task_details} crons={footer.crons} scheduled={data?.scheduled} onClose={() => setLiveSheet(null)} onTerminal={() => setTerm(true)} />}
     {tools && <Tools api={api} pane={activePane} onClose={() => setTools(false)} onPick={text => { setDraft(text); setTools(false) }} />}
