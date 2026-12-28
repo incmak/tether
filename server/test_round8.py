@@ -614,7 +614,9 @@ print(json.dumps(result), flush=True)
                 worker.start()
                 stack.callback(worker.join)
                 stack.callback(httpd.shutdown)
+                # cwd: the child imports ask_bridge from the server folder, also when the suite runs from the root.
                 with subprocess.Popen([sys.executable, '-c', script, json.dumps(BASH)], env=env,
+                                      cwd=Path(__file__).resolve().parent,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
                     try:
                         self.assertEqual(child.stdout.readline().strip(), 'register')
