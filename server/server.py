@@ -3125,7 +3125,8 @@ def codex_footer(config, metrics):
     return result
 
 
-def snapshot(config=None):
+def snapshot(config=None, *, screen=True):
+    """The chat of a tab. Without `screen` it reads files only: the same rows, but no terminal capture and no Codex usage."""
     config = config or settings()
     direct = agy_acp.is_acp(config)
     row = agy_acp.row_fields(config)
@@ -3133,13 +3134,13 @@ def snapshot(config=None):
         return {'messages': [], 'busy': False, 'thread': None, 'usage': usage(), 'agent': config['agent'], 'writable': False,
                 'session': config.get('id'), **row}
     if config.get('agent') == 'claude':
-        if not direct:
+        if screen and not direct:
             terminal_replies.capture_banner(config, lambda entry: capture_screen(entry, 2000))  # the banner scrolls away in a long session
         data = claude_snapshot(config, display_text)
         data = dict(data, messages=terminal_replies.merge(config, data['messages']))
         return dict(data, thread=config['thread'], agent='claude', writable=config['writable'], session=config['id'], **row)
     if config.get('agent') == 'antigravity' and config.get('transcript'):
-        if config.get('agy_credential') != antigravity_provider.VERTEX and config.get('agent_channel') != agy_acp.CHANNEL:
+        if screen and config.get('agy_credential') != antigravity_provider.VERTEX and config.get('agent_channel') != agy_acp.CHANNEL:
             terminal_replies.capture_banner(config, capture)
         data = antigravity_snapshot(config, display_text, records, usage)
         shown = antigravity_model(config, data.get('usage'))
@@ -3165,31 +3166,32 @@ def snapshot(config=None):
                 'unsupported': ('Multiple Codex sessions share this directory; their conversation mapping is ambiguous. Use Termius until each is mapped explicitly.'
                                 if config.get('ambiguous') else ''
                                 if config.get('agent') == 'shell' or config.get('agent_channel') == agy_acp.CHANNEL else 'This session does not expose a supported chat transcript. Use Termius for this session.')}
-    if not direct:
+    if screen and not direct:
         terminal_replies.capture_banner(config, capture)
     path = Path(config['transcript'])
     metrics = usage()
     if not path.is_file():
-        metrics = codex_metrics(config, None)
+        metrics = codex_metrics(config, None) if screen else usage()
         return {'messages': terminal_replies.merge(config, merge_quota_notices(dict(config, agent='codex'), [])), 'busy': False, 'thread': config['thread'], 'usage': metrics, 'footer': codex_footer(config, metrics),
                 'agent': 'codex', 'writable': config.get('writable', True), 'session': config.get('id'), **row}
     state = history.read(path, codex_state, codex_consume, with_offset=True)
     messages, busy, dropped, archive = state['messages'], state['busy'], state['dropped'], state.get('archive')
     try:
-        cleared = not direct and fresh_codex_screen(capture(config))
+        cleared = screen and not direct and fresh_codex_screen(capture(config))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         cleared = False
     if cleared:  # /clear starts a new conversation that has no history file yet; the old one must not show through
         messages, busy, dropped, archive = [], False, 0, None
-    metrics = codex_metrics(config, state['usage'], state.get('model', ''), state.get('effort', ''), state.get('credits'),
-                            tier=state.get('tier', ''))
+    if screen:
+        metrics = codex_metrics(config, state['usage'], state.get('model', ''), state.get('effort', ''), state.get('credits'),
+                                tier=state.get('tier', ''))
     return {'messages': terminal_replies.merge(config, merge_quota_notices(dict(config, agent='codex'), activity.group_actions(activity.merge(list(messages))))), 'dropped': dropped, 'archive': archive, 'busy': busy, 'thread': config['thread'], 'usage': metrics,
             'agent': 'codex', 'writable': config.get('writable', True), 'session': config.get('id'), 'footer': codex_footer(config, metrics), **row}
 
 
-def marked_snapshot(entry):
+def marked_snapshot(entry, **options):
     asleep = entry.get('sleeping')
-    data = sleeping_snapshot(entry) if asleep else snapshot(entry)
+    data = sleeping_snapshot(entry) if asleep else snapshot(entry, **options)
     messages = data.get('messages')
     return dict(data, messages=injected_prompts.mark(sleep_state.read_entry(entry), messages)) if isinstance(messages, list) else data
 
@@ -4536,7 +4538,7 @@ def older_payload(config, thread, before, limit=OLDER_PAGE, until=None):
     A page has at most `limit` rows and about OLDER_CHARS of text.
     With `until`, every row back to that id and a few before it. `earlier` counts the rows before the page.
     None when the chat shows another conversation or no longer has the row: the client then starts over."""
-    data = marked_snapshot(config)
+    data = marked_snapshot(config, screen=False)
     if not isinstance(data.get('messages'), list) or (data.get('thread') or None) != (thread or None):
         return None
     data = continuations.decorate(config, dict(data, messages=shell_log.merge(config['id'], data['messages'])))

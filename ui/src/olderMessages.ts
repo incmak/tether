@@ -43,8 +43,9 @@ export function joinLive(shown: Joined | undefined, source: ChatData | undefined
   return { source, rows: [...before, ...live], earlier, gap }
 }
 
-/** Put a page of older rows in front of the row `before`. */
-export function joinPage(shown: Joined, before: string, page: ChatMessage[], earlier: number): Joined {
+/** Put a page of older rows in front of the row `before`. Row ids repeat between conversations, so `thread` must match. */
+export function joinPage(shown: Joined, thread: string | null, before: string, page: ChatMessage[], earlier: number): Joined {
+  if ((shown.source?.thread ?? null) !== thread) return shown
   const at = shown.rows.findIndex(row => row.id === before)
   if (at < 0) return shown
   const rest = shown.rows.slice(at), later = new Set(rest.map(row => row.id)), added = page.filter(row => !later.has(row.id))
@@ -54,6 +55,13 @@ export function joinPage(shown: Joined, before: string, page: ChatMessage[], ear
   // A page that fills a gap also repeats a few rows from before it.
   const from = head.length ? Math.max(0, added.findIndex(row => row.id === shown.rows[met]?.id)) : 0
   return { ...shown, rows: [...head, ...added.slice(from), ...rest], earlier: head.length ? shown.earlier : earlier, gap: shown.gap?.before === before ? null : shown.gap }
+}
+
+/** Whether `next` has more rows than `shown` above the row `id`. A fold (watchCycles.ts) is named after its first row. */
+export function addedAbove(shown: Joined, next: Joined, shownId: string) {
+  const id = shownId.replace(/^watch:/, '')
+  const above = (joined: Joined) => joined.rows.findIndex(row => row.id === id)
+  return above(shown) >= 0 && above(next) > above(shown)
 }
 
 // The rows of chats that were left while the reader was up in them, so coming back lands on the same row.

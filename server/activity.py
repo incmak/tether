@@ -52,7 +52,7 @@ def insert_by_time(messages, items):
     result = list(messages)
     stamps = [stamp(message.get('time')) for message in result]
     for item in items:
-        when = stamp(item['time'])
+        when = stamp(item.get('time'))
         later = next((index for index, seen in enumerate(stamps) if seen > when), len(result))
         result.insert(later, item)
         stamps.insert(later, when)

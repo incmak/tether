@@ -2454,6 +2454,49 @@ class CacheCapTests(unittest.TestCase):
         self.assertIsNone(self.older(config, data.get('thread'), first, until='gone'))
         self.assertEqual(self.older(config, data.get('thread'), ids[0])['messages'], [])
 
+    def codex(self, count):
+        import json
+        path = self.folder / 'codex.jsonl'
+        path.write_text('\n'.join(json.dumps({'timestamp': '2026-01-01T%02d:%02d:%02dZ' % (i // 3600, i // 60 % 60, i % 60), 'type': 'response_item', 'payload': {
+            'type': 'message', 'role': 'assistant' if i % 2 else 'user',
+            'content': [{'type': 'output_text' if i % 2 else 'input_text', 'text': 'message %d' % i}]}}) for i in range(count)) + '\n')
+        return {'agent': 'codex', 'transcript': str(path), 'thread': 'none', 'id': 'x', 'writable': True}
+
+    def test_an_older_page_never_reads_the_terminal(self):
+        def refuse(*_args, **_options):
+            raise AssertionError('read the terminal')
+        for config in (self.mixed(900), self.codex(900)):
+            for extra in ({'process_start': 1}, {'process_start': 1, 'agent_channel': 'acp'}):
+                entry = dict(config, **extra)
+                with self.subTest(agent=entry['agent'], extra=extra), patch.object(server.terminal_replies, 'capture_banner'), \
+                     patch.object(server, 'capture', return_value=''), patch.object(server, 'capture_screen', return_value=''):
+                    first = server.split_archived(server.marked_snapshot(entry))[1][0]['id']
+                with patch.object(server.terminal_replies, 'capture_banner', refuse), patch.object(server, 'capture', refuse), \
+                     patch.object(server, 'capture_screen', refuse), patch.object(server, 'codex_metrics', refuse):
+                    page = self.older(entry, 'none', first)
+                self.assertEqual(len(page['messages']), 60)
+                self.assertGreater(page['earlier'], 0)
+
+    def test_a_sleeping_chat_has_older_pages(self):
+        for config in (self.mixed(900), self.codex(900)):
+            with self.subTest(agent=config['agent']), patch.object(server.sleep_state, 'read_entry', return_value=config), \
+                 patch.object(server.sleep_state, 'public', return_value={}), patch.object(server, 'capture', side_effect=AssertionError):
+                entry = {'id': 'x', 'agent': config['agent'], 'sleeping': {'thread': 'none'}, 'thread': 'none'}
+                first = server.split_archived(server.marked_snapshot(entry))[1][0]['id']
+                self.assertEqual(len(self.older(entry, 'none', first)['messages']), 60)
+
+    def test_an_archived_row_without_a_time_does_not_stop_older_pages(self):
+        config = self.mixed(900)
+        note = {'id': 'continuation:1:0', 'role': 'user', 'text': 'from the chat before'}  # save_link keeps a missing time missing
+        with patch.object(server.continuations, 'decorate', lambda _entry, data: dict(data, messages=[note, *data['messages']])):
+            data = server.marked_snapshot(config)
+            rows, earlier = server.split_archived(data)[1], 1
+            while earlier:
+                page = self.older(config, 'none', rows[0]['id'])
+                rows, earlier = page['messages'] + rows, page['earlier']
+        self.assertEqual([row['id'] for row in rows][0], note['id'])
+        self.assertEqual(len({row['id'] for row in rows}), len(rows))
+
     def test_a_shell_result_from_before_the_kept_rows_takes_its_place_by_time(self):
         config = self.mixed(900)
         note = {'id': 'shell:1', 'role': 'assistant', 'kind': 'notice', 'text': 'ran', 'time': '2026-01-01T00:03:20.5Z'}
