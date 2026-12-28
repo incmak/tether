@@ -3,6 +3,7 @@
 A chat history only ever grows at the end, so each file is parsed once; later calls read just the bytes
 appended since, instead of re-parsing hundreds of megabytes on every update.
 """
+import copy
 import json
 import os
 import stat
@@ -135,12 +136,28 @@ def advance(path, cached, fresh, consume, trim, *, info=None, with_offset=False,
     return cached
 
 
+_PLAIN = frozenset((str, int, float, bool, type(None), bytes))
+
+
+def _copied(value):
+    """A copy of nested containers. Text and numbers are shared: they cannot change."""
+    kind = type(value)
+    if kind in _PLAIN:
+        return value
+    if kind is dict:
+        return {key: item if type(item) in _PLAIN else _copied(item) for key, item in value.items()}
+    if kind is list or kind is tuple:
+        return kind([item if type(item) in _PLAIN else _copied(item) for item in value])
+    return copy.deepcopy(value)
+
+
 def read(path, fresh, consume, trim=None, *, namespace=None, with_offset=False):
     """Bring the cached state for `path` up to date and return it.
 
     `fresh()` builds an empty state; `consume(state, index, record)` folds one decoded record in, where `index`
-    is the record's zero-based line number; `trim(state)` bounds its size after each read. The returned state is
-    shared: callers must copy before changing it. Use a namespace to keep a second parser's state for the same file.
+    is the record's zero-based line number; `trim(state)` bounds its size after each read. The returned state is a copy
+    that no later read changes, but other callers get the same one: copy before changing it. Use a namespace to keep a second
+    parser's state for the same file.
     With `with_offset=True`, consume also gets the byte offset of the line.
     """
     global _last_thrash_warning
@@ -149,7 +166,9 @@ def read(path, fresh, consume, trim=None, *, namespace=None, with_offset=False):
     trim = keep_tail if trim is None else trim  # looked up now, so it can be replaced; pass False to disable
     warn = None
     with _lock_for(path):
-        cached = advance(path, _states.get(key), fresh, consume, trim, with_offset=with_offset)
+        with _registry_lock:
+            cached = _states.get(key)
+        cached = advance(path, cached, fresh, consume, trim, with_offset=with_offset)
         if cached is None:
             return fresh()
         with _registry_lock:
@@ -164,7 +183,12 @@ def read(path, fresh, consume, trim=None, *, namespace=None, with_offset=False):
                     _last_thrash_warning = now  # reserve the one warning of this interval; write it after the locks
                     warn = (f'Warning: transcript cache evicted a recently used entry at its ceiling of {MAX_FILES}. '
                             'Set TETHER_HISTORY_CACHE_ENTRIES to raise the ceiling.')
-        state = cached['state']
+        # Another thread can fold new records into cached['state'] while this caller still reads (B1735).
+        # A 2,500-message chat copies in under 10 ms, and only after the file grew.
+        view = cached.get('view')
+        if view is None or view[0] != cached['offset']:
+            view = cached['view'] = cached['offset'], _copied(cached['state'])
+        state = view[1]
     if warn:
         try:  # a slow or closed log must not block other reads or fail this one
             print(warn, file=sys.stderr)

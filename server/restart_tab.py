@@ -7,7 +7,6 @@ import re
 import secrets
 import shlex
 import subprocess
-import sys
 from threading import Lock
 import time
 from time import monotonic, monotonic_ns
@@ -184,7 +183,8 @@ def _start_direct(run, pane, agent, folder, shell, thread, command, sleep, *, no
         run([paths.TMUX, 'set-option', '-p', *(['-t', pane, name, value] if value else ['-u', '-t', pane, name])],
             check=False, capture_output=True, timeout=5)
     agy_acp.record_project_revision(pane, run=run)
-    python_names = ('python3', f'python{sys.version_info.major}.{sys.version_info.minor}')
+    # The host runs on the agents' Python, which can differ from the server's.
+    python_names = ('python3', os.path.basename(paths.AGENT_PYTHON), os.path.basename(os.path.realpath(paths.AGENT_PYTHON)))
     ready_sess = []
 
     def host_ready():

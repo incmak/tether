@@ -23,9 +23,7 @@ def mark_worked(messages, duration, turn_start, *, turn_error=False):
         if kind in ('notice', 'terminal', 'advisor'):
             continue
         if message['role'] == 'assistant' and not kind:
-            messages[at] = dict(message, worked_ms=duration)
-            if turn_error:
-                messages[at]['turn_error'] = True
+            messages[at] = dict(message, worked_ms=duration, **({'turn_error': True} if turn_error else {}))
         break
 
 

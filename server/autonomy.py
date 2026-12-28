@@ -167,7 +167,7 @@ def read_project(pid, *, strict=False):
 
 
 def _write(path, text):
-    codex_level._WRITES[str(path)] = codex_level._WRITES.get(str(path), 0) + 1  # for codex_level.revision (Undo)
+    codex_level.count_write(path)  # for codex_level.revision (Undo)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = path.with_name(f'.{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
     try:

@@ -68,7 +68,7 @@ def _is_custom_run(run):
 
 _PANE = re.compile(r'%\d+')
 _INSTANCE = re.compile(r'[0-9a-f]{32}')
-_PYTHON = re.compile(r'python3(\.\d+)?')
+_PYTHON = re.compile(r'python3(\.\d+t?)?')
 _MODEL_EFFORT_SUFFIX = re.compile(r'^(.+)-(low|medium|high|xhigh)$')
 _USER_INPUT_TOOLS = frozenset({'ask_question', 'ask_user_question', 'askuserquestion', 'request_user_input'})
 _APPROVAL_TOKEN = re.compile(r'^acp:([0-9a-f]{32}):([0-9a-f]{32})$')

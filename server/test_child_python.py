@@ -8,7 +8,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import agy_acp
 import agy_acp_host
+import sleep_state
 
 SERVER = Path(__file__).resolve().parent
 SHOW = ('import child_python, json, os, sys, sleep_state, paths, friday_ask_read; '
@@ -58,6 +60,13 @@ class ChildPythonTest(unittest.TestCase):
             self.assertTrue(agy_acp_host.PYTHON.fullmatch(name), name)
         for name in ('python3t', 'python3.14td', 'python3.14-config', 'bash'):
             self.assertFalse(agy_acp_host.PYTHON.fullmatch(name), name)
+
+    def test_every_process_check_accepts_a_free_threaded_python(self):
+        for pattern in (agy_acp._PYTHON, sleep_state._PYTHON_NAME):
+            for name in ('python3', 'python3.12', 'python3.14', 'python3.14t'):
+                self.assertTrue(pattern.fullmatch(name), (pattern, name))
+            for name in ('python3t', 'python3.14td', 'bash'):
+                self.assertFalse(pattern.fullmatch(name), (pattern, name))
 
 
 if __name__ == '__main__':

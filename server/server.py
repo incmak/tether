@@ -1,5 +1,6 @@
 """Mobile transcript and message bridge to one existing Codex CLI thread."""
 import child_python  # noqa: F401  First: the imports below keep the Python that child commands name.
+import json_guard  # noqa: F401  Before any thread encodes JSON.
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -1881,15 +1882,17 @@ _BROKEN_OUTCOMES_CACHE = {'sig': None, 'items': []}
 
 def _broken_outcomes():
     """Cached broken standing outcomes, re-read only when outcomes.json changes."""
+    global _BROKEN_OUTCOMES_CACHE
     store = outcomes.Store()
     try:
         info = store.path.stat()
         sig = (info.st_ino, info.st_size, info.st_mtime_ns)
     except OSError:
-        _BROKEN_OUTCOMES_CACHE.update(sig=None, items=[])
+        _BROKEN_OUTCOMES_CACHE = {'sig': None, 'items': []}
         return []
-    if _BROKEN_OUTCOMES_CACHE['sig'] == sig:
-        return list(_BROKEN_OUTCOMES_CACHE['items'])
+    cached = _BROKEN_OUTCOMES_CACHE
+    if cached['sig'] == sig:
+        return list(cached['items'])
     try:
         items = [
             {
@@ -1907,7 +1910,7 @@ def _broken_outcomes():
         ]
     except Exception:  # an unreadable outcomes store must not hide the session list or poison cache
         return []
-    _BROKEN_OUTCOMES_CACHE.update(sig=sig, items=items)
+    _BROKEN_OUTCOMES_CACHE = {'sig': sig, 'items': items}
     return list(items)
 
 
@@ -2705,6 +2708,7 @@ def home_path(path):
 
 RATES_FILE = paths.CACHE / 'codex_rates.json'
 LAST_RATES = [None]
+_RATES_LOCK = threading.Lock()
 
 
 def account_rates(rates):
@@ -2887,13 +2891,16 @@ def codex_metrics(config, reported_usage, model='', effort='', credits=None, *, 
         windows, reported, inherited = newest['windows'], newest.get('reported_at'), True
     elif windows:
         saved = json.dumps({'windows': windows, 'reported_at': reported})
-        if (str(RATES_FILE), saved) != LAST_RATES[0] or not RATES_FILE.exists():  # rewrite if the file moved or was deleted
-            try:
-                RATES_FILE.parent.mkdir(parents=True, exist_ok=True)
-                RATES_FILE.write_text(saved)
-                LAST_RATES[0] = (str(RATES_FILE), saved)
-            except OSError:
-                pass
+        with _RATES_LOCK:
+            if (str(RATES_FILE), saved) != LAST_RATES[0] or not RATES_FILE.exists():  # rewrite if the file moved or was deleted
+                temporary = RATES_FILE.with_name(f'.{RATES_FILE.name}.{os.getpid()}.tmp')
+                try:
+                    RATES_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    temporary.write_text(saved)
+                    os.replace(temporary, RATES_FILE)  # a reader never sees half a file
+                    LAST_RATES[0] = (str(RATES_FILE), saved)
+                except OSError:
+                    temporary.unlink(missing_ok=True)
     elif newest:
         windows, reported, inherited = newest['windows'], newest.get('reported_at'), True
     else:

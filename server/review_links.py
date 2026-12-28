@@ -150,6 +150,7 @@ _last_sent = {}
 _last_quiet_probe = {}  # cap key -> (notice time, transcript version) that _step_quiet_lost already checked
 _last_turn_probe = {}  # link id -> (turn_at, transcript version) that _missed_turn already checked
 _last_defer_probe = {}
+_probe_lock = threading.Lock()  # for both maps above; taken inside _lock, never around it
 _feedback_in_flight = {}
 # Fields that a saved resend intent can restore on the link.
 REQUEST_FIELDS = ('request_id', 'request_unchanged', 'request_scope', 'review_commit', 'review_clean',
@@ -643,13 +644,14 @@ def _write(rows, *, adopt=()):
             json.dump(retained, stream)
         _backup_legacy_store()
         os.replace(temporary, FILE)
-        if _last_turn_probe:
-            for key in _last_turn_probe.keys() - {_link_id(row) for row in retained if _is_link(row)}:
-                _last_turn_probe.pop(key, None)
-        if _last_defer_probe:
-            waiting = {_link_id(row) for row in retained if _is_link(row) and row.get('deferred')}
-            for key in _last_defer_probe.keys() - waiting:
-                _last_defer_probe.pop(key, None)
+        with _probe_lock:
+            if _last_turn_probe:
+                for key in _last_turn_probe.keys() - {_link_id(row) for row in retained if _is_link(row)}:
+                    _last_turn_probe.pop(key, None)
+            if _last_defer_probe:
+                waiting = {_link_id(row) for row in retained if _is_link(row) and row.get('deferred')}
+                for key in _last_defer_probe.keys() - waiting:
+                    _last_defer_probe.pop(key, None)
     finally:
         if temporary and os.path.exists(temporary):
             os.unlink(temporary)
@@ -1461,8 +1463,9 @@ def _set_hold(worker, reviewer, holding):
         if changed:
             _write(rows)
             if not holding:
-                for link in changed:
-                    _last_defer_probe.pop(_link_id(link), None)
+                with _probe_lock:
+                    for link in changed:
+                        _last_defer_probe.pop(_link_id(link), None)
             action, verb = ('hold', 'Held') if holding else ('resume', 'Resumed')
             audit.record(f'review.{action}', f"{verb} review for {changed[0]['name']}", worker=worker,
                          **({'reviewer': reviewer} if reviewer else {}))
@@ -2647,9 +2650,10 @@ def _probe_deferred(link, worker, scope, commit, folder):
     The scope is ScopeUnconfirmed when a gate row shows a commit attempt that Git cannot confirm."""
     key = _link_id(link)
     now = time.monotonic()
-    if now - _last_defer_probe.get(key, float('-inf')) < DEFER_PROBE_GAP:
-        return None, None
-    _last_defer_probe[key] = now
+    with _probe_lock:
+        if now - _last_defer_probe.get(key, float('-inf')) < DEFER_PROBE_GAP:
+            return None, None
+        _last_defer_probe[key] = now
     deferred = link['deferred']
     if deferred['wait'] == 'commit':
         current, current_git_dir = _location(_call(folder, worker))
@@ -3045,7 +3049,8 @@ def _missed_turn(link, cap, worker, turn_source, turn_reads, key):
             turn_reads[key] = read if isinstance(read, tuple) else (read, None, None)
         source, _, finished, *prior = turn_reads[key]
         if not _is_time(finished) or known is not None and finished <= known:
-            _last_turn_probe[_link_id(link)] = probe
+            with _probe_lock:
+                _last_turn_probe[_link_id(link)] = probe
             finished = None
     link.pop('turn_polled', None)
     if polled:

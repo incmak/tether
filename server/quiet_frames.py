@@ -62,8 +62,9 @@ class QuietFrames:
         except (OSError, ValueError, AttributeError, TypeError, subprocess.SubprocessError):
             self._panes = {}
         self._listed = listed
-        for pane in self._frames.keys() - self._panes.keys():
-            self._frames.pop(pane, None)
+        for pane in list(self._frames):
+            if pane not in self._panes:
+                self._frames.pop(pane, None)
 
 
 FRAMES = QuietFrames()

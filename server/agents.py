@@ -144,15 +144,16 @@ _title_config = {}
 
 def codex_title_items():
     """The items of Codex's terminal title (tui.terminal_title in config.toml), or None for the default."""
+    global _title_config
     path = paths.CODEX / 'config.toml'
     try:
-        stamp = path.stat().st_mtime_ns
-        if _title_config.get('stamp') != stamp:
+        stamp, cached = path.stat().st_mtime_ns, _title_config
+        if cached.get('stamp') != stamp:
             import tomllib
             tui = tomllib.loads(path.read_text()).get('tui')
             items = tui.get('terminal_title') if isinstance(tui, dict) else None
-            _title_config.update(stamp=stamp, items=items if isinstance(items, list) else None)
-        return _title_config['items']
+            cached = _title_config = {'stamp': stamp, 'items': items if isinstance(items, list) else None}
+        return cached['items']
     except (OSError, ValueError):
         return None
 
@@ -1145,13 +1146,15 @@ def iso_ms(text):
 def codex_names():
     """Codex thread names (/rename, or the name Codex gives a thread), from ~/.codex/session_index.jsonl. The last line for a thread wins.
     Re-read only when the file changes."""
+    global _codex_names
     index = paths.CODEX / 'session_index.jsonl'
     try:
         info = index.stat()
     except OSError:
         return {}
     key = (info.st_mtime_ns, info.st_size)
-    if _codex_names['key'] != key:
+    cached = _codex_names
+    if cached['key'] != key:
         names = {}
         try:
             with index.open(encoding='utf-8', errors='replace') as lines:
@@ -1164,8 +1167,8 @@ def codex_names():
                         names[record['id']] = (' '.join(record['thread_name'].split()), iso_ms(record.get('updated_at')))
         except OSError:
             return {}
-        _codex_names.update(key=key, names=names)
-    return _codex_names['names']
+        cached = _codex_names = {'key': key, 'names': names}
+    return cached['names']
 
 
 def usage(context=None, rates=None, reported=None, *, period_only=False):

@@ -466,9 +466,9 @@ For advanced service settings, add `Environment=NAME=value` to a systemd user ov
 With about 100 open tabs or more, Python's interpreter lock becomes the limit: background checks and page requests wait for each other.
 A free-threaded Python 3.14 build runs them at the same time. The code and the data files stay the same.
 
-1. Install a free-threaded CPython 3.14 in its own folder. Name the program `python3.14`, not `python3.14t`: Antigravity tabs started before this version accept only that name.
+1. Install a free-threaded CPython 3.14 in its own folder. Name the program `python3.14`, not `python3.14t`: Antigravity tabs started before this version accept only that name. Use a real file or a hard link, not a symbolic link to `python3.14t`.
 2. If you use push, install its packages for that build. A compiled package without free-threading support turns the lock on again.
-3. Keep your system Python as `TETHER_CHILD_PYTHON`, so hooks and saved commands do not change.
+3. Keep your system Python as `TETHER_CHILD_PYTHON`, so hooks and saved commands do not change. Give the path that they already use: a different path changes every saved command.
 4. Add a systemd user override for `tether.service`, then run `systemctl --user daemon-reload` and restart the service:
 
 ```ini

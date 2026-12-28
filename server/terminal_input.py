@@ -1670,6 +1670,7 @@ def plan_menu(pending):
 ATTENTION_DELAY = 3
 ATTENTION_GRACE = 10
 _attention_seen = {}
+_attention_lock = threading.Lock()
 NUMBERED_ITEM = detection_rules.pattern('common', 'NUMBERED_ITEM')
 CURSOR_ITEM = detection_rules.pattern('common', 'CURSOR_ITEM')
 # Chat output that an open menu never has below its cursor row: an agent line (● Checking…), the working spinner, a tool result.
@@ -2667,8 +2668,9 @@ def _codex_package_version(entry):
     """The version in the package.json of the running Codex binary (npm ships it as @openai/codex, with a platform
     suffix such as 0.172.0-linux-x64). None when the binary on disk was replaced since the process started."""
     key = (entry.get('owner_pid'), entry.get('process_start'))
-    if key in _package_versions:
-        return _package_versions[key]
+    version = _package_versions.get(key, '')  # one lookup: another thread can clear the cache
+    if version != '':
+        return version
     version = None
     try:
         exe = os.readlink(os.path.join(procinfo.ROOT, str(entry['owner_pid']), 'exe'))
@@ -3644,6 +3646,7 @@ def login_capture(entry, screen, run=subprocess.run, *, parse_screen=None):
 
 
 _login_progress = {}
+_login_progress_lock = threading.Lock()
 
 
 def _screen_login_link(screen, agent):
@@ -3657,28 +3660,29 @@ def login_progress(entry, screen, now=None, *, parse_screen=None):
     if not link and key not in _login_progress:
         return None
     now = time.monotonic() if now is None else now
-    for old_key, value in list(_login_progress.items()):
-        if value['expires'] <= now:
-            _login_progress.pop(old_key, None)
     fingerprint = hashlib.sha256(link['url'].encode()).hexdigest() if link else None
-    state = _login_progress.get(key)
-    if link and (not state or state['fingerprint'] != fingerprint):
-        if len(_login_progress) >= 64:
-            _login_progress.pop(next(iter(_login_progress)))
-        state = {'fingerprint': fingerprint, 'phase': 'waiting', 'message': '', 'expires': now + login_flow.LIMIT}
-        _login_progress[key] = state
-    if not state:
-        return None
     # Only inspect the live end of the screen, not old chat messages above a login.
     tail = '\n'.join(screen.rstrip().splitlines()[-15:])
     phase = 'done' if re.search(r'(?im)^\s*(?:[✓✔]\s*)?(?:Login successful|Successfully logged in|Logged in successfully|Authentication successful|Signed in successfully)\b', tail) else 'failed' if login_flow.CODE_ERROR.search(tail) else None
-    if phase:
-        if state['phase'] != phase:
-            state['expires'] = now + 30
-        state.update(phase=phase, message='Signed in.' if phase == 'done' else 'Sign-in failed. Try again.')
-    elif not link and state['phase'] == 'waiting':
-        state.update(phase='unknown', message='Sign-in screen closed. Check the account in Plan usage.')
-    return {key: state[key] for key in ('phase', 'message')} if state['phase'] != 'waiting' else None
+    with _login_progress_lock:
+        for old_key, value in list(_login_progress.items()):
+            if value['expires'] <= now:
+                _login_progress.pop(old_key, None)
+        state = _login_progress.get(key)
+        if link and (not state or state['fingerprint'] != fingerprint):
+            if len(_login_progress) >= 64:
+                _login_progress.pop(next(iter(_login_progress)))
+            state = {'fingerprint': fingerprint, 'phase': 'waiting', 'message': '', 'expires': now + login_flow.LIMIT}
+            _login_progress[key] = state
+        if not state:
+            return None
+        if phase:
+            if state['phase'] != phase:
+                state['expires'] = now + 30
+            state.update(phase=phase, message='Signed in.' if phase == 'done' else 'Sign-in failed. Try again.')
+        elif not link and state['phase'] == 'waiting':
+            state.update(phase='unknown', message='Sign-in screen closed. Check the account in Plan usage.')
+        return {key: state[key] for key in ('phase', 'message')} if state['phase'] != 'waiting' else None
 
 
 def hint_rows(lines, agent):
@@ -3774,11 +3778,12 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
           and not (entry['agent'] == 'codex' and codex_shell_rows(lines))):
         reason = 'no-input-box'
     key = entry['id']
-    seen = _attention_seen.get(key)
     if not reason:
         # A redraw can drop the panel for one capture. Keep a shown panel's record a little while so it returns at once.
-        if not read_only and seen and not (seen['shown'] and now - seen['last'] < ATTENTION_GRACE):
-            _attention_seen.pop(key, None)
+        with _attention_lock:
+            seen = _attention_seen.get(key)
+            if not read_only and seen and not (seen['shown'] and now - seen['last'] < ATTENTION_GRACE):
+                _attention_seen.pop(key, None)
         return None
     # The cursor moves while the user answers; it must not restart the delay.
     text = '\n'.join(tail).strip('\n')
@@ -3793,18 +3798,20 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
     # Another dialog is another card; a panel or menu that redraws keeps its record.
     found = {'id': fingerprint, 'text': text, 'reason': reason}
     if not read_only:
-        if (not seen or seen['reason'] != reason or seen['fingerprint'] != fingerprint
-                and (not seen['shown'] or reason in ('dialog', 'command-center'))):
-            seen = _attention_seen[key] = {'fingerprint': fingerprint, 'first': now, 'last': now, 'reason': reason,
-                                           'shown': False, 'id': fingerprint}
-            if not immediate:
+        with _attention_lock:  # The tab list and open pages read the same pane at the same time.
+            seen = _attention_seen.get(key)
+            if (not seen or seen['reason'] != reason or seen['fingerprint'] != fingerprint
+                    and (not seen['shown'] or reason in ('dialog', 'command-center'))):
+                seen = _attention_seen[key] = {'fingerprint': fingerprint, 'first': now, 'last': now, 'reason': reason,
+                                               'shown': False, 'id': fingerprint}
+                if not immediate:
+                    return None
+            if not immediate and not seen['shown'] and now - seen['first'] < ATTENTION_DELAY:
                 return None
-        if not immediate and not seen['shown'] and now - seen['first'] < ATTENTION_DELAY:
-            return None
-        # Once shown, a panel that redraws (a /usage panel fills in, a clock ticks) stays up and keeps its id.
-        # A menu takes the new id, because a new question needs a fresh card.
-        seen.update(fingerprint=fingerprint, last=now, shown=True, id=fingerprint if reason in ('menu', 'picker') else seen['id'])
-        found['id'] = seen['id']
+            # Once shown, a panel that redraws (a /usage panel fills in, a clock ticks) stays up and keeps its id.
+            # A menu takes the new id, because a new question needs a fresh card.
+            seen.update(fingerprint=fingerprint, last=now, shown=True, id=fingerprint if reason in ('menu', 'picker') else seen['id'])
+            found['id'] = seen['id']
     if reason == 'menu':
         found['menu_verified'] = revision or False
         if revision:
