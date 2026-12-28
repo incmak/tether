@@ -38,7 +38,8 @@ UI wrapper only: no changes to Claude Code, Codex, or the backend's behavior.
 ```
 - `kind:"actions"` = tool calls. Render as a compact collapsed row ("Used 6 tools ▸", expands to the lines of `text`). Not a bubble.
 - `kind:"terminal"` (shell panes) = one terminal snapshot. Render as a monospace block, horizontally scrollable, scrolled to bottom.
-- `earlier` > 0 → "Load earlier" button at the top: refetch with a bigger `limit` (+40).
+- `earlier` > 0 → placeholder rows above the first message. The UI keeps `limit=40` and reads older rows a page at a time from
+  `older?session=&thread=&before=ID` (`&until=ID` reads back to one row) before the reader reaches them. `409`: start from the live rows.
 - For `agent:"shell"` call with `&mode=shell` added.
 - Live updates: poll this every 1.5 s for the open chat while the tab is visible (simple and reliable; SSE at `/mobile/api/stream` exists but skip it for v1).
 

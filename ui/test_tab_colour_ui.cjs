@@ -509,6 +509,10 @@ async function main() {
             context.fillRect(0, 0, 1, 1)
             return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3)
           }, name)
+          if (!matchesRgb(fill, tone, 6)) {
+            console.log(`${label}: over the ${name} swatch: ${JSON.stringify(await page.evaluate(([x, y]) => document.elementsFromPoint(x, y).map(node => `${node.tagName}.${node.className} ${getComputedStyle(node).backgroundColor}${node.matches(':hover') ? ' hover' : ''}`), [box.x + 6, box.y + box.height / 2]))}`)
+            if (process.env.SHOTS) await page.screenshot({ path: path.join(process.env.SHOTS, `swatch-${name}-${theme}.png`) })
+          }
           assert.ok(matchesRgb(fill, tone, 6), `${label}: the ${name} swatch paints rgb(${fill}), not its color rgb(${tone})`)
           fills.push(fill.join(','))
         }

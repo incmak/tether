@@ -12,6 +12,9 @@ _store = None
 GUARDED_DIRS = ('.local/bin',)
 GUARDED_FILES = ('.bashrc', '.bash_profile', '.profile', '.zshrc', '.zprofile', '.zshenv', '.gitconfig')
 READ_LIMIT = 1 << 20
+# What claude_acp.env() adds for a direct Claude tab. A suite run from one inherits it, and TETHER_CLAUDE_DIRECT
+# turns the ask_bridge hook off, so those tests failed there and passed in a terminal tab (B1936).
+DIRECT_TAB_ENV = ('TETHER_CLAUDE_DIRECT', 'CLAUDE_AGENT_ACP_PROTOCOL', 'CLAUDE_CODE_EXECUTABLE')
 
 
 def account_home():
@@ -178,6 +181,8 @@ def isolate():
     # tmux ran window_size.py uninstall on the real one and wiped every tab's size (B1752). tmux reads TMUX first.
     os.environ.pop('TMUX', None)
     os.environ.pop('TMUX_PANE', None)  # audit.record would ask the mocked tmux about the user's own tab (B1877).
+    for key in DIRECT_TAB_ENV:
+        os.environ.pop(key, None)
     (root / 'tmux').mkdir(mode=0o700)
     os.environ['TMUX_TMPDIR'] = str(root / 'tmux')
     # The XDG folders follow HOME. A child given another HOME (a live probe with the real one) must not keep

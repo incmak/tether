@@ -655,13 +655,13 @@ class NextSendTest(unittest.TestCase):
                 self.go.touch()  # Codex draws the box after Enter, and the copy reads it.
                 self.until(lambda: 'hearts' in self.tmux.tmux('capture-pane', '-p', '-t', pane).stdout)
                 time.sleep(.2)
-                if self.version == '3.4' and self.sends[version]['raw_box'] == 'refused':
-                    # The leftover character reads as a draft, or as a box with a hole.
-                    try:
-                        refused = terminal_input.draft_present(self.box(pane, version, self.tmux.run))
-                    except RuntimeError:
-                        refused = True
-                    self.assertTrue(refused)
+                # Raw tmux can show the leftover character as a draft, or as a box with a hole. 3.4 and 3.6 do.
+                try:
+                    refused = terminal_input.draft_present(self.box(pane, version, self.tmux.run))
+                except RuntimeError:
+                    refused = True
+                if self.version == '3.4':
+                    self.assertEqual(refused, self.sends[version]['raw_box'] == 'refused')
                 kept = codex_cells.take(pane, self.tmux.run)
                 self.assertIs(kept, cells)
                 self.assertNotIn(pane, codex_cells._KEPT)
@@ -670,7 +670,8 @@ class NextSendTest(unittest.TestCase):
                 self.assertFalse(terminal_input.draft_present(draft), list(draft))
                 codex_cells.keep(kept, False)  # The copy stays while tmux still shows a leftover.
                 self.assertEqual(codex_cells._KEPT.get(pane) is kept, kept.changed)
-                self.assertEqual(kept.changed, self.version == '3.4')  # In 0.180.0 the leftover is in other rows.
+                # On 3.4 the 0.180.0 leftover is in other rows, so the box alone does not show it.
+                self.assertEqual(kept.changed, refused or self.version == '3.4')
 
     def test_a_copy_without_a_leftover_ends_after_the_send(self):
         pane = self.tmux.tmux('new-session', '-d', '-x', '40', '-y', '6', '-P', '-F', '#{pane_id}',
