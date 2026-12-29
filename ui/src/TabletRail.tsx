@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { BellRing, ClipboardList, Factory, PanelLeft, Settings, SquareKanban, X } from 'lucide-react'
+import { BellRing, ClipboardList, Compass, Factory, PanelLeft, Settings, SquareKanban, X } from 'lucide-react'
 import type { Api, Pane } from './api'
 import { useModal } from './hooks'
 import { useBacklogNews } from './backlogNews'
@@ -23,6 +23,7 @@ interface Props {
   onBacklog: () => void
   reminders: { due: number; onOpen: () => void }
   work?: WorkLinks
+  captain?: { waiting: number; running: number; onOpen: () => void }
   onFactory?: () => void
   usageOpen: boolean
   usageHidden: readonly string[]
@@ -53,7 +54,7 @@ function RunningSheet({ running, selected, onOpen, onClose }: { running: ReturnT
 
 const NO_USAGE = { claude: null, codex: null, gemini: null }
 
-export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp, sessions, selected, onOpenPane, onBacklog, reminders, work, onFactory, usageOpen, usageHidden, onOpenUsage, onCloseUsage, onSettings }: Props) {
+export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp, sessions, selected, onOpenPane, onBacklog, reminders, work, captain, onFactory, usageOpen, usageHidden, onOpenUsage, onCloseUsage, onSettings }: Props) {
   const { open, fresh } = useBacklogNews(api)
   const usage = usePlanUsage(api)
   const [showRunning, setShowRunning] = useState(false)
@@ -89,6 +90,7 @@ export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp,
         figure={<BellRing size={20} />} count={reminders.due} onClick={reminders.onOpen} />
       {work && <RailItem label="Board" nameLabel={['Work board', work.asking && `${work.asking} need you`, work.open && `${work.open} open`].filter(Boolean).join(', ')}
         figure={<SquareKanban size={20} />} count={work.asking} onClick={work.onOpen} />}
+      {captain && <RailItem label="Captain" nameLabel={captain.waiting ? `Captain, ${captain.waiting} need you` : 'Captain'} figure={<Compass size={20} />} count={captain.waiting} onClick={captain.onOpen} />}
       {onFactory && <RailItem label="Factory" nameLabel="Factory view" figure={<Factory size={20} />} onClick={onFactory} />}
       <span className="tablet-rail-spacer" aria-hidden="true" />
       {hasAgents && <RailItem label="Running" nameLabel={`Running now: ${runningSummary(running)}`}

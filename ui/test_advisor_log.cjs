@@ -106,6 +106,7 @@ async function main() {
           const found = entries[url.searchParams.get('id')]
           return route.fulfill(found ? { json: found } : { status: 404, json: { error: 'That advisor entry is gone. The log keeps the last 200 asks.' } })
         }
+        if (endpoint === 'captain') return route.fulfill({ json: { on: false } })
         if (!(endpoint in fixture)) unexpected.add(endpoint)
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         return route.fulfill({ json: fixture[endpoint] || {} })

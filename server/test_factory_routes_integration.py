@@ -41,12 +41,14 @@ NEW_POST_ROUTES = (
     '/mobile/api/command/route',
     '/mobile/api/command/record',
     '/mobile/api/factory/goals',
+    '/mobile/api/captain',
 )
 NEW_GET_ROUTES = (
     '/mobile/api/approval-rules',
     '/mobile/api/command/auto',
     '/mobile/api/command/receipt?op=op12345678',
     '/mobile/api/factory/goals',
+    '/mobile/api/captain',
 )
 
 
@@ -119,7 +121,7 @@ class ApprovalActionAndPasskeyTests(unittest.TestCase):
 
 
 class AnswerGateClassificationTests(unittest.TestCase):
-    def test_all_five_new_post_routes_are_mak_only_and_match_post_routes(self):
+    def test_all_new_post_routes_are_mak_only_and_match_post_routes(self):
         discovered = post_routes.server_routes()
         self.assertEqual(sorted(discovered - answer_gate.POST_ROUTES.keys()), [])
         self.assertEqual(sorted(answer_gate.POST_ROUTES.keys() - discovered), [])

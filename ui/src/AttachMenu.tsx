@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import { AtSign, Blocks, Camera, ChevronRight, FolderOpen, ImagePlus, Paperclip, Plus, Slash, Smartphone, X } from 'lucide-react'
+import { AtSign, Blocks, Camera, ChevronRight, Compass, FolderOpen, ImagePlus, Paperclip, Plus, Slash, Smartphone, X } from 'lucide-react'
 import { isAndroidBrowser } from './androidBrowser'
 import { errorText } from './api'
 import { placeAttachLayer } from './attachLayer'
@@ -26,12 +26,14 @@ interface AttachMenuOptions {
   /** Start an "@" or "/" suggestion in the text box. Without it, the menu leaves those rows out. */
   insertTrigger?: (mark: '@' | '/') => void
   onTools?: () => void
+  /** Hands the typed task to Captain. `ready` is false until something is typed. Without it, the menu leaves the row out. */
+  onCaptain?: { ready: boolean; send: () => void }
 }
 
 // The + button and its "Add to message" sheet, shared by the chat composer and New task. A hook, not a component:
 // the composer moves the button between two places in its form, and the open menu must survive that move.
 // Render `button` once and `inputs` (the hidden file inputs) anywhere that stays mounted while the menu is in use.
-export function useAttachMenu({ disabled, attach, setError, insertTrigger, onTools }: AttachMenuOptions) {
+export function useAttachMenu({ disabled, attach, setError, insertTrigger, onTools, onCaptain }: AttachMenuOptions) {
   const [menu, setMenu] = useState<'first' | 'last' | false>(false)
   const menuId = useId()
   const attachButton = useRef<HTMLButtonElement>(null)
@@ -158,6 +160,9 @@ export function useAttachMenu({ disabled, attach, setError, insertTrigger, onToo
         <button role="menuitem" type="button" tabIndex={-1} onClick={() => void attachLatest()}><span className="attach-well"><Smartphone size={18} /></span><span className="attach-label">Latest screenshot</span></button>
         {hasFolder && <button role="menuitem" type="button" tabIndex={-1} onClick={() => void changeFolder()}><span className="attach-well"><FolderOpen size={18} /></span><span className="attach-label">Change screenshot folder</span><ChevronRight className="attach-chevron" size={18} /></button>}
       </div>
+      {onCaptain && <div className="attach-group" role="group" aria-label="Captain">
+        <button role="menuitem" type="button" tabIndex={-1} aria-disabled={!onCaptain.ready} onClick={() => { if (onCaptain.ready) { closeMenu(); onCaptain.send() } }}><span className="attach-well"><Compass size={18} /></span><span className="attach-label">{onCaptain.ready ? 'Send to Captain' : 'Send to Captain: type a task first'}</span></button>
+      </div>}
       {(insertTrigger || onTools) && <div className="attach-group" role="group" aria-label="Context">
         {insertTrigger && <button role="menuitem" type="button" tabIndex={-1} onClick={() => { setMenu(false); insertTrigger('@') }}><span className="attach-well"><AtSign size={18} /></span><span className="attach-label">Mention a file</span></button>}
         {insertTrigger && <button role="menuitem" type="button" tabIndex={-1} onClick={() => { setMenu(false); insertTrigger('/') }}><span className="attach-well"><Slash size={18} /></span><span className="attach-label">Commands & skills</span></button>}

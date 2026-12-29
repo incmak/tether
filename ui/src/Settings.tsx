@@ -15,6 +15,8 @@ import { AutoMergeSettings } from './AutoMerge'
 import { GlobalAutonomy } from './Autonomy'
 import { LevelUndoProvider } from './LevelUndo'
 import { AgentsRoles } from './AgentsRoles'
+import { CaptainSettings } from './CaptainSettings'
+import { ProjectSettings } from './ProjectSettings'
 import { LearningSettings } from './Learning'
 import { CleanUpSettings, OpsSettings } from './Upkeep'
 import { AutonomySetup } from './AutonomySetup'
@@ -43,7 +45,7 @@ import { ASSISTANT } from './assistant'
 
 type Scope = 'All devices' | 'This device' | 'This server'
 interface Setting extends SettingIndex { content: ReactNode }
-function Toggle({ title, note, checked, onChange, disabled = false, scope = 'All devices' }: { title: string; note: string; checked: boolean; onChange: (value: boolean) => void; disabled?: boolean; scope?: Scope }) {
+export function Toggle({ title, note, checked, onChange, disabled = false, scope = 'All devices' }: { title: string; note: string; checked: boolean; onChange: (value: boolean) => void; disabled?: boolean; scope?: Scope }) {
   return <label className="switch-row"><span><strong>{title}</strong><small>{note}</small><span className="preferences-scope">{scope}</span></span><input type="checkbox" role="switch" checked={checked} disabled={disabled} onChange={event => onChange(event.target.checked)} /></label>
 }
 function Field({ children, scope }: { children: ReactNode; scope: Scope }) {
@@ -182,6 +184,8 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
     item('autonomy', 'agents', 'Autonomy level', 'automation autopilot full auto ask questions check-in guided trusted level urgent', <Field scope="This server"><GlobalAutonomy api={api} /></Field>),
     item('autonomy-setup', 'agents', 'Setup', 'setup install hook teams briskbot urgent ping notification approve', <Field scope="This server"><AutonomySetup api={api} /></Field>),
     item('watches', 'agents', 'Watches', 'watch watches monitor events wake script poll ci chat logs background daemon', <Field scope="This server"><Watches api={api} /></Field>),
+    item('projects', 'workspace', 'Projects', 'project projects switcher session separate segregation filter tabs catch up only one', <ProjectSettings api={api} prefs={prefs} update={update} />),
+    item('captain', 'agents', 'Captain', 'captain helpers builder checker workflow project background agents tabs memory jobs', <CaptainSettings api={api} />),
     item('agy-full-auto', 'agents', 'Antigravity full auto', 'antigravity agy neon gemini full auto sandbox permission approve prompt skip', <Toggle title="Antigravity full auto" note="New Antigravity tabs approve their own commands inside agy's sandbox. Turn off to use Auto mode, which asks before risky commands. Without a working sandbox, tabs start in Default mode." checked={prefs.agyFullAuto} onChange={agyFullAuto => update(() => ({ agyFullAuto }))} />),
     item('task-auto-close', 'agents', TASK_AUTO_CLOSE, 'done tasks auto close 24 hours tabs untouched', <TaskAutoClose api={api} />),
     item('agents-roles', 'helpers', 'Agents & roles', 'agents roles models helpers main ai model background jobs suggest groups tab name description brief friday new tabs test tabs implementer lane codex level codex helper delegation fast runs advisor second advisor second opinion claude advisor claude code advisor built-in advisor advisormodel reviewers review reviewer consult decide critical normal light latest model effort claude codex antigravity agy gemini neon hydrogen carbon vertex google foundry sign-in fable opus haiku gpt local credits', <Field scope="This server"><AgentsRoles api={api} update={update} onOpenSpend={() => choose('spend')} onOpenUsage={onOpenUsage} /></Field>),

@@ -377,10 +377,11 @@ const projectValue = (project: string | null) => project === null ? ALL : projec
 const projectOf = (value: string) => value === ALL ? null : value === INBOX ? '' : value.slice(2)
 const STATUS_ICONS: Record<StatusFilter, LucideIcon> = { open: Inbox, doing: Timer, done: CircleCheck, all: Layers }
 
-export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpenPane, layout = 'sheet', initialQuery = '', onHold, onCountChange }: { api: Api; guard?: BacklogGuard; active?: boolean; panes?: Pane[]; onOpenPane?: (pane: Pane) => void; layout?: 'sheet' | 'page'; initialQuery?: string; onHold?: BacklogHold; onCountChange?: (openCount: number) => void }) {
+export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpenPane, layout = 'sheet', initialQuery = '', initialProject, onHold, onCountChange }: { initialProject?: string; api: Api; guard?: BacklogGuard; active?: boolean; panes?: Pane[]; onOpenPane?: (pane: Pane) => void; layout?: 'sheet' | 'page'; initialQuery?: string; onHold?: BacklogHold; onCountChange?: (openCount: number) => void }) {
   const page = layout === 'page'
   const [previousQuery, setPreviousQuery] = useState(initialQuery)
   const [view, setViewState] = useState(() => readView(initialQuery))
+  const [startProject, setStartProject] = useState(initialProject)
   const setView = (patch: Partial<View>) => setViewState(current => {
     const next = { ...current, ...patch }
     if (patch.sort || patch.who) try { localStorage.setItem(VIEW_KEY, JSON.stringify({ sort: next.sort, who: next.who })) } catch { /* private window: the choice lasts until the sheet closes */ }
@@ -712,6 +713,12 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   const reorder = canReorder(view)
   const shownCount = plain ? allOpen.length : filtered.reduce((sum, group) => sum + group.items.length, 0)
   const projects = projectCounts(rows)
+  // The window's project (projectScope.ts) starts the filter when the backlog has a heading with its name.
+  if (startProject && projects.length) {
+    setStartProject(undefined)
+    const match = projects.find(entry => entry.name.toLowerCase() === startProject.toLowerCase())
+    if (match && !initialQuery) setViewState(current => ({ ...current, project: match.name }))
+  }
   const narrowed = projects.length > 1 || hasHeadings
   const statusCount = (status: StatusFilter) => allItems.filter(row => matchesStatus(row, status)).length
   const whoCount = (who: Who) => allItems.filter(row => matchesStatus(row, view.status) && matchesWho(row, who)).length
@@ -1074,8 +1081,9 @@ function SheetResize({ sheet, sizing, resized }: { sheet: RefObject<HTMLDialogEl
 }
 
 /** The backlog as a sheet, or as a full page with a side list of views and projects. Closing asks first only when text would be lost. */
-export function BacklogSheet({ api, onClose, panes, onOpenPane, page = false, query = '', onResize, onHold }: {
+export function BacklogSheet({ project, api, onClose, panes, onOpenPane, page = false, query = '', onResize, onHold }: {
   api: Api; onClose: () => void; panes?: Pane[]; onOpenPane?: (pane: Pane) => void
+  /** The window's project, by name. */ project?: string
   page?: boolean; query?: string; onResize?: () => void; onHold?: BacklogHold
 }) {
   const tabIds = useId()
@@ -1145,7 +1153,7 @@ export function BacklogSheet({ api, onClose, panes, onOpenPane, page = false, qu
       ))}
     </div>
     <div role="tabpanel" id={`${tabIds}-panel-backlog`} aria-labelledby={`${tabIds}-tab-backlog`} hidden={sheetTab !== 'backlog'} className="backlog-tab-panel">
-      <Backlog api={api} guard={guard} active={sheetTab === 'backlog'} panes={panes} layout={page ? 'page' : 'sheet'} initialQuery={query} onHold={onHold} onCountChange={setBacklogCount} onOpenPane={onOpenPane && (pane => { guard.current(leave); onOpenPane(pane) })} />
+      <Backlog api={api} guard={guard} active={sheetTab === 'backlog'} panes={panes} layout={page ? 'page' : 'sheet'} initialProject={project} initialQuery={query} onHold={onHold} onCountChange={setBacklogCount} onOpenPane={onOpenPane && (pane => { guard.current(leave); onOpenPane(pane) })} />
     </div>
     <div role="tabpanel" id={`${tabIds}-panel-notes`} aria-labelledby={`${tabIds}-tab-notes`} hidden={sheetTab !== 'notes'} className="backlog-tab-panel">
       <PersonalNotes api={api} active={sheetTab === 'notes'} panes={panes} onCountChange={setNotesCount} onDirtyChange={setNotesDirty}

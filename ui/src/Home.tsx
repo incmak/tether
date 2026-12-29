@@ -197,8 +197,8 @@ export function NoTerminal({ loaded, loading, error, onRetry, onMenu, inert }: {
   </Blank>
 }
 
-export function Home({ waitsOn, api, groups: all, asks = [], later, reminders, sessions = [], sort, decisions, decisionCount = 0, hasAgents, loaded, loading, error, onRetry, onOpen, onMarkRead, onUpdate, onNew, onMenu, onBacklog, inert }: {
-  waitsOn?: Map<string, WaitingOn>; api: Api; groups: HomeGroups; asks?: Waiting[]; later?: Waiting[] | null; reminders?: DueReminders; sessions?: Session[]; sort?: WaitSort; decisions?: ReactNode; decisionCount?: number; hasAgents: boolean; loaded: boolean; loading: boolean; error: string; inert?: boolean
+export function Home({ projectSwitch, waitsOn, api, groups: all, asks = [], later, reminders, sessions = [], sort, decisions, decisionCount = 0, hasAgents, loaded, loading, error, onRetry, onOpen, onMarkRead, onUpdate, onNew, onMenu, onBacklog, inert }: {
+  projectSwitch?: ReactNode; waitsOn?: Map<string, WaitingOn>; api: Api; groups: HomeGroups; asks?: Waiting[]; later?: Waiting[] | null; reminders?: DueReminders; sessions?: Session[]; sort?: WaitSort; decisions?: ReactNode; decisionCount?: number; hasAgents: boolean; loaded: boolean; loading: boolean; error: string; inert?: boolean
   onRetry: () => unknown; onOpen: (pane: Pane) => void; onMarkRead: (panes: string[]) => void; onUpdate: () => void; onNew: () => void; onMenu: () => void; onBacklog?: () => void
 }) {
   const root = useRef<HTMLElement>(null)
@@ -285,6 +285,7 @@ export function Home({ waitsOn, api, groups: all, asks = [], later, reminders, s
             <span className={`state-dot ${group.dot}`} aria-hidden="true" /><b>{groups[group.key].length}</b> {group.label}
           </button>)}
         </div>}
+        {projectSwitch}
       </header>
       {discardStatus}
       {loaded && onBacklog && <BacklogNews api={api} onOpen={onBacklog} />}

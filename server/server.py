@@ -69,6 +69,7 @@ import activity
 import broadcast
 import catalog
 import canary_fix
+import captain
 import claude_probe
 import claude_canary
 import codex_canary
@@ -5257,7 +5258,7 @@ class Handler(BaseHTTPRequestHandler):
                                                   command_history.COUNT_PATH,
                                                   write_auth.RECEIPT_PATH, write_auth.RECORD_PATH,
                                                   command_router.ROUTE_PATH, command_router.EXECUTE_PATH,
-                                                  command_auto.PATH, factory_goals.PATH,
+                                                  command_auto.PATH, factory_goals.PATH, captain.PATH,
                                                   approval_rules.PATH,
                                                   '/mobile/api/message', friday_notes.TARGET_PATH)):
             self.respond(403, {'error': 'Friday access refused.'})
@@ -5636,6 +5637,8 @@ class Handler(BaseHTTPRequestHandler):
                 write_auth.get_receipt_http(self)
             elif factory_goals.handles(path):
                 factory_goals.get(self)
+            elif captain.handles(path):
+                captain.get(self)
             elif path == '/mobile/api/auto-resume':
                 self.respond(200, auto_resume.notice())
             elif path == '/mobile/api/codex-provider':
@@ -6230,7 +6233,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
-        if self.path != host_actions.PATH and self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (sleep_tabs.PATH, factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', ask_bridge.ANSWER_PATH, '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
+        if self.path != host_actions.PATH and self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (captain.PATH, sleep_tabs.PATH, factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', ask_bridge.ANSWER_PATH, '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
                          '/mobile/api/input-draft', '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/tab-channel', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not roles.handles(self.path) and not agent_catalog.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not optimizations.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not saved_layouts.handles(self.path) and not friday_think.handles(self.path) and not watches.handles(self.path) and not outcomes_api.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and not factory_goals.handles(self.path) and not approval_rules.handles(self.path) and not command_router.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH, write_auth.RECORD_PATH):
             self.respond(404, {'error': 'Not found'})
             return
@@ -6252,6 +6255,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if factory_goals.handles(self.path):
             factory_goals.post(self)
+            return
+        if self.path == captain.PATH:
+            captain.post(self)
             return
         if approval_rules.handles(self.path):
             _post_approval_rules(self)
@@ -8262,6 +8268,9 @@ if __name__ == '__main__':
     threading.Thread(target=backlog.watch, daemon=True).start()
     threading.Thread(target=backlog_github.watch, daemon=True).start()  # linked items sync with GitHub (B1459)
     threading.Thread(target=teams_replies.watch, args=(urgent_ping._config, teams_answer), daemon=True).start()
+    captain.start(lambda project, job, text: push.send_all(
+        {'title': 'Captain', 'body': text, 'tag': f'captain-{job}', 'priority': 'important', 'silent': False,
+         'go': 'captain', 'url': '/chat/?go=captain'}, False))
     _start_calls()
     backgrounds.upgrade_soon()  # small copies for photos saved before they existed
     office_addon.start_listener()

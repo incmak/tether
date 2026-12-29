@@ -40,7 +40,8 @@ class SignedTests(unittest.TestCase):
         browser_api.post(handler, self.test, signed_browser=self.signed)
         return handler.replies[0]
 
-    def test_routes_dispatch_and_unchanged_default(self):
+    @patch.object(browser.BROWSER, 'chrome_finder', return_value='/fake/chrome')
+    def test_routes_dispatch_and_unchanged_default(self, _finder):
         status, state = self.get()
         self.assertEqual((status, state['browser']), (200, 'signed'))
         self.assertEqual(state['tabs'][0]['mode'], 'saved')

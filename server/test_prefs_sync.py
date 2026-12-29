@@ -244,6 +244,13 @@ class PrefsSyncTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             prefs_sync.save({'archivedTabs': ['%1']})
 
+    def test_project_switches_sync_and_refuse_bad_ids(self):
+        good = {'projectMode': False, 'projectsOff': ['0123456789ab']}
+        self.assertEqual(prefs_sync.save(good)['prefs'], good)
+        for bad in ({'projectMode': 1}, {'projectsOff': ['../x']}, {'projectsOff': [7]}, {'projectsOff': ['0123456789ab'] * 501}):
+            with self.subTest(bad=str(bad)[:40]), self.assertRaises(ValueError):
+                prefs_sync.save(bad)
+
     def test_helper_tab_filter_syncs(self):
         shown = {'%2': {'thread': 'review-thread', 'dir': '/work'}}
         stored = prefs_sync.save({'hideHelpers': False, 'shownHelpers': shown})

@@ -31,7 +31,7 @@ KEYS = {'pinned': list, 'sidePins': list, 'order': list, 'paneOrder': dict, 'sor
         'archived': dict, 'archivedTabs': dict, 'hideHelpers': bool, 'shownHelpers': dict, 'autoResume': bool, 'layout': dict, 'repos': dict, 'files.pinned': list, 'hosts': list, 'sessionFolder': str,
         'colors': dict, 'groups': list, 'groupOf': dict, 'groupBy': str, 'waitingOrder': str, 'attention': bool, 'imagePromptTuned': bool, 'mainModel': str,
         'activity': bool, 'activityAgents': bool, 'uiUsage': bool, 'fridayActs': bool, 'task_auto_close': bool, 'timeZone': str,
-        'sidebarUsageHidden': list, 'agyFullAuto': bool}
+        'sidebarUsageHidden': list, 'agyFullAuto': bool, 'projectMode': bool, 'projectsOff': list}
 GROUP_ID = re.compile(r'[a-z0-9-]{1,40}')
 MAX_STAMP_BROWSERS = 32
 STAMP_ID = re.compile(r'[!-~]{1,128}')
@@ -165,6 +165,8 @@ def _validate_changes(changes):
                 raise ValueError('Invalid preference: timeZone.')
         if key == 'files.pinned' and not (len(value) <= MAX_PINNED_FILES and all(isinstance(item, str) and 0 < len(item) <= 1024 for item in value)):
             raise ValueError('Invalid preference: %s.' % key)
+        if key == 'projectsOff' and not (len(value) <= 500 and all(isinstance(item, str) and re.fullmatch(r'[0-9a-f]{12}', item) for item in value)):
+            raise ValueError('Invalid preference: projectsOff.')
         if key == 'sidePins':
             if not (len(value) <= 40 and all(isinstance(item, dict) and set(item) <= {'pane', 'note'}
                     and isinstance(item.get('pane'), str) and 0 < len(item['pane']) <= 64

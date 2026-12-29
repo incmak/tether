@@ -10,6 +10,7 @@ export const loaders = {
   share: () => import('./Share'),
   live: () => import('./Live'),
   fridayPage: () => import('./FridayPage'),
+  captain: () => import('./Captain'),
   settings: () => import('./Settings'),
   lessonsReview: () => import('./LessonsReview'),
   upkeep: () => import('./Upkeep'),
@@ -25,6 +26,7 @@ export const ExplorerPhone = lazy(() => loadLazyModule(loaders.explorerPhone()).
 export const Share = lazy(() => loadLazyModule(loaders.share()).then(module => ({ default: module.Share })))
 export const Live = lazy(() => loadLazyModule(loaders.live()).then(module => ({ default: module.Live })))
 export const FridayPage = lazy(() => loadLazyModule(loaders.fridayPage()).then(module => ({ default: module.FridayPage })))
+export const CaptainPage = lazy(() => loadLazyModule(loaders.captain()).then(module => ({ default: module.CaptainPage })))
 export const Settings = lazy(() => loadLazyModule(loaders.settings()).then(module => ({ default: module.Settings })))
 export const LessonsReview = lazy(() => loadLazyModule(loaders.lessonsReview()).then(module => ({ default: module.LessonsReview })))
 export const CleanUp = lazy(() => loadLazyModule(loaders.upkeep()).then(module => ({ default: module.CleanUp })))

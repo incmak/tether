@@ -62,6 +62,8 @@ ALLOWED = {
         'factory/goals', 'approval-rules', 'command/auto', 'command/receipt',
         # Saved layouts (B1211) live in the fixture cache.
         'saved-layouts',
+        # Captain's own state file in the fixture home. Writes stay refused: they would start agents.
+        'captain',
     },
     # Edits to the fixture's preferences, backlog, personal notes, Factory history/goals, UI usage log, command history/record/route and saved layouts.
     'POST': {'prefs', 'projects/backlog', 'projects/personal-notes', 'factory/history', 'factory/goals',
@@ -150,6 +152,8 @@ REFUSED = {
     # WebRTC signaling connects to the live voice worker.
     'PATCH': {'live/offer'},
     'POST': {
+        # Captain starts agents.
+        'captain',
         # Raising a spend limit needs the passkey; agent-catalog recheck probes live agent CLIs.
         'agent-catalog', 'roles',
         # These can type into, start, stop, or reconfigure a terminal or agent.

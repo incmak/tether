@@ -299,6 +299,7 @@ class AgentTabsTests(unittest.TestCase):
         with patch.object(server, 'current_sessions', side_effect=scan), \
                 patch.object(server, 'send_target', side_effect=read), \
                 patch.object(agent_tabs.helper_tabs, 'read_panes', return_value={}), \
+                patch.object(delegate.antigravity_provider, 'status', return_value={'agy_installed': True}), \
                 patch.object(delegate, 'start', return_value=('%15', 'task')), \
                 patch.object(agent_tabs.antigravity_accounts, 'mismatch_warning', side_effect=mismatch) as warning:
             self.assertEqual(self.request({'action': 'start', 'message': 'task', 'agent': 'antigravity'}),

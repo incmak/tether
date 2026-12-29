@@ -254,6 +254,7 @@ async function main() {
           if (url.searchParams.get('facets') === '1') json.facets = { kinds: [], projects: [], actors: [] }
           return route.fulfill({ json })
         }
+        if (endpoint === 'captain') return route.fulfill({ json: { on: false } })
         if (!(endpoint in fixture)) unexpected.add(endpoint)
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         return route.fulfill({ json: fixture[endpoint] || {} })

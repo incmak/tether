@@ -4,11 +4,12 @@ import { shortFolder } from './paneState'
 import { keyLabel } from './keys'
 import { history, loadHistory, remember } from './history'
 import { chatTitle } from './Sidebar'
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { useAttachMenu } from './AttachMenu'
 import { useComposerMorph } from './composerMorph'
 import { ArrowUp, CornerDownLeft, Mic, Paperclip, Square, X } from 'lucide-react'
 import { errorText } from './api'
+import { CaptainSender } from './captainState'
 import type { Api, Pane } from './api'
 import { takeShared, doneShared, releaseShared } from './shared'
 import { Suggestions } from './Suggest'
@@ -271,7 +272,19 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
       document.removeEventListener('selectionchange', onSelectionChange)
     }
   }, [focused])
-  const attachMenu = useAttachMenu({ disabled: disabled || sending || !!uploading, attach, setError: text => setSpeechError(text), insertTrigger, onTools })
+  const toCaptain = useContext(CaptainSender)
+  async function sendToCaptain() {
+    const signal = lifetime.current?.signal, typed = draft
+    if (!toCaptain || !signal || signal.aborted || sending || uploading || !typed.trim()) return
+    if (files.length || pastes.length) { setSpeechError('Captain takes typed text only. Remove the attached items first.'); return }
+    setSending(true); setSpeechError('')
+    try {
+      await toCaptain(pane, typed.trim())
+      setDraft(current => current === typed ? '' : current)
+    } catch (failure) { if (!signal.aborted) setSpeechError(errorText(failure)) } finally { if (!signal.aborted) setSending(false) }
+  }
+  const attachMenu = useAttachMenu({ disabled: disabled || sending || !!uploading, attach, setError: text => setSpeechError(text), insertTrigger, onTools,
+    onCaptain: toCaptain && pane.agent !== 'shell' ? { ready: !!draft.trim(), send: () => void sendToCaptain() } : undefined })
   const menu = attachMenu.open
   const attachTools = canAttach && attachMenu.button
   // A removed element fires no blur. Check focus after the sheet closes and collapse the idle box if focus left it.

@@ -269,7 +269,7 @@ self.addEventListener('notificationclick', event => {
   const go = event.action === 'agents' ? 'agents' : event.notification.data?.go
   // A reminder opens on that reminder, not only the list.
   const reminder = go === 'reminders' && typeof event.notification.data?.reminder === 'string' ? event.notification.data.reminder : undefined
-  event.waitUntil(['agents', 'work', 'factory', 'cleanup', 'reminders', 'spend-limits'].includes(go) ? openPage(go, reminder) : openPane(session))
+  event.waitUntil(['agents', 'work', 'factory', 'captain', 'cleanup', 'reminders', 'spend-limits'].includes(go) ? openPage(go, reminder) : openPane(session))
 })
 // "All agents" (or an old summary) opens the Agents page; a work item question opens Needs you; a paused paid route
 // opens Settings › Spend limits. In the open Tether window when there is one, else in a new window.

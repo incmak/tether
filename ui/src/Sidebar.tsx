@@ -16,8 +16,8 @@ import { rememberCount, rememberedCount } from './skeletonCounts'
 import { needsYou, isDone, shownState, shownWorking } from './paneState'
 import { groupOf, tabFor, topState } from './groups'
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { CSSProperties } from 'react'
-import { Archive, CalendarClock, ArchiveRestore, ListFilter, History, Asterisk, BarChart3, BookMarked, BookOpen, Bug, Cpu, Database, FileText, FlaskConical, GitBranch, Globe, LayoutDashboard, MessageSquare, MessagesSquare, Mic, Palette, Rocket, Server, Shield, Sparkles, Wrench, Zap, ChevronRight, ChevronsDownUp, ChevronsUpDown, Code2, GripVertical, Layers, Network, Orbit, Pin, PinOff, Plus, RefreshCw, RotateCw, Search, Settings, SlidersHorizontal, Terminal, Trash2, X, Factory } from 'lucide-react'
+import type { CSSProperties, ReactNode } from 'react'
+import { Archive, CalendarClock, Compass, ArchiveRestore, ListFilter, History, Asterisk, BarChart3, BookMarked, BookOpen, Bug, Cpu, Database, FileText, FlaskConical, GitBranch, Globe, LayoutDashboard, MessageSquare, MessagesSquare, Mic, Palette, Rocket, Server, Shield, Sparkles, Wrench, Zap, ChevronRight, ChevronsDownUp, ChevronsUpDown, Code2, GripVertical, Layers, Network, Orbit, Pin, PinOff, Plus, RefreshCw, RotateCw, Search, Settings, SlidersHorizontal, Terminal, Trash2, X, Factory } from 'lucide-react'
 import { KeepChoice, keepNeeded } from './Project'
 import { FolderMenu } from './SelectMenu'
 import type { Keep, ProjectMark, ProjectMarks } from './Project'
@@ -359,6 +359,8 @@ interface Props {
   onCommandMenu?: () => void
   /** Opens the "Message sessions" box. Absent when no agent pane takes input. */
   onMessageAll?: () => void
+  projectSwitch?: ReactNode
+  captain?: { waiting: number; running: number; onOpen: () => void }  // shown only while Captain is on in Settings
   onFactory?: () => void  // the Factory view: every agent's work by phase
   /** Sessions whose project gives agents context, and panes that started with an older version. */
   marks?: ProjectMarks
@@ -374,7 +376,7 @@ interface Props {
 // The drawer unmounts on close; the wide sidebar keeps its own scroll.
 let drawerScrollTop = 0
 
-export function Sidebar({ waitsOn, onDeck, brokenOutcomes, collisions, now: appNow, quietTabs, onToggleQuietTabs, review, reminder, reminders, api, sessions, selected, prefs, update, loaded, error, onRetry, onReload, onOpen, onNew, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onPastChat, onSettings, onSharedUsage, compact = false, onUndoHistory, onBacklog, work, onClose, slots, drag, onDropPane, onDropSession, onDropChat, onCommandMenu, onMessageAll, onFactory, marks, onMarks, onOpenShell, onShellsEnded, onAddPane, archivedTabs, onRestoreTab, stacks, tabPick }: Props) {
+export function Sidebar({ projectSwitch, captain, waitsOn, onDeck, brokenOutcomes, collisions, now: appNow, quietTabs, onToggleQuietTabs, review, reminder, reminders, api, sessions, selected, prefs, update, loaded, error, onRetry, onReload, onOpen, onNew, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onPastChat, onSettings, onSharedUsage, compact = false, onUndoHistory, onBacklog, work, onClose, slots, drag, onDropPane, onDropSession, onDropChat, onCommandMenu, onMessageAll, onFactory, marks, onMarks, onOpenShell, onShellsEnded, onAddPane, archivedTabs, onRestoreTab, stacks, tabPick }: Props) {
   const host = useHost()
   const [query, setQuery] = useState('')
   const [reorder, setReorder] = useState<Section | null>(null)
@@ -628,12 +630,14 @@ export function Sidebar({ waitsOn, onDeck, brokenOutcomes, collisions, now: appN
       <span className="sidebar-top-actions">{factory}{messageAll}{newSession}
       {onClose && <button className="icon-button" aria-label="Close sessions" onClick={onClose}><X size={20} /></button>}</span>
     </div>}
+    {projectSwitch}
     <div className="sidebar-search-row"><label className="sidebar-search"><Search size={16} aria-hidden="true" /><input type="search" placeholder="Search" aria-label="Search sessions" aria-keyshortcuts={onCommandMenu ? undefined : 'Control+K Meta+K'} value={query} onChange={event => setQuery(event.target.value)} onKeyDown={searchKeys} />{onCommandMenu
       ? <button type="button" className="search-key" aria-label="Command menu" aria-keyshortcuts="Control+K Meta+K" title="Go to a pane or run a command" onClick={onCommandMenu}>{shortcutLabel}</button>
       : <kbd className="search-key" aria-hidden="true">{shortcutLabel}</kbd>}</label><button type="button" className="icon-button organize-button" aria-label="Organize sessions" title="Group and sort" aria-haspopup="dialog" onClick={event => setOrganizing({ at: matchMedia('(hover: hover)').matches ? anchorOf(event) : undefined })}><SlidersHorizontal size={17} /></button>{compact && newSession}</div>
     {!compact && <><BacklogButton api={api} onOpen={onBacklog} />
     {reminders && <RemindersButton due={reminders.due} onOpen={reminders.onOpen} />}
-    {work && <WorkButton links={work} />}</>}
+    {work && <WorkButton links={work} />}
+    {captain && <button type="button" className="sidebar-backlog" aria-haspopup="dialog" onClick={captain.onOpen}><Compass size={16} aria-hidden="true" /><span>Captain</span><span className={captain.waiting ? 'sidebar-backlog-new' : 'captain-count'}>{captain.waiting ? `${captain.waiting} need${captain.waiting === 1 ? 's' : ''} you` : captain.running ? `${captain.running} running` : ''}</span></button>}</>}
     {!search && <div className="side-modes">
       <div className="side-mode-switch" role="group" aria-label="Sidebar view">
         <button type="button" aria-pressed={catchUp} onClick={() => update(() => ({ sideMode: 'catchup' }))}>

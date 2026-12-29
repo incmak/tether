@@ -85,6 +85,7 @@ async function main() {
         if (request.method() !== 'GET') { posts.push({ endpoint, body: request.postDataJSON() }); return route.fulfill({ json: { ok: true, state: 'stopped' } }) }
         if (endpoint === 'subagent-task') return route.fulfill({ json: taskOutput(url.searchParams.get('id')) })
         if (endpoint === 'subagent') return route.fulfill({ json: detail(url.searchParams.get('id')) })
+        if (endpoint === 'captain') return route.fulfill({ json: { on: false } })
         if (!(endpoint in fixture)) unexpected.add(endpoint)
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         return route.fulfill({ json: fixture[endpoint] || {} })

@@ -40,6 +40,9 @@ import type { TabPickControls, TabSelection } from './tabSelection'
 import { TabSelectionBar } from './TabSelectionBar'
 import type { Place } from './Sheets'
 import { ProjectSheet, useProjectMarks } from './Project'
+import type { ProjectMarks } from './Project'
+import { useProjectScope } from './projectScope'
+import { ProjectSwitch, hasProjectSwitch } from './ProjectSwitch'
 import type { BacklogHold } from './Backlog'
 import { RemindersSheet } from './Reminders'
 import { resolveSaved, useSavedLayouts, type SavedLayout } from './savedLayouts'
@@ -93,7 +96,8 @@ import { useKeyboardState } from './keyboardState'
 import { requestUndo, useUndoNext } from './undoState'
 import { ASSISTANT } from './assistant'
 import { Loading } from './Skeleton'
-import { BacklogAddSheet, BacklogSheet, CleanUp, Explorer, ExplorerPhone, Factory, FridayPage, LessonsReview, Live, prefetchPanels, SavedLayoutsSheet, Settings, Share, WorkSheet } from './lazyPanels'
+import { CaptainSender, useCaptain } from './captainState'
+import { BacklogAddSheet, BacklogSheet, CaptainPage, CleanUp, Explorer, ExplorerPhone, Factory, FridayPage, LessonsReview, Live, prefetchPanels, SavedLayoutsSheet, Settings, Share, WorkSheet } from './lazyPanels'
 import { BrowserFloat, focusBrowserWindow, forwardBrowserWatch, useBrowserWindow, type BrowserWatch } from './BrowserWindow'
 import { BrowserSheet, WATCH_EVENT, browserAsks, setPaneLabels, useAgentBrowser, watchTab } from './AgentBrowser'
 import { AgentBubble } from './AgentBubble'
@@ -284,6 +288,14 @@ function App() {
   const [project, setProject] = useState<{ session: string; pin?: string; group?: string } | null>(null)
   const [planSheet, setPlanSheet] = useState(false)
   const [liveMode, setLive] = useState(false)
+  const [captainPage, setCaptainPage] = useState(false)
+  const captain = useCaptain(api, captainPage)
+  const marksRef = useRef<ProjectMarks>({})
+  const captainOn = !!captain.state?.on, captainAct = captain.act
+  const toCaptain = useMemo(() => captainOn ? async (from: Pane, text: string) => {
+    await captainAct({ action: 'send', project: marksRef.current[from.tmux_session]?.project ?? null, folder: from.dir, text })
+    setNotice('Sent to Captain. It works in the background.')
+  } : null, [captainOn, captainAct])
   const [fridayPage, setFridayPage] = useState(false)  // More › Friday: the thinking chat in full (B347)
   const [liveReveal, setLiveReveal] = useState(0)  // a new ask while Friday runs as a bubble opens its window again
   const [liveFrom, setLiveFrom] = useState<DOMRect | null>(null)  // the button that opened Friday: the window grows out of it
@@ -567,6 +579,7 @@ function App() {
   const live = useMemo(() => new Set(sessions.flatMap(session => session.panes.map(item => item.id))), [sessions])
   const owner = pane ? sessions.find(item => item.id === pane.tmux_session) : undefined
   const [marks, loadMarks] = useProjectMarks(api, panes.length > 0)
+  useLayoutEffect(() => { marksRef.current = marks })
   // Files → "Pin to project": the open chat's session gets the file.
   const pinTarget = owner ? { label: `Pin to ${owner.name} project`, run: (path: string) => setProject({ session: owner.id, pin: path }) } : undefined
   // Each tmux session keeps its own layout. Selecting a pane that the current layout shows only moves focus;
@@ -723,22 +736,40 @@ function App() {
   const desktop = !!view
   const agentBrowser = useAgentBrowser(api)
   const asks = useMemo(() => browserAsks(agentBrowser), [agentBrowser])
-  const inbox = useMemo(() => desktop ? inboxItems(panes, prefs.seen, readingId, asks) : [], [desktop, panes, prefs.seen, readingId, asks])
-  // The work board: items whose agent asked Mak something show first in Home and in the Needs you panel.
-  const work = useWork(api)
-  const decisionCount = workDecisions(work.data).length
-  const decisionAnswers = useDecisionAnswers(api, work.refresh)
-  const openWork = (view: WorkView) => { setDrawer(false); setWorkSheet(view) }
-  const menuWork = useMemo(() => ({ board: work.data, error: work.error, open: (query: string, item?: string) => { setDrawer(false); setWorkFind({ query, item }); setWorkSheet('board') } }), [work.data, work.error])
-  const decisionsGroup = (compact?: boolean) => <DecisionsGroup board={work.data} error={work.error} panes={panes} answers={decisionAnswers} compact={compact} onRefresh={work.refresh} onOpen={openPane} onShow={item => menuWork.open('', item.id)} onBoard={() => openWork('board')} />
-  const workMarks = useMemo(() => itemsByPane(work.data), [work.data])
-  const workLinks = work.data && (work.data.projects.length > 0 || work.data.items.length > 0)
-    ? { open: work.data.items.filter(item => item.stage !== 'done' && item.stage !== 'hold').length, asking: decisionCount, marks: workMarks, onOpen: () => openWork('board') } : undefined
-  const groups = useMemo(() => homeGroups(panes, sessions, prefs.seen, readingId, asks), [panes, sessions, prefs.seen, readingId, asks])
-  // Attention mode: the tabs whose ask waits on you (oldest first). The Home badge counts them with the open prompts.
   // Ages belong to their views. Only snoozed asks can change shell decisions on a clock.
   const trackSnoozes = prefs.attention && panes.some(item => !!item.ask?.snoozed_until)
   const now = useNow(trackSnoozes)
+  // The project switcher: every list below shows the chosen project only. Writes and lookups keep the full lists.
+  const work = useWork(api)
+  // The jobs that the Captain page shows: its projects that are on.
+  const captainRows = useMemo(() => captain.state?.on ? captain.state.jobs.filter(job => captain.state?.projects[job.project]?.on) : [], [captain.state])
+  const projectAsks = useMemo(() => ({
+    panes: [...asks.map(ask => ask.pane), ...workDecisions(work.data).map(item => item.ask?.pane)].filter(id => id != null),
+    captain: captainRows.filter(job => job.state === 'you').map(job => job.project),
+  }), [asks, work.data, captainRows])
+  const projectScope = useProjectScope({ sessions, marks, pane, prefs, update, now, asks: projectAsks })
+  const { scope: scopeId, sessions: scopedSessions } = projectScope
+  const scopedPanes = useMemo(() => scopeId ? panes.filter(item => item.tmux_session === scopeId) : panes, [scopeId, panes])
+  const scopedAsks = useMemo(() => scopeId ? asks.filter(ask => scopedPanes.some(item => item.id === ask.pane)) : asks, [scopeId, asks, scopedPanes])
+  const projectSwitch = hasProjectSwitch(projectScope) ? <ProjectSwitch scope={projectScope} /> : undefined
+  const inbox = useMemo(() => desktop ? inboxItems(scopedPanes, prefs.seen, readingId, scopedAsks) : [], [desktop, scopedPanes, prefs.seen, readingId, scopedAsks])
+  // The work board: items whose agent asked Mak something show first in Home and in the Needs you panel.
+  // A question without a live tab has no project, so it always shows.
+  const scopedBoard = useMemo(() => {
+    if (!work.data || !scopeId) return work.data
+    const elsewhere = new Set(panes.filter(item => item.tmux_session !== scopeId).map(item => item.id))
+    return { ...work.data, items: work.data.items.filter(item => !item.ask || !elsewhere.has(item.ask.pane)) }
+  }, [work.data, scopeId, panes])
+  const decisionCount = workDecisions(scopedBoard).length
+  const decisionAnswers = useDecisionAnswers(api, work.refresh)
+  const openWork = (view: WorkView) => { setDrawer(false); setWorkSheet(view) }
+  const menuWork = useMemo(() => ({ board: work.data, error: work.error, open: (query: string, item?: string) => { setDrawer(false); setWorkFind({ query, item }); setWorkSheet('board') } }), [work.data, work.error])
+  const decisionsGroup = (compact?: boolean) => <DecisionsGroup board={scopedBoard} error={work.error} panes={panes} answers={decisionAnswers} compact={compact} onRefresh={work.refresh} onOpen={openPane} onShow={item => menuWork.open('', item.id)} onBoard={() => openWork('board')} />
+  const workMarks = useMemo(() => itemsByPane(work.data), [work.data])
+  const workLinks = work.data && (work.data.projects.length > 0 || work.data.items.length > 0)
+    ? { open: work.data.items.filter(item => item.stage !== 'done' && item.stage !== 'hold').length, asking: decisionCount, marks: workMarks, onOpen: () => openWork('board') } : undefined
+  const groups = useMemo(() => homeGroups(scopedPanes, scopedSessions, prefs.seen, readingId, scopedAsks), [scopedPanes, scopedSessions, prefs.seen, readingId, scopedAsks])
+  // Attention mode: the tabs whose ask waits on you (oldest first). The Home badge counts them with the open prompts.
   const [quietShown, setQuietShown] = useState<string[]>([])
   const { activeOnly, archived, attention, pinned, seen } = prefs
   const quietTabs = useMemo(() => {
@@ -755,12 +786,16 @@ function App() {
   const visibleSidebarTab = useCallback((tab: Pane) => quietTabs.get(tab.tmux_session)?.visible(tab) ?? true, [quietTabs])
   const waitSort = { order: prefs.waitingOrder ?? 'oldest', onOrder: (waitingOrder: WaitOrder) => update(() => ({ waitingOrder })) }
   // Only the visible tabs count, like Catch up: an archived tab never opens the deck or gets a card.
-  const visiblePanes = useMemo(() => sessions.flatMap(item => item.panes), [sessions])
+  const visiblePanes = useMemo(() => scopedSessions.flatMap(item => item.panes), [scopedSessions])
+  // An urgent ask opens the deck from any project.
+  const waitingAll = useMemo(() => prefs.attention ? waitingAsks(sessions.flatMap(item => item.panes), now) : [], [prefs.attention, sessions, now])
   const waiting = useMemo(() => prefs.attention ? waitingAsks(visiblePanes, now) : [], [prefs.attention, visiblePanes, now])
   const later = useMemo(() => prefs.attention ? laterAsks(visiblePanes) : null, [prefs.attention, visiblePanes])
-  const [deck, setDeck] = useUrgentDeck(waiting, prefs.attention, factory)
+  const [deck, setDeck] = useUrgentDeck(waitingAll, prefs.attention, factory)
   // The deck also shows the tabs that wait by their state only, as cards that open the tab.
-  const deckCards = useMemo(() => prefs.attention ? deckItems(visiblePanes, now) : [], [prefs.attention, visiblePanes, now])
+  // An urgent ask of another project opened the deck, so its card is there too.
+  const deckCards = useMemo(() => prefs.attention ? [...deckItems(visiblePanes, now), ...waitingAll.filter(item => item.ask.urgent && !visiblePanes.includes(item.pane))]
+    .sort((a, b) => a.ask.since - b.ask.since) : [], [prefs.attention, visiblePanes, waitingAll, now])
   // The lessons review joins Waiting on you as one quiet row; it never opens by itself.
   const { data: lessonsReview, error: reviewError, refresh: refreshReview } = useLessonsReview(api, prefs.attention)
   const review = lessonsReview?.due ? { label: reviewReason(lessonsReview), onOpen: () => { setDrawer(false); setReviewing(true) } } : undefined
@@ -983,6 +1018,7 @@ function App() {
     else if (go === 'work') { setDrawer(false); setScreen('home') }
     else if (go === 'board') { setDrawer(false); setWorkSheet('board') }
     else if (go === 'factory') { setDrawer(false); setFactory(true) }
+    else if (go === 'captain') { setDrawer(false); setCaptainPage(true) }
     else if (go === 'cleanup') { setDrawer(false); setCleanup(true) }
     else if (go === 'backlog') { setDrawer(false); setBacklog({ mode: 'page' }) }
     else if (go === 'reminders') { setDrawer(false); if (reminder) focusReminder(reminder); setRemindersOpen(true) }
@@ -1354,7 +1390,8 @@ function App() {
     setDrawer(false)
     setTabTask({ pane: item.panes.find(entry => entry.id === prefs.lastPane[item.id]) ?? item.panes[0], at })
   }
-  const sidebarProps = { waitsOn, quietTabs, onToggleQuietTabs, brokenOutcomes: data?.broken_outcomes, collisions: data?.collisions, onStackActions: (item: Session, stack: string, at?: Anchor) => { setDrawer(false); setStackMenu({ session: item.id, stack, at: view ? at : undefined }) }, onTaskMove: (source: Pane, target: Pane) => { void moveIntoTask(api, source, target).then(() => refresh(), error => setNotice(errorText(error))) }, now: trackSnoozes ? now : undefined, onDeck: () => setDeck(true), review, archivedTabs, stacks: data?.groups, onRestoreTab: restoreTab, api, sessions, marks, onMarks: loadMarks, selected: openId, slots: multi && !home ? view?.slots : undefined, drag: !!view && !home, onDropPane: view && !home ? dropPane : undefined, onDropSession: view && !home ? dropSession : undefined, onDropChat: view && !home ? dropChat : undefined, prefs, update, loading, loaded: !!data, error, onRetry: () => refresh(), onReload: reload, onOpen: openPane, onNew: (at?: Anchor) => { setDrawer(false); setNewSession({ at: view ? at : undefined }) }, onActions: (item: Session, remove?: boolean, at?: Anchor) => { if (remove) setDrawer(false); setMenuAt(view ? at : undefined); setActionsDelete(!!remove); setActions(item.id) }, onPaneActions: (item: Pane, at?: Anchor) => { setDrawer(false); setMenuAt(view ? at : undefined); setPaneClose(false); setPaneActions(item.id) }, tabPick: tabPickControls, onPastChat: pickPastChat, onSettings: () => { setDrawer(false); setSettings(true) }, onUndoHistory: () => { setDrawer(false); setUndoHistory(true) }, onBacklog: () => { setDrawer(false); setBacklog({ mode: 'sheet' }) }, reminders: { due: dueReminders.length, onOpen: () => { setDrawer(false); setRemindersOpen(true) } }, reminder: reminderEntry, work: workLinks, onCommandMenu: view && !home ? () => setMenu('commands') : undefined, onFactory: () => { setDrawer(false); setFactory(true) }, onMessageAll: canMessage ? () => { setDrawer(false); setAgentsPage('message') } : undefined, onOpenShell: view ? openShell : undefined, onShellsEnded: shellsEnded, onAddPane: addSessionTab }
+  const captainJobs = captainRows.filter(job => !projectScope.id || job.project === projectScope.id)
+  const sidebarProps = { captain: captain.state?.on ? { waiting: captainJobs.filter(job => job.state === 'you').length, running: captainJobs.filter(job => job.state === 'working').length, onOpen: () => { setDrawer(false); setCaptainPage(true) } } : undefined, waitsOn, quietTabs, onToggleQuietTabs, brokenOutcomes: data?.broken_outcomes, collisions: data?.collisions, onStackActions: (item: Session, stack: string, at?: Anchor) => { setDrawer(false); setStackMenu({ session: item.id, stack, at: view ? at : undefined }) }, onTaskMove: (source: Pane, target: Pane) => { void moveIntoTask(api, source, target).then(() => refresh(), error => setNotice(errorText(error))) }, now: trackSnoozes ? now : undefined, onDeck: () => setDeck(true), review, archivedTabs: scopeId ? archivedTabs.filter(item => item.tmux_session === scopeId) : archivedTabs, stacks: data?.groups, onRestoreTab: restoreTab, api, projectSwitch, sessions: scopedSessions, marks, onMarks: loadMarks, selected: openId, slots: multi && !home ? view?.slots : undefined, drag: !!view && !home, onDropPane: view && !home ? dropPane : undefined, onDropSession: view && !home ? dropSession : undefined, onDropChat: view && !home ? dropChat : undefined, prefs, update, loading, loaded: !!data, error, onRetry: () => refresh(), onReload: reload, onOpen: openPane, onNew: (at?: Anchor) => { setDrawer(false); setNewSession({ at: view ? at : undefined }) }, onActions: (item: Session, remove?: boolean, at?: Anchor) => { if (remove) setDrawer(false); setMenuAt(view ? at : undefined); setActionsDelete(!!remove); setActions(item.id) }, onPaneActions: (item: Pane, at?: Anchor) => { setDrawer(false); setMenuAt(view ? at : undefined); setPaneClose(false); setPaneActions(item.id) }, tabPick: tabPickControls, onPastChat: pickPastChat, onSettings: () => { setDrawer(false); setSettings(true) }, onUndoHistory: () => { setDrawer(false); setUndoHistory(true) }, onBacklog: () => { setDrawer(false); setBacklog({ mode: 'sheet' }) }, reminders: { due: dueReminders.length, onOpen: () => { setDrawer(false); setRemindersOpen(true) } }, reminder: reminderEntry, work: workLinks, onCommandMenu: view && !home ? () => setMenu('commands') : undefined, onFactory: () => { setDrawer(false); setFactory(true) }, onMessageAll: canMessage ? () => { setDrawer(false); setAgentsPage('message') } : undefined, onOpenShell: view ? openShell : undefined, onShellsEnded: shellsEnded, onAddPane: addSessionTab }
   // The command menu runs the same actions as the keys. A command shows only when it would do something now.
   const desktopKeys = wide && !files && !share
   const slotCommands: Command[] = view ? [
@@ -1415,7 +1452,7 @@ function App() {
     })
   }, [compactChrome, dataLoaded, openRecentPanes, shownPaneId, update])
   const recentTabs = sharedTabs || (view && recentOpen) ? {
-    panes: shownRecent(prefs.recentTabs, openRecentPanes, prefs.archivedTabs, shownPaneId, prefs.recentDismissed), selected: shownPaneId, sessions,
+    panes: shownRecent(prefs.recentTabs, scopeId ? openRecentPanes.filter(item => item.tmux_session === scopeId) : openRecentPanes, prefs.archivedTabs, shownPaneId, prefs.recentDismissed), selected: shownPaneId, sessions,
     onOpen: openPane, onRemove: askRemoveRecent, source: paneSource,
   } : null
   const removeFromRecent = (id: string) => {
@@ -1667,7 +1704,7 @@ function App() {
     strip={<RecentTabs {...recentTabs} fit={sharedTabs || view ? 'scroll' : undefined} hideLabel={hideUpperTabs}
       showSession={prefs.recentShowSession} colors={prefs.colors}
       onReorder={ids => update(current => ({ recentTabs: reorderRecent(current.recentTabs, ids) }))} />} /> : undefined
-  return <WordsContext.Provider value={words}><main ref={shellRef} className={shellClass} data-background={!documentVisible || undefined} data-tablet-panel={tablet && !tabletPanelShown ? 'closed' : undefined}
+  return <WordsContext.Provider value={words}><CaptainSender.Provider value={toCaptain}><main ref={shellRef} className={shellClass} data-background={!documentVisible || undefined} data-tablet-panel={tablet && !tabletPanelShown ? 'closed' : undefined}
     data-tablet-overlay={tabletSessionsOverlay || undefined} style={shellStyle} {...lookAttrs}>
     {wide && <DesktopLead panelOpen={desk.sidebar} catchUp={waitCount(visiblePanes, now, prefs.attention)}
       onToggle={() => setDesk({ sidebar: !desk.sidebar })} />}
@@ -1681,14 +1718,14 @@ function App() {
       } : undefined}
       waiting={waitingCount} inboxCount={inbox.length + decisionCount}
       oldest={waiting.length ? { count: waiting.length, onOpen: () => openPane(waiting[0].pane) } : undefined}
-      loading={loading} error={error} sessions={sessions} selected={openId} onOpenPane={openPane}
+      loading={loading} error={error} sessions={scopedSessions} selected={openId} onOpenPane={openPane}
       onScreen={chooseScreen} onLive={openLive} layoutButton={layoutButton}
       onToggleInbox={() => setDesk({ inbox: !desk.inbox })}
-      onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks} onFactory={() => setFactory(true)}
+      onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks} captain={sidebarProps.captain} onFactory={() => setFactory(true)}
       usageOpen={planSheet} usageHidden={prefs.sidebarUsageHidden} onUsage={() => setPlanSheet(true)} onSettings={sidebarProps.onSettings} />}
     {tablet && phoneNavigation && <TabletRail api={api} navigation={phoneNavigation} panelOpen={tabletPanelShown} onTogglePanel={toggleTabletPanel}
-      catchUp={waitCount(visiblePanes, now, prefs.attention)} sessions={sessions} selected={openId} onOpenPane={openPane}
-      onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks} onFactory={() => setFactory(true)}
+      catchUp={waitCount(visiblePanes, now, prefs.attention)} sessions={scopedSessions} selected={openId} onOpenPane={openPane}
+      onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks} captain={sidebarProps.captain} onFactory={() => setFactory(true)}
       usageOpen={planSheet} usageHidden={prefs.sidebarUsageHidden} onOpenUsage={() => setPlanSheet(true)} onCloseUsage={() => setPlanSheet(false)} onSettings={sidebarProps.onSettings} />}
     {tabletOverlayShown && <div className="tablet-panel-backdrop" aria-hidden="true" onClick={hideTabletOverlay} />}
     <aside className="sidebar" id={tablet ? 'tablet-sessions' : wide ? 'desktop-sessions' : undefined}>
@@ -1713,8 +1750,8 @@ function App() {
           panel={{ saved: item.folder, start: pane.dir || null, onFolder: folder => onItem({ folder }), onFullScreen: folder => { setFilesTarget({ path: folder }); setScreen('files') } }} /></Suspense>} /> : undefined} />}
     {pane && view && wide && <BrowserFloat api={api} pane={pane} onDock={dockBrowser} onClose={() => { if (hasPanel(panelCols(desk), 'browser')) togglePanelKind(setPanels, 'browser') }} />}
     {showPanel('waiting') && <WaitingPanel api={api} cards={groups.needs} asks={(prefs.attention && (waiting.length || review)) || reminderEntry ? <WaitingBox items={waiting} sessions={sessions} selected={openId} limit={0} sort={waitSort} review={prefs.attention ? review : undefined} reminder={reminderEntry} onOpen={openPane} onDeck={() => setDeck(true)} /> : undefined} edge={lookShown.grid.columns.some(column => (column.top === 'waiting' || column.bottom === 'waiting') && (column.main !== 'sessions' || desk.sidebar))} onOpen={openPane} onUpdate={() => void refresh()} />}
-    {showPanel('status') && <StatusColumn groups={groups} panes={panes} sessions={sessions} selected={openId} onOpen={openPane} />}
-    {home && <Home api={api} waitsOn={waitsOn} inert={tabletOverlayShown || undefined} groups={groups} asks={waiting} later={later} reminders={reminderEntry} sessions={sessions} sort={waitSort} decisions={decisionsGroup()} decisionCount={decisionCount} hasAgents={hasAgents(panes)} loaded={!!data} loading={loading} error={error} onRetry={() => void refresh()} onOpen={openPane} onMarkRead={markRead} onUpdate={() => void refresh()} onNew={() => setNewSession({})} onMenu={showSessions} onBacklog={() => setBacklog({ mode: 'sheet' })} />}
+    {showPanel('status') && <StatusColumn groups={groups} panes={scopedPanes} sessions={scopedSessions} selected={openId} onOpen={openPane} />}
+    {home && <Home projectSwitch={(wide && desk.sidebar) || (tablet && tabletPanelShown) ? undefined : projectSwitch} api={api} waitsOn={waitsOn} inert={tabletOverlayShown || undefined} groups={groups} asks={waiting} later={later} reminders={reminderEntry} sessions={sessions} sort={waitSort} decisions={decisionsGroup()} decisionCount={decisionCount} hasAgents={hasAgents(panes)} loaded={!!data} loading={loading} error={error} onRetry={() => void refresh()} onOpen={openPane} onMarkRead={markRead} onUpdate={() => void refresh()} onNew={() => setNewSession({})} onMenu={showSessions} onBacklog={() => setBacklog({ mode: 'sheet' })} />}
     {noTerminal && <NoTerminal inert={tabletOverlayShown || undefined} loaded={!!data} loading={loading} error={error} onRetry={() => void refresh()} onMenu={showSessions} />}
     {files && <Suspense fallback={<PanelLoading label="Files" />}><Explorer api={api} panes={panes} pane={pane} target={filesTarget} onTarget={() => setFilesTarget(null)} onAddToMessage={addToMessage} onTerminalHere={terminalHere} onPin={pinTarget} onSplit={filesBeside} /></Suspense>}
     {(share || shareOpened) && <Suspense fallback={share && <PanelLoading label="Share" cover={!wide} />}><Share active={share} inert={tabletOverlayShown || undefined} openShare={() => chooseScreen('share')} wide={wide} onAddToMessage={wide ? addToMessage : pane ? paths => {
@@ -1736,15 +1773,16 @@ function App() {
     {cleanup && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening clean-up…" />}><CleanUp api={api} onClose={() => setCleanup(false)} /></Suspense>}
     {deck && <ActionDeck api={api} items={deckCards} sessions={sessions} review={review} onOpen={openPane} onClose={() => setDeck(false)} onUpdate={() => void refresh()} />}
     {liveMode && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening ${ASSISTANT}…`} />}><Live api={api} panes={panes} sessions={sessions} visibleSidebarTab={visibleSidebarTab} home={groups} chatsLoading={loading} attention={{ asks: waiting, count: waitingCount }} selected={pane} acts={prefs.fridayActs} onShowPane={onShowPane} onShowSession={onShowSession} commands={view ? commands.filter(item => !item.label.includes('Live mode')) : []} onClose={() => setLive(false)} onBacklog={() => setBacklog({ mode: 'sheet' })} onPage={() => setFridayPage(true)} reveal={liveReveal} from={liveFrom} /></Suspense>}
+    {captainPage && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening Captain…" />}><CaptainPage captain={captain} project={projectScope.id ?? (owner && marks[owner.id]?.project)} onClose={() => setCaptainPage(false)} /></Suspense>}
     {fridayPage && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening the ${ASSISTANT} page…`} />}><FridayPage api={api} calling={liveMode} onCall={() => { setFridayPage(false); openLive() }} onClose={() => setFridayPage(false)} /></Suspense>}
-    {view && <Inbox api={api} items={inbox} sessions={sessions} selected={openId} open={desk.inbox} decisions={decisionsGroup(true)} decisionCount={decisionCount} onToggle={() => { if (!home) setDesk({ inbox: !desk.inbox }) }} onOpen={openPane} onUpdate={() => void refresh()} />}
+    {view && <Inbox api={api} items={inbox} sessions={scopedSessions} selected={openId} open={desk.inbox} decisions={decisionsGroup(true)} decisionCount={decisionCount} onToggle={() => { if (!home) setDesk({ inbox: !desk.inbox }) }} onOpen={openPane} onUpdate={() => void refresh()} />}
     {panelsOn && <PanelHandles grid={fitLayout.grid} closed={panelsClosed}
       onSize={(key, size) => update(current => { const sizes = { ...current.panelSizes[lookId] }; if (size === null) delete sizes[key]; else sizes[key] = size; return { panelSizes: { ...current.panelSizes, [lookId]: sizes } } })}
       onClose={name => { if (name === 'sessions') setDesk({ sidebar: false }); else if (name === 'inbox') setDesk({ inbox: false }); else update(current => ({ panelsClosed: { ...current.panelsClosed, [lookId]: [...new Set([...(current.panelsClosed[lookId] ?? []), name])] } })) }}
       onOpen={name => update(current => ({ panelsClosed: { ...current.panelsClosed, [lookId]: (current.panelsClosed[lookId] ?? []).filter(item => item !== name) } }))} />}
     {view && picking !== null && picking < view.slots.length && <SlotPicker index={picking} sessions={sortByPrefs(sessions, prefs.order).filter(item => !isArchived(item, prefs.archived))} slots={view.slots} onPane={id => { showInSlot(id, picking); setPicking(null) }} onSession={target => { showSession(target); setPicking(null) }} onClose={() => setPicking(null)} />}
     {project && sessions.some(item => item.id === project.session && (!project.group || item.groups?.some(group => group.id === project.group))) && <ProjectSheet key={`${project.session}/${project.group ?? ''}`} api={api} session={sessions.find(item => item.id === project.session)!} group={project.group ? sessions.find(item => item.id === project.session)!.groups?.find(item => item.id === project.group) : undefined} mark={marks[project.session]} pin={project.pin} onChanged={() => { loadMarks(); void refresh() }} onOpenPane={id => { if (onShowPane(id)) void openNewPane(id) }} onStartPane={id => openNewPane(id)} onClose={() => setProject(null)} />}
-    {backlog && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening backlog…" />}><BacklogSheet api={api} panes={panes} onOpenPane={openPane} page={backlog.mode === 'page'} query={backlog.query} onHold={holdBacklog}
+    {backlog && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening backlog…" />}><BacklogSheet project={projectScope.name} api={api} panes={panes} onOpenPane={openPane} page={backlog.mode === 'page'} query={backlog.query} onHold={holdBacklog}
       onResize={() => setBacklog({ ...backlog, mode: backlog.mode === 'page' ? 'sheet' : 'page' })} onClose={() => setBacklog(null)} /></Suspense>}
     {remindersOpen && <RemindersSheet api={api} polled={reminderList} panes={panes} tabsReady={!!data} current={panes.find(item => item.id === openId)} onOpenPane={openPane}
       onOpenItem={query => setBacklog({ mode: 'page', query })} onClose={() => { setRemindersOpen(false); setReminderFocus(null) }} focus={reminderFocus ?? undefined}
@@ -1812,7 +1850,7 @@ function App() {
     {workSheet && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening work board…" />}><WorkSheet api={api} board={work.data} error={work.error} panes={panes} answers={decisionAnswers} start={workSheet} find={workFind} onRefresh={work.refresh} onOpen={openPane} onClose={() => { setWorkSheet(false); setWorkFind(undefined) }}
       onBacklog={query => setBacklog({ mode: 'page', query })} /></Suspense>}
     {factory && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening factory…" />}><Factory api={api} panes={data ? panes : undefined} panesLoaded={data !== undefined} sessions={sessions} groups={data?.groups} board={work.data} onOpen={openPane} onRefresh={() => { void refresh(); work.refresh() }} onOpenLive={openLive} onClose={closeFactory} /></Suspense>}
-    {agentsPage && <AgentsPage api={api} sessions={sessions} seen={prefs.seen} selected={readingId} onOpen={openPane} onMarkRead={markRead} startMessaging={agentsPage === 'message'} onClose={() => setAgentsPage(false)} />}
+    {agentsPage && <AgentsPage api={api} sessions={agentsPage === 'message' ? sessions : scopedSessions} seen={prefs.seen} selected={readingId} onOpen={openPane} onMarkRead={markRead} startMessaging={agentsPage === 'message'} onClose={() => setAgentsPage(false)} />}
     {updated && !updateDismissed && <UpdateReadyBanner
       release={updateVersion ? updateRelease : null}
       versionLabel={updateVersion}
@@ -1827,7 +1865,7 @@ function App() {
       onAction={reload}
       onClose={() => setReleaseNotesOpen(false)} />}
     {(!updated || updateDismissed) && !!data?.auto_resume?.failed && <AutoResumeNotice api={api} data={data.auto_resume} onChange={refresh} />}
-  </main></WordsContext.Provider>
+  </main></CaptainSender.Provider></WordsContext.Provider>
 }
 export default App
 

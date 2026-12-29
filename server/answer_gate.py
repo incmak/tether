@@ -69,6 +69,8 @@ POST_ROUTES = {
             'browser/bookmarks/add', 'browser/bookmarks/remove'),
     **_rows(MAK, 'decides a review: grant, stall, a link that resets the round cap, or a stop',
             'review-grant', 'review-stalled', 'review-link', 'review-stop'),
+    **_rows(MAK, 'starts Captain jobs, answers their questions, approves their pull requests and turns Captain on',
+            'captain'),
     **_rows(MAK, 'changes what agents may do: autonomy, levels, gates, limits, launch flags, trust, roles, passkeys, '
                  'approval rules',
             'autonomy', 'autonomy/decisions', 'autonomy/lessons', 'autonomy/review', 'autonomy/setup', 'codex-level',
