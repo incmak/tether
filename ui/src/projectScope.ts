@@ -47,7 +47,8 @@ export function useProjectScope({ sessions, marks, pane, prefs, update, now, ask
     const row = all.find(item => item.id === id)
     if (!row) return { project: {} }
     const last = row.session.panes.find(item => item.id === current.lastPane[row.session.id]) ?? row.session.panes[0]
-    return { project: { id, session: row.session.id }, selected: last.id }
+    // A hidden project that the search found comes back to the list: a switched-off project cannot be the window's project.
+    return { project: { id, session: row.session.id }, selected: last.id, ...row.off && { projectsOff: current.projectsOff.filter(item => item !== id) } }
   })
   return { all, rows, scope, id: scope ? saved.id : undefined, name: session?.name, sessions: shown, total, pick }
 }

@@ -52,7 +52,15 @@ export function ProjectMenu({ scope, at, onClose, ...actions }: Props) {
   const hidden = scope.all.filter(row => row.off)
 
   const show = (id: string, wait = 0) => { clearTimeout(timer.current); if (id && id !== shown) timer.current = setTimeout(() => setShown(id), wait) }
-  const over = (id: string) => { setActive(id); show(id, 110) }  // a pointer on its way to the details does not change them
+  // A pointer on its way to the details crosses other rows: the details change only when it rests on one. An open form
+  // (rename, Captain set-up) stays until the person chooses another project's settings.
+  const over = (id: string) => { setActive(id); if (!modal.ref.current?.querySelector('.pm-detail form')) show(id, 110) }
+  const arrive = () => clearTimeout(timer.current)
+  const search = (text: string) => {
+    setQuery(text); setActive('')
+    const word = text.trim().toLowerCase(), first = word && scope.all.filter(row => row.name.toLowerCase().includes(word)).sort(byNeed)[0]
+    if (first) show(first.id)
+  }
   const pick = (id: string) => { scope.pick(id); onClose() }
   const pin = (row: ProjectRow) => update(now => ({ pinned: now.pinned.includes(row.session.id) ? now.pinned.filter(id => id !== row.session.id) : [...now.pinned, row.session.id] }))
   const keys = (event: KeyboardEvent) => {
@@ -88,8 +96,8 @@ export function ProjectMenu({ scope, at, onClose, ...actions }: Props) {
   return <dialog {...modal} {...popover} className={at ? 'sheet popover project-menu wide' : 'sheet project-menu'} aria-label="Projects">
     {phoneStep ? <><div className="pm-head"><button type="button" className="icon-button" aria-label="Back to projects" autoFocus onClick={() => setStep(null)}><ChevronLeft size={20} /></button><h2>{detailRow.name}</h2></div>{detail}</> : <>
       <div className="pm-side">
-        <label className="pm-search"><Search size={16} aria-hidden="true" /><input type="search" value={query} autoFocus={!!at} placeholder="Find a project" aria-label="Find a project" autoComplete="off" onChange={event => { setQuery(event.target.value); setActive('') }} onKeyDown={keys} /></label>
-        <div className="pm-list" ref={list}>
+        <label className="pm-search"><Search size={16} aria-hidden="true" /><input type="search" value={query} autoFocus={!!at} placeholder="Find a project" aria-label="Find a project" autoComplete="off" onChange={event => search(event.target.value)} onKeyDown={keys} /></label>
+        <div className="pm-list" ref={list} onPointerLeave={arrive}>
           {!words && <div data-project="" className={`pm-row ${current === '' ? 'on' : ''}`} onPointerMove={() => setActive('')}>
             <button type="button" className="pm-go" aria-current={!scope.id || undefined} onClick={() => pick('')}><ProjectIcon name="" icons={{}} />
               <span className="pm-text"><span className="pm-name">All projects</span>{scope.total > 0 && <small><b>{need(scope.total)}</b></small>}</span>{!scope.id && <Check className="pm-check" size={16} aria-hidden="true" />}</button></div>}
@@ -105,7 +113,7 @@ export function ProjectMenu({ scope, at, onClose, ...actions }: Props) {
           {hidden.length > 0 && <button type="button" className="pm-more" onClick={() => update(() => ({ projectsOff: [] }))}><Eye size={16} aria-hidden="true" />Show {hidden.length} hidden</button>}
         </div>
       </div>
-      {at && detail && <div className="pm-detail">{detail}</div>}
+      {at && detail && <div className="pm-detail" onPointerEnter={arrive}>{detail}</div>}
     </>}
   </dialog>
 }

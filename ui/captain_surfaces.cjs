@@ -90,6 +90,22 @@ module.exports = {
         const now = page.getByRole('button', { name: `Project: ${own}` }).filter({ visible: true }).first()
         await now.click()
       }
+      if (await menu.locator('.pm-detail').count()) {
+        const title = menu.locator('.pm-detail h3'), other = menu.locator('.pm-row:not([data-project=""])', { hasNotText: 'Garden' }).first(), own = await other.locator('.pm-name').textContent()
+        const shows = async (name, why) => { await page.waitForTimeout(250); if (await title.textContent() !== name) throw new Error(`${why}: the details show ${await title.textContent()}`) }
+        const touch = await page.evaluate(() => matchMedia('(pointer: coarse)').matches)
+        if (touch) { for (const node of await menu.locator('.pm-actions').all()) if (await node.evaluate(item => getComputedStyle(item).opacity) !== '1') throw new Error('A button that takes taps is invisible') }
+        await other.hover(); await shows(own, 'A pointer that rests on a row')
+        const from = await row.locator('.pm-name').boundingBox(), to = await menu.locator('.pm-detail').boundingBox()
+        await page.mouse.move(from.x + 5, from.y + 5); await page.mouse.move(to.x + 60, to.y + 60)
+        await shows(own, 'A pointer that crosses Garden on its way')
+        await menu.locator('.pm-search input').fill('gard'); await shows('Garden', 'A search'); await menu.locator('.pm-search input').fill('')
+        await row.getByRole('button', { name: 'Settings for Garden' }).click()
+        await menu.locator('.pm-body').getByRole('button', { name: 'Rename' }).first().click(); await menu.getByLabel('New name').fill('Half typed')
+        await other.hover(); await shows('Garden', 'An open rename form')
+        if (await menu.getByLabel('New name').inputValue() !== 'Half typed') throw new Error('The typed name is lost')
+        await menu.locator('.pm-body').getByRole('button', { name: 'Rename' }).first().click()
+      }
       await row.getByRole('button', { name: 'Settings for Garden' }).click()
       const body = menu.locator('.pm-body')
       await body.getByRole('switch', { name: /^Show in the list/ }).click()

@@ -37,9 +37,12 @@
 .pm-actions { display: flex; flex: none; padding-inline-end: 3px; }
 .pm-actions button { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; color: var(--muted); }
 .pm-actions button[aria-pressed=true] { color: var(--accent-ink); }
-.wide .pm-row:not(.on, :focus-within) .pm-actions { opacity: 0; }
-.wide .pm-row[data-project]:not([data-project=""]) .pm-check { position: absolute; right: 0; }
-.wide .pm-row:is(.on, :focus-within):not([data-project=""]) .pm-check { visibility: hidden; }
+/* Touch never points at a row, so there the buttons always show. */
+@media (pointer: fine) {
+  .wide .pm-row:not(.on, :focus-within) .pm-actions { opacity: 0; }
+  .wide .pm-row:not([data-project=""]) .pm-check { position: absolute; right: 0; }
+  .wide .pm-row:is(.on, :focus-within):not([data-project=""]) .pm-check { visibility: hidden; }
+}
 .pm-more { display: flex; align-items: center; gap: 11px; width: 100%; min-height: 38px; padding: 0 10px; border-radius: 9px; color: var(--muted); font-size: 14px; text-align: start; }
 .pm-more > svg { flex: none; }
 .pm-foot { flex: none; padding: 6px; border-top: 1px solid var(--line); }
