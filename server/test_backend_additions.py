@@ -614,6 +614,33 @@ class BackendTests(unittest.TestCase):
                        'pane-border-format', server.BORDER_FORMAT], commands())
         self.assertFalse(any(command[0] == 'rename-window' for command in commands()))  # several panes: the window keeps its name
 
+    def test_names_and_review_links_read_every_tab_before_the_send_lock(self):
+        # B1796: a scan of every tab can take seconds, and every chat send waits for that lock.
+        tabs = [{'id': pane, 'tmux_session': '$1', 'label': 'web:0.0', 'agent': 'codex', 'writable': True, 'thread': CHAT}
+                for pane in ('%12', '%13')]
+        reads = []
+
+        def scan(*_, **__):
+            self.assertFalse(server.SEND_LOCK.locked())
+            return tabs
+
+        def read(pane, _thread, *, cached):
+            self.assertTrue(server.SEND_LOCK.locked())
+            reads.append(pane)
+            return next(tab for tab in tabs if tab['id'] == pane)
+        with patch.object(server, 'current_sessions', side_effect=scan), patch.object(server, 'send_target', side_effect=read), \
+                patch.object(server, 'rename_agent', return_value=''), \
+                patch.object(server.agent_tabs.review_links, 'add') as add:
+            for path, body, panes in (
+                    ('/mobile/api/pane-name', {'pane': '%12', 'name': 'api'}, ['%12']),
+                    ('/mobile/api/rename', {'pane': '%12', 'name': 'api'}, ['%12']),
+                    ('/mobile/api/review-link', {'worker': '%12', 'reviewer': '%13'}, ['%12', '%13'])):
+                with self.subTest(path):
+                    reads.clear()
+                    self.assertEqual(self.request(path, body)[0], 200)
+                    self.assertEqual(reads, panes)
+        add.assert_called_once()
+
     def test_one_name_per_pane(self):
         claude = {'id': '%12', 'tmux_session': '$1', 'label': 'web:0.0', 'agent': 'claude', 'writable': True, 'thread': CHAT}
         self.entries.return_value = [claude, {'id': '%13', 'tmux_session': '$1', 'label': 'web:0.1', 'agent': 'shell'}]

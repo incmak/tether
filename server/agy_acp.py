@@ -575,6 +575,8 @@ class HostSession:
                 ]
             elif kind == 'queue' and isinstance(event.get('queue'), list):
                 self._snapshot['queue'] = deepcopy(event['queue'])
+                if isinstance(event.get('taken'), list):
+                    self._snapshot['taken'] = list(event['taken'])
             elif kind == 'config' and isinstance(event.get('config_options'), list):
                 self._snapshot['config_options'] = deepcopy(event['config_options'])
             elif kind == 'update' and isinstance(event.get('update'), dict):
@@ -1265,16 +1267,19 @@ def _next_queued(snap):
 
 
 def chat_queue(entry, *, pool=None):
-    """The waiting messages of a direct tab, as chat queue entries."""
+    """The waiting messages of a direct tab, as chat queue entries, and the ids of those taken back unsent (B1942).
+    A host that started before B1942 gives no ids: the list is then empty."""
     sess = (pool or POOL).connect(entry['id'], expected_instance=entry.get('acp_instance'))
     snap = sess.snapshot() if sess is not None and not sess.closed else {}
     if not snap or entry.get('thread') and snap.get('session_id') != entry['thread']:
-        return []
+        return [], []
     # kind: the text keeps a leading "!", as in a Codex queue (queueMatch.ts). The page never shows the folder note.
-    return [{'id': e['id'], 'text': shell_log.strip_folder_note(e['text']), 'kind': 'queued',
-             'time': datetime.fromtimestamp(e['time'], timezone.utc).isoformat().replace('+00:00', 'Z'),
-             **({'held': True} if e.get('held') else {}), **({'unsure': True} if e.get('unsure') else {})}
-            for e in queue_entries(snap) + _shown_held(entry, snap)]
+    queued = [{'id': e['id'], 'text': shell_log.strip_folder_note(e['text']), 'kind': 'queued',
+               'time': datetime.fromtimestamp(e['time'], timezone.utc).isoformat().replace('+00:00', 'Z'),
+               **({'held': True} if e.get('held') else {}), **({'unsure': True} if e.get('unsure') else {})}
+              for e in queue_entries(snap) + _shown_held(entry, snap)]
+    taken = snap.get('taken')
+    return queued, [t for t in taken if isinstance(t, str)] if isinstance(taken, list) else []
 
 
 def _shown_held(entry, snap):
@@ -1530,6 +1535,16 @@ def verify(entry, *, pool=None, run=None):
     _require_session(entry, pool=pool, fresh=False, run=run)
 
 
+# B1942: the host's id for the message the last send_prompt on this thread queued, for the sender's page.
+_SENT = threading.local()
+
+
+def take_sent_queue_id():
+    """The host id of the message this thread's last send_prompt queued, once; None if it was not queued."""
+    queue_id, _SENT.queue_id = getattr(_SENT, 'queue_id', None), None
+    return queue_id
+
+
 def send_prompt(entry, message, *, proof=None, idle_only=False, pool=None, run=None):
     if not isinstance(message, str) or not message.strip():
         raise ValueError('Message cannot be empty.')
@@ -1572,7 +1587,10 @@ def send_prompt(entry, message, *, proof=None, idle_only=False, pool=None, run=N
         raise RuntimeError(msg)
     if proof is not None:
         proof['delivered'] = True
-    return 'queued' if (reply.get('result') or {}).get('queued') else 'submitted'
+    result = reply.get('result') or {}
+    if result.get('queued') and isinstance(result.get('id'), str):
+        _SENT.queue_id = result['id']
+    return 'queued' if result.get('queued') else 'submitted'
 
 
 def _keep(entry, snap, message, proof):

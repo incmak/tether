@@ -150,6 +150,30 @@ class RunnerTests(unittest.TestCase):
         self.submit.assert_called_once()
         self.assertEqual(self.read(watch_id)['delivered'], 1)
 
+    def test_a_wake_reads_only_its_tab_under_the_send_lock(self):
+        # B1796: a scan of every tab can take seconds, and every chat send waits for that lock.
+        watch_id, child = self.run_watch()
+
+        def scan():
+            self.assertFalse(self.runner.lock.locked())
+            return self.entries
+
+        def reread(entries, panes):
+            self.assertTrue(self.runner.lock.locked())
+            self.assertEqual((entries, panes), ([self.entry], [self.entry['id']]))
+            return found
+        self.fresh.side_effect = scan
+        self.runner.reread = Mock(side_effect=reread)
+        child.lines = ['done']
+        found = []  # the tab ended while this wake waited for the lock
+        self.tick()
+        self.runner.reread.assert_called_once()
+        self.submit.assert_not_called()
+        found = [self.entry]
+        self.tick(60)
+        self.submit.assert_called_once()
+        self.assertEqual(self.read(watch_id)['delivered'], 1)
+
     def test_a_draft_typed_before_the_lock_stops_the_wake(self):
         watch_id, child = self.run_watch()
         self.runner.draft = Mock(side_effect=['', 'typed just now'])

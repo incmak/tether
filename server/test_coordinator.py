@@ -2307,15 +2307,22 @@ class HookRouteTests(unittest.TestCase):
         lease = pane_transition.claim('%2', pane_transition.WAKING, 10)
         self.addCleanup(lease.release)
 
+        scans = []
+
         def fresh():
-            self.assertTrue(server.SEND_LOCK.locked())
+            scans.append(server.SEND_LOCK.locked())
             return self.world.fresh()
 
         with patch.object(server, 'fresh_sessions', fresh), \
+                patch.object(server, 'reread_tabs', side_effect=lambda entries, panes: entries) as reread, \
                 patch.object(helper_tabs, 'load', return_value=(True, None)), patch.object(audit, 'record') as record:
             for action in ('close', 'dismiss'):
                 with self.subTest(action=action):
+                    scans.clear()
                     self.assertEqual(self.request(action), (409, {'error': pane_transition.WAKING}))
+                    # B1796: a close reads only its two tabs again under the lock.
+                    self.assertEqual(scans, [action == 'dismiss'])
+                    self.assertEqual(reread.call_count, 1)
                     self.assertEqual(record.call_args.args[0], 'tab.tidy')
                     self.assertEqual(record.call_args.kwargs['action'], action)
                     self.assertEqual(record.call_args.kwargs['outcome'], 'refused')

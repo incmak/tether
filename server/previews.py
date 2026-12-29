@@ -24,6 +24,8 @@ LIFETIME = 12 * 3600
 MAX_TOKENS = 200
 MAX_BYTES = 50 * 1024 * 1024
 PAGE_SUFFIXES = {'.html', '.htm'}
+# Hidden folders where agents save pages for the user (B1960). Every other hidden folder or file stays closed.
+WORK_FOLDERS = {'.release-work', '.work-notes', '.worktrees'}
 TYPES = {
     '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
     '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.cjs': 'text/javascript; charset=utf-8',
@@ -60,6 +62,11 @@ def scratch_root():
         return None
 
 
+def _hidden(parts):
+    """True when a path below the home or scratchpad folder is hidden and is not in a folder for agents' work."""
+    return parts[-1].startswith('.') or any(part.startswith('.') and part not in WORK_FOLDERS for part in parts[:-1])
+
+
 class Previews:
     def __init__(self, clock=time.time, home=None, scratch=scratch_root):
         self.clock = clock
@@ -69,7 +76,8 @@ class Previews:
         self.tokens = {}  # token -> (folder, expires)
 
     def resolve(self, name, folder):
-        """(file, root): media_files.resolve, with Claude's scratchpad folder as a second home. No hidden folders or files."""
+        """(file, root): media_files.resolve, with Claude's scratchpad folder as a second home. No hidden files or folders,
+        except agents' work folders."""
         root = self.scratch()
         home = Path(self.home or os.path.expanduser('~')).resolve()
         path = None
@@ -84,7 +92,7 @@ class Previews:
         if path is None:
             root = home
             path, _ = media_files.resolve(name, folder, root, text_limit=None)
-        if any(part.startswith('.') for part in path.relative_to(root).parts):
+        if _hidden(path.relative_to(root).parts):
             raise ValueError('Tether does not preview hidden files.')
         return path, root
 
@@ -93,8 +101,10 @@ class Previews:
         path, root = self.resolve(name, folder)
         if path.suffix.lower() not in PAGE_SUFFIXES:
             raise ValueError('Tether previews HTML pages only.')
-        # The link opens the page's whole folder, so a page directly in the home or scratchpad folder is refused.
-        if path.parent == root:
+        # The link opens the page's whole folder, so a page directly in the home or scratchpad folder, or in a
+        # work folder itself, is refused.
+        parent = path.parent.relative_to(root).parts
+        if not parent or parent[-1] in WORK_FOLDERS:
             raise ValueError('Move the page into its own folder to preview it.')
         now = self.clock()
         with self.lock:
@@ -126,6 +136,9 @@ class Previews:
         path, _ = self.resolve(str(folder / relative), str(folder))
         if folder not in path.parents:
             raise ValueError('That file is outside the preview folder.')
+        # A page in an ordinary folder must not read a work folder below it.
+        if any(part.startswith('.') for part in path.relative_to(folder).parts):
+            raise ValueError('Tether does not preview hidden files.')
         return path, TYPES.get(path.suffix.lower(), 'application/octet-stream')
 
 

@@ -72,6 +72,16 @@ class AgentDiscoveryTest(unittest.TestCase):
         self.assertNotIn('role', entry)
         self.assertTrue(entry['writable'])
 
+    def test_a_read_of_one_pane_has_the_codex_name_too(self):
+        self.processes[200] = (100, 'codex')
+        agents.codex_names.return_value = {HELPER: ('Renamed', 9)}
+        with patch.object(Path, 'glob', return_value=()):
+            for pane in (None, '%13'):
+                with self.subTest(pane=pane):
+                    entry, = agents.discover({}, self.run, pane_id=pane)
+                    self.assertEqual((entry['thread'], entry.get('agent_name'), entry.get('agent_named_at')),
+                                     (HELPER, 'Renamed', 9))
+
     def test_missing_pane_pid_does_not_hide_live_pane(self):
         self.run.return_value.stdout = ('%14\t$1\twork\t0.1\t101\t/work\t\t\t\t\t\t\t\t0\n'
                                         + self.run.return_value.stdout)

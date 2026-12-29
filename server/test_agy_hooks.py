@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -501,6 +502,29 @@ class LaunchBindingAndResolutionTests(unittest.TestCase):
                 )
         # Missing workspacePaths + empty pane_cwd -> '', never data['cwd'].
         self.assertEqual(agy_hooks.resolve_project_cwd({'cwd': app_s}, launch_s, ''), '')
+
+
+class BindSoonTests(unittest.TestCase):
+    def test_the_launch_does_not_wait_for_the_binding(self):
+        # B1796: the launch holds the send lock.
+        release, bound = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def bind(*args, **kwargs):
+            self.assertEqual((args, kwargs), (('%7', 'folder'), {'run': 'run'}))
+            release.wait(10)
+            bound.set()
+        with patch.object(agy_hooks, 'bind_launch_process', side_effect=bind):
+            agy_hooks.bind_launch_process_soon('%7', 'folder', run='run')
+            self.assertFalse(bound.is_set())
+            release.set()
+            self.assertTrue(bound.wait(10))
+
+    def test_it_binds_inline_when_no_thread_can_start(self):
+        with patch.object(agy_hooks, 'bind_launch_process') as bind, \
+                patch.object(agy_hooks.threading.Thread, 'start', side_effect=RuntimeError("can't start new thread")):
+            agy_hooks.bind_launch_process_soon('%7', 'folder', run='run')
+        bind.assert_called_once_with('%7', 'folder', run='run')
 
 
 class AgyHookContextTests(unittest.TestCase):

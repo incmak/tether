@@ -1117,14 +1117,13 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
             bind_codex(connection, entries, run, processes)
     finally:
         connection.close()
-    if pane_id:
-        return entries
-    counts = Counter(entry['label'] for entry in entries)
-    for entry in entries:
-        if counts[entry['label']] > 1:
-            entry['label'] += ':' + entry['position']
+    if not pane_id:  # one pane cannot show that two share a label
+        counts = Counter(entry['label'] for entry in entries)
+        for entry in entries:
+            if counts[entry['label']] > 1:
+                entry['label'] += ':' + entry['position']
     names = codex_names() if any(e['agent'] == 'codex' and not e.get('pending_conversation') for e in entries) else {}
-    sleepers = [entry for entry in entries if entry.get('sleeping')]
+    sleepers = [entry for entry in entries if entry.get('sleeping') and not pane_id]
     if sleepers:
         import auto_resume
         saved_names = auto_resume.sleeping_names()
@@ -1143,7 +1142,8 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
         # A Tether name saved before tmux-chat kept the time counts as older.
         if entry.get('agent_name') and entry.get('pane_name') and entry.get('agent_named_at', 0) >= entry['pane_named_at']:
             entry['pane_name'] = ''
-    sleep_state.observe_resume_owners(entries, observed_at=observed_at)
+    if not pane_id:
+        sleep_state.observe_resume_owners(entries, observed_at=observed_at)
     return entries
 
 
