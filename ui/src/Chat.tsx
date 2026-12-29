@@ -102,7 +102,7 @@ import { CodexTrustCard } from './CodexTrust'
 import { useCodexTrust } from './codexTrustState'
 import { HOLD_MS } from './gesture'
 import { keepTypingFocus } from './keyboardState'
-import { foreignQueued, matchQueued, sameCommand, type QueueEntry } from './queueMatch'
+import { foreignQueued, matchQueued, matchQueuedById, sameCommand, type QueueEntry } from './queueMatch'
 import { arrivals, COPY_MARGIN, DELIVERY_CHECK, FOLDER_NOTE, HOOK_WAIT, inEntered, newSendId, replyLost, slashCommand, squash } from './delivery'
 import { restoreReadingAnchor, takeReadingAnchor } from './readingAnchor'
 import type { ReadingAnchor } from './readingAnchor'
@@ -254,7 +254,7 @@ const AGY_MODES: Record<string, string> = { auto: 'Auto', 'accept-edits': 'Accep
 const CODEX_MODES: Record<string, string> = { 'read-only': 'Read only', 'workspace-write': 'Ask first', agent: 'Auto review', 'agent-full-access': 'Full access', plan: 'Plan' }
 const modeKey = (mode?: string | null) => (['accept', 'plan', 'auto', 'bypass'].find(key => (mode ?? '').toLowerCase().includes(key)) ?? 'default')
 // What the terminal is waiting for, as a drawer above the message box: the question, then each real option.
-interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; sentAt?: number; checkUntil?: number; unconfirmed?: boolean; sendId?: string; postedAt?: number; resend?: boolean; resent?: boolean; terminal?: { lastId: string | null; unconfirmed?: boolean } }
+interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; sentAt?: number; checkUntil?: number; unconfirmed?: boolean; sendId?: string; postedAt?: number; resend?: boolean; resent?: boolean; queueId?: string; terminal?: { lastId: string | null; unconfirmed?: boolean } }
 // Ordinary queue entries expire. Keep uncertain sends and recovered text until they are resolved.
 const PENDING_KEY = 'tether.pending'
 const PENDING_TTL = 1800000
@@ -1092,7 +1092,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const checking = queued.filter(item => item.checkUntil !== undefined || item.resend).length
   // Match the server preview to local bubbles. Show the remaining entries in screen order.
   const localWaiting = queued.filter(isWaiting)
-  const { foreign, matches: localMatches } = matchQueued(data?.queued ?? [], localWaiting)
+  const { foreign, matches: localMatches } = matchQueuedById(data?.queued ?? [], localWaiting)
   const queueMatches = new Map(localWaiting.map((item, index) => [item.id, localMatches[index]]))
   // A direct tab's host holds the queue and gives each entry back by its id (B1930). Show its entries, and only the local
   // bubbles that are not among them.
@@ -1184,6 +1184,14 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         return [item]
       })
     } else left = pending.filter(item => !item.terminal || keepPending(item))
+    // B1942: a direct tab's bubble keeps the host's id for its queued message, from the send's own reply. When another
+    // device takes that message back unsent, the host names the id and the bubble goes. The id is a uuid, so a cached
+    // read or another conversation cannot name it by mistake. A sent message is never named: its bubble waits for the
+    // transcript. A bubble with no id (an old host, a lost reply) waits as before.
+    if (direct && data && (!data.session || data.session === pane.id) && data.queue_taken?.length) {
+      const taken = new Set(data.queue_taken)
+      left = left.filter(item => !isWaiting(item) || item.queueId === undefined || !taken.has(item.queueId))
+    }
     const unchanged = left.length === pending.length && left.every((item, index) => item === pending[index])
     setPending(list => list !== pending || unchanged ? list : left)
     if (needsRefresh) void refresh()
@@ -1198,7 +1206,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     if (!Number.isFinite(deadline)) return
     const timer = window.setTimeout(() => setRecheck(n => n + 1), Math.max(0, deadline - Date.now()))
     return () => window.clearTimeout(timer)
-  }, [data, received, transcript, pane.id, pending, recheck, refresh, setPending])
+  }, [data, received, transcript, pane.id, pending, recheck, refresh, setPending, direct])
   const readChat = useCallback(async () => {
     const fresh = await api<ChatData>(`chat?session=${encodeURIComponent(pane.id)}&limit=${LIVE_ROWS}&sends=1`).catch(() => null)
     return fresh && Array.isArray(fresh.messages) ? cleanChat(fresh)! : null
@@ -1555,7 +1563,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       : deliveryBaseline(fresh, { text, key }, serverNow() - 2000, pending.filter(item => item !== bangItem && item.id !== retryOf?.id))
     const sendId = retryOf?.resend ? retryOf.sendId! : newSendId()  // B1743: the server types one id only once
     const postedAt = serverNow() - 2000 // the server clock is known to about a second
-    const accepted = await write('message', { session: pane.id, thread, message: text, send: sendId, ...(activePane.agent === 'shell' ? { mode: 'shell' } : {}) })
+    let queueId: string | undefined  // B1942: the host's id for this message, when a direct tab queued it
+    const accepted = await write('message', { session: pane.id, thread, message: text, send: sendId, ...(activePane.agent === 'shell' ? { mode: 'shell' } : {}) }, value => {
+      const id = (value as { queue_id?: unknown } | null)?.queue_id
+      if (typeof id === 'string') queueId = id
+    })
     const failure = lastFailure.current
     const deliveryUnknown = activePane.agent === 'antigravity' && failure instanceof ApiError ? failure.deliveryUnknown : undefined
     // Keep a message that failed on the server as a "Not sent" bubble with Retry, and clear the box.
@@ -1575,7 +1587,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         sentAt: noReply ? baseline.sentAt : retryOf?.sentAt,
         // eslint-disable-next-line react-hooks/purity -- as above
         checkUntil: noReply ? Date.now() + DELIVERY_CHECK : undefined, unconfirmed, sendId: noReply ? sendId : undefined, postedAt: noReply ? postedAt : undefined,
-        resend: false, resent: retryOf?.resend || retryOf?.resent,
+        resend: false, resent: retryOf?.resend || retryOf?.resent, queueId,
         failed: lost && !noReply ? errorText(failure) : undefined, offline: false }
       setPending(list => {
         const queued = list.filter(other => !other.terminal)

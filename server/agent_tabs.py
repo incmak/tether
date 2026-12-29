@@ -640,7 +640,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
            reread=None):
     # reread(entries, panes) reads the named panes again under the lock, in a list from before it. A scan of every tab
     # under the lock holds up every chat send (B1796). Without one, the whole list is read again.
-    reread = reread or (lambda entries, panes: sessions())
+    named, reread = reread, reread or (lambda entries, panes: sessions())
     # lock guards this request once (server.py passes a bound pane_write). send_lock is the Lock behind it: work that
     # outlives the request, such as close --self, takes it later with acquire(). Without one, lock is that Lock.
     waits = {} if send_lock is None else {'send_lock': send_lock}  # a direct start releases it while the host starts
@@ -650,7 +650,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
     if tab_tidy.handles(body):
         tidy = dict(fresh=fresh or sessions, run=run, status=fresh_status or status, timeline=timeline,
                     last_turn=last_turn, user_prompt_at=user_prompt_at, web_draft=web_draft,
-                    watching=watching, screen_write=screen_write)
+                    watching=watching, screen_write=screen_write, reread=named)
         result = (close_tab(body, sessions=sessions, send_lock=send_lock, **tidy) if action == 'close'
                   else tab_tidy.act(body, via='owner', lock=send_lock, **tidy))
         handler.respond(200, result)
@@ -729,7 +729,8 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                                             cwd=made['path'], worktree=made['branch'],
                                             owner=owner, group=group,
                                             name=title,
-                                            **({'deadline': acp_deadline, **waits} if acp_deadline is not None else {}),
+                                            **({'deadline': acp_deadline, **waits,
+                                               'reread': partial(reread, fresh)} if acp_deadline is not None else {}),
                                             **({'entries': fresh, 'worktree_handle': made, 'launch_info': launch_info}
                                                if request['agent'] == 'antigravity' else {}))
         audit.record('tab.start', f"Started tab {name} ({request['agent']})", pane=pane)
@@ -797,7 +798,8 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                                             run=run, recent=lambda: snapshot(caller).get('messages') or [],
                                             cwd=body.get('cwd'), owner=owner,
                                             group=group, name=title,
-                                            **({'deadline': acp_deadline, **waits} if acp_deadline is not None else {}),
+                                            **({'deadline': acp_deadline, **waits,
+                                               'reread': partial(reread, entries)} if acp_deadline is not None else {}),
                                             **({'entries': entries, 'launch_info': launch_info}
                                                if request['agent'] == 'antigravity' else {}))
             audit.record('tab.start', f"Started tab {name} ({request['agent']})", pane=pane)

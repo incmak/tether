@@ -110,6 +110,7 @@ class Watcher:
                 return
         # Check again: a send, a draft or a short turn may have come while this waited for the lock. Not under the lock:
         # this reads every tab, and every chat send waits for the lock (B1796). The lease keeps sends away from this tab.
+        busy = True
         try:
             self._changed()
             entries = list(self._entries())
@@ -119,8 +120,10 @@ class Watcher:
             busy = bool(entry is None or snap.get('instance') != key[1] or self._busy(entry, snap, seq))
         except (agy_acp.HostError, RuntimeError, OSError) as exc:
             busy = exc
+        finally:
+            if busy:  # also after an error that _loop logs: the lease must not outlive this check
+                lease.release()
         if busy:
-            lease.release()
             _log(f'{pane} not updated: it changed{f": {busy}" if busy is not True else ""}')
             return
         try:

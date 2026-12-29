@@ -21,10 +21,10 @@ class SendTargetTest(unittest.TestCase):
                 mock.patch.object(server, 'choose', return_value={'agent': 'claude', 'thread': thread}) as choose:
             return server.send_target('%7', thread), choose.call_count
 
-    def test_one_pane_read_answers_with_the_names_of_the_list(self):
-        config, full = self.target()
+    def test_one_pane_read_answers_with_its_own_names_and_the_label_of_the_list(self):
+        config, full = self.target()  # the list can be older than a rename in the agent or in Tether
         self.assertEqual(full, 0)
-        self.assertEqual(config, dict(FOUND, label='work:1.0', pane_name='', agent_name='Named'))
+        self.assertEqual(config, dict(FOUND, label='work:1.0'))
 
     def test_a_list_under_one_second_old_answers_with_no_read(self):
         with mock.patch.object(server.time, 'monotonic', return_value=100.0):
@@ -47,17 +47,27 @@ class SendTargetTest(unittest.TestCase):
         self.addCleanup(server.LOCKED_ENTRIES.reset, locked)
         self.addCleanup(server.PANEL_WRITE.reset, panel)
 
+        opened = dict(LISTED, id='%9')
+
         def target(pane, thread, *, cached):
-            self.assertEqual((pane, thread, cached), ('%7', 'chat', False))
+            self.assertIn((pane, thread, cached), [('%7', 'chat', False), ('%9', None, False)])
             self.assertIsNone(server.PANEL_WRITE.get())
             self.assertIsNone(server.LOCKED_ENTRIES.get())
-            return read
+            return read if pane == '%7' else opened
+        self.enterContext(mock.patch.object(server, '_pane_gone', side_effect=lambda pane: pane == '%99'))
         with mock.patch.object(server, 'send_target', side_effect=target) as reads:
-            self.assertEqual(server.reread_tabs([LISTED, other], ['%7', '%7', '%99'], cached=False), [read, other])
-            reads.assert_called_once()
+            # A tab that opened after the list joins it. An ended tab and a bad id start no scan of every tab.
+            self.assertEqual(server.reread_tabs([LISTED, other], ['%7', '%7', '%99', '%9', None, 'x']), [read, other, opened])
+            self.assertEqual(reads.call_count, 2)
         with mock.patch.object(server, 'send_target', side_effect=ValueError('ended')):
             self.assertEqual(server.reread_tabs([LISTED, other], ['%7']), [other])
         self.assertEqual((server.LOCKED_ENTRIES.get(), server.PANEL_WRITE.get()), (['kept'], ('stack', {})))
+
+    def test_only_an_empty_answer_from_tmux_means_that_a_pane_is_gone(self):
+        for code, out, gone in ((0, '\n', True), (0, '%7\n', False), (1, '', False)):
+            with self.subTest(code=code, out=out), \
+                    mock.patch.object(server.subprocess, 'run', return_value=mock.Mock(returncode=code, stdout=out)):
+                self.assertIs(server._pane_gone('%7'), gone)
 
     def test_an_uncached_read_does_not_trust_a_new_list(self):
         with mock.patch.object(server, 'SESSIONS_LATEST', [1, [LISTED]]), \

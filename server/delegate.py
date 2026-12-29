@@ -497,6 +497,10 @@ def launch_command(entry, agent, path, name, *, context=False, profile=None, mod
     return command + f' "$(cat {shlex.quote(str(path))})"'
 
 
+SOURCE_CHANGED = ('The tab that this review belongs to closed or changed its chat while the new tab started. '
+                  'Tether closed the new tab.')
+
+
 @contextmanager
 def starting(pane, send_lock):
     """Wait for a new host without the send lock: that takes up to 28 s, and every chat send waits for the lock (B1796).
@@ -504,8 +508,8 @@ def starting(pane, send_lock):
     if send_lock is None:
         yield
         return
-    import agy_acp
-    lease = pane_transition.claim(pane, pane_transition.STARTING, agy_acp.START_TOTAL_TIMEOUT + 10)
+    # No time limit: the lease must last until this has the lock again, however long that takes. It always ends below.
+    lease = pane_transition.claim(pane, pane_transition.STARTING, float('inf'))
     try:
         with send_lock.released():
             yield
@@ -515,11 +519,12 @@ def starting(pane, send_lock):
 
 def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=None, worktree=None, owner=None, group=None,
           name=None, by_user=False, detached=False, entries=None, worktree_handle=None, deadline=None,
-          launch_info=None, send_lock=None):
+          launch_info=None, send_lock=None, reread=None):
     """recent: returns source messages when context or a new reviewer needs them. name: the tab name (auto_stacks.py).
     group: None = the source tab's group; "" = Unstacked; a group id = that group (set before the launch command).
     by_user marks the tab as user-placed so auto stacks leave it alone.
-    send_lock: the held SendLock. A direct start releases it while the new host gets ready."""
+    send_lock: the held SendLock. A direct start releases it while the new host gets ready.
+    reread: reads the panes in a list again. A review link then needs the source tab as it was before that wait."""
     # Call after validate, under the server's send lock. Only the new pane receives input.
     agent = body['agent']
     review = normalize_review(body.get('review', False))
@@ -626,6 +631,11 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
             if not isinstance(reply, dict) or reply.get('ok') is not True:
                 raise RuntimeError((reply.get('error') if isinstance(reply, dict) else None)
                                    or f'Could not send initial prompt to {agy_acp.start_name(agent)} host.')
+            if review and reread is not None:
+                source = next((row for row in reread([entry['id']]) if row['id'] == entry['id']), None)
+                if (source is None or source.get('agent') != entry.get('agent')
+                        or helper_tabs._thread(entry) not in (None, helper_tabs._thread(source))):
+                    raise ValueError(SOURCE_CHANGED)
             if review == 'new':
                 review_links.add(worker=entry['id'], reviewer=pane, reviewer_thread=snap['session_id'],
                                  name=source_title(entry), agent=entry['agent'], seen_working=True,

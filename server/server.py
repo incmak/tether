@@ -2208,7 +2208,7 @@ def apply_brief_name(entry, name):
     pane = entry['id']
     entries = current_sessions()  # before SEND_LOCK: a scan of every tab can take seconds
     with SEND_LOCK:
-        live = next((item for item in reread_tabs(entries, [pane], cached=False) if item['id'] == pane), None)
+        live = next((item for item in reread_tabs(entries, [pane]) if item['id'] == pane), None)
         if not live or live.get('thread') != entry.get('thread') or live.get('agent_name'):
             return False
         result = subprocess.run([paths.TMUX, 'display-message', '-p', '-t', pane,
@@ -2350,10 +2350,6 @@ def choose(identifier=None, *, allow_stale=True, refresh=False, entries=None):
     return entry
 
 
-# The fields that only a scan of every tab can set: a label shared by two panes and the newest of a tab's names.
-LISTED_FIELDS = ('label', 'pane_name', 'pane_named_at', 'agent_name', 'agent_named_at')
-
-
 def send_target(pane, thread, *, cached=True):
     """The pane a message goes to. A list under one second old answers at once. An older one does not wait for a
     scan of every tab, which took 5 to 12 seconds with 140 tabs open (B1735): only this pane is read, with a
@@ -2377,30 +2373,38 @@ def send_target(pane, thread, *, cached=True):
                 and all(found.get(key) == listed.get(key) for key in ('agent', 'pane_start'))
                 and (found['agent'] != 'codex' or listed.get('thread') == thread
                      and found.get('codex_binding') in ('open', 'title') and not found.get('codex_unresolved'))):
-            # The names belong to a conversation: keep the read's own after /clear, /resume or a later /rename.
-            same = (listed.get('thread') == thread
-                    and found.get('agent_named_at', 0) <= listed.get('agent_named_at', 0))
-            names = LISTED_FIELDS if same else ('label',)
-            return dict(found, **{key: listed[key] for key in names if key in listed})
+            # Only a scan of every tab can tell that two panes share a label. The read has the newest names itself.
+            return dict(found, label=listed['label']) if 'label' in listed else found
     config = choose(pane, allow_stale=False, refresh=not cached)
     if cached and config['agent'] in ('claude', 'codex') and thread != config.get('thread'):
         config = choose(pane, allow_stale=False, refresh=True)  # The list can predate a conversation change.
     return config
 
 
-def reread_tabs(entries, panes, *, cached=True):
-    """A pane list read before SEND_LOCK, with the named panes read again under it. A scan of every tab under the
-    lock holds up every chat send (B1796). A named pane that is gone leaves the list. cached: see send_target."""
+def _pane_gone(pane):
+    """True only when tmux answers that it has no such pane."""
+    shown = subprocess.run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_id}'],
+                           capture_output=True, text=True, timeout=5)
+    return shown.returncode == 0 and shown.stdout.strip() == ''
+
+
+def reread_tabs(entries, panes):
+    """A pane list read before SEND_LOCK, with the named panes read again under it, however new the list is. A scan of
+    every tab under the lock holds up every chat send (B1796). A named pane that is gone leaves the list, and one that
+    opened after the list was read joins it."""
     rows = {entry['id']: entry for entry in entries}
     # Only a lookup: it must not lock a pane's screen, or use up the list that the route's next choose() takes.
     panel, locked = PANEL_WRITE.set(None), LOCKED_ENTRIES.set(None)
     try:
         for pane in dict.fromkeys(panes):
-            if pane in rows:
-                try:
-                    rows[pane] = send_target(pane, rows[pane].get('thread'), cached=cached)
-                except ValueError:
-                    del rows[pane]
+            if not isinstance(pane, str) or not re.fullmatch(r'%[0-9]+', pane):
+                continue
+            if pane not in rows and _pane_gone(pane):
+                continue  # an ended tab: a scan of every tab would only say the same
+            try:
+                rows[pane] = send_target(pane, rows.get(pane, {}).get('thread'), cached=False)
+            except ValueError:
+                rows.pop(pane, None)
     finally:
         LOCKED_ENTRIES.reset(locked)
         PANEL_WRITE.reset(panel)
@@ -2437,6 +2441,17 @@ def _check_tab_write(entry, thread, *, bind=True):
         raise pane_transition.Conflict(sleep_tabs.ASLEEP)
 
 
+def _merge_panes(source):
+    """The panes that a merge moves: one pane, or every pane of a session. A bad or gone source has none: the merge
+    itself gives the reason."""
+    if not isinstance(source, str) or not re.fullmatch(r'[%$][0-9]+', source):
+        return []
+    if source.startswith('%'):
+        return [source]
+    return subprocess.run([paths.TMUX, 'list-panes', '-s', '-t', source + ':', '-F', '#{pane_id}'],
+                          capture_output=True, text=True, timeout=5).stdout.split()
+
+
 def _live_write_target(config):
     """The pane with its current hold epoch, for write_auth's identity check. The pane list does not carry one."""
     if config.get('agent') != 'claude':
@@ -2458,7 +2473,11 @@ def _check_pane_write(body, *, bind=False, entries=None):
     """Check a named pane under SEND_LOCK when the handler writes it. With bind, return the current pane list
     that the check read, or None. entries: a list read before the lock; the bound panes are read again."""
     if entries is not None:
-        entries = reread_tabs(entries, _bound_panes(body))
+        try:
+            entries = reread_tabs(entries, _bound_panes(body))
+        except (OSError, subprocess.SubprocessError) as exc:
+            # The write has not started, so the reply must not warn about a delivery.
+            raise RuntimeError('Tether could not check this tab, so it changed nothing. Try again.') from exc
     for field in ('pane', 'session', 'source', 'target', 'worker', 'reviewer'):
         pane = body.get(field)
         if isinstance(pane, str) and re.fullmatch(r'%[0-9]+', pane):
@@ -4520,7 +4539,8 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
         else:
             state['state'] = 'Working'
     if not asleep and agy_acp.is_acp(config):
-        data = dict(data, queued=agy_acp.chat_queue(config))  # the host holds the queue, not the agent (B1930)
+        queued, taken = agy_acp.chat_queue(config)  # the host holds the queue, not the agent (B1930)
+        data = dict(data, queued=queued, queue_taken=taken)
     elif config['agent'] == 'claude':
         transcript = config.get('transcript')
         queued = data.get('queued', ())
@@ -4705,7 +4725,8 @@ def change_signature(config):
             snap = sess.snapshot()
             acp_sig = (snap.get('instance'), snap.get('state'), snap.get('seq'),
                        tuple(p.get('approval_id') for p in snap.get('pending', [])),
-                       tuple((e.get('id'), e.get('held'), e.get('unsure')) for e in agy_acp.queue_entries(snap)))
+                       tuple((e.get('id'), e.get('held'), e.get('unsure')) for e in agy_acp.queue_entries(snap)),
+                       tuple(snap.get('taken') or ()))  # B1942: a message queued and taken back between two checks
     return (*parts, injected_prompts.revision(config), epoch, asleep, acp_sig)
 
 
@@ -6486,7 +6507,7 @@ class Handler(BaseHTTPRequestHandler):
                                   send=partial(agent_send, resume_check=resume_check),
                                   last_reply=last_reply, reply_cut=reply_cut, timeline=timeline, send_lock=SEND_LOCK, watching=watching,
                                   screen_write=screen_write, web_draft=partial(_web_draft, bounded=True),
-                                  user_prompt_at=task_user_prompt_at, last_turn=last_turn)
+                                  user_prompt_at=task_user_prompt_at, last_turn=last_turn, reread=reread_tabs)
                 return
             if self.path == '/mobile/api/preview':
                 try:
@@ -6694,6 +6715,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == '/mobile/api/merge':  # sidebar drag and drop: merge sessions, move or break out a pane
                 with pane_write():
+                    for pane in _merge_panes(body.get('source')):  # one can be a tab that still starts (B1796)
+                        pane_transition.check(pane)
                     noted = undo.record_merge(body.get('kind'), body.get('source'), body.get('target'))
                     moved = tmux_merge.merge(body.get('kind'), body.get('source'), body.get('target'), keep=body.get('keep'))
                     noted(moved)
@@ -6988,7 +7011,7 @@ class Handler(BaseHTTPRequestHandler):
                 acp_deadline = (arrived + (agy_acp.START_WORKTREE_TOTAL_TIMEOUT if made else agy_acp.START_TOTAL_TIMEOUT)
                                 if body.get('channel') == agy_acp.CHANNEL else None)
                 # stack: a new stack for the new tab (New stack with a first task). It goes away again when the start fails.
-                stack = None
+                stack = home = marker = None
                 # Making a worktree takes a while, so read the list again, before the lock.
                 with worktrees.keeping(made), nullcontext(current_sessions() if made else entries) as entries, pane_write():
                     if acp_deadline is not None and acp_deadline - time.monotonic() <= 0:
@@ -6996,29 +7019,37 @@ class Handler(BaseHTTPRequestHandler):
                     if made or generation != SESSIONS_GENERATION[0]:
                         entries = reread_tabs(entries, [entry['id']])
                         entry = delegate.validate(body, entries)
+                    if 'stack' in body or 'group' in body:
+                        home = groups.pane_session(entry['id'])  # a direct start frees the lock: the tab can move or close
                     if 'stack' in body:
-                        stack = groups.create(groups.pane_session(entry['id']), body['stack'], by_user=True)
+                        stack = groups.create(home, body['stack'], by_user=True)
                     elif 'group' in body:
-                        groups.check_group(groups.pane_session(entry['id']), body['group'])
+                        groups.check_group(home, body['group'])
                     launch_info = {}
                     try:
                         place = {'cwd': made['path'], 'worktree': made['branch']} if made else {'cwd': chosen} if chosen else {}
                         if stack or 'group' in body:
                             place['group'] = stack['id'] if stack else body['group']
+                            if place['group'] and acp_deadline is not None:  # the stack must stay while the host starts
+                                marker = groups.start_begin(home, place['group'])
                         pane, name = delegate.start(entry, body, folder if folder and os.path.isdir(folder) else str(paths.HOME),
                                                     run=subprocess.run, recent=lambda: marked_snapshot(entry).get('messages') or [],
                                                     by_user=True,
-                                                    **({'deadline': acp_deadline, 'send_lock': SEND_LOCK} if acp_deadline is not None else {}),
+                                                    **({'deadline': acp_deadline, 'send_lock': SEND_LOCK,
+                                                        'reread': partial(reread_tabs, entries)} if acp_deadline is not None else {}),
                                                     **({'entries': entries, 'launch_info': launch_info, **({'worktree_handle': made} if made else {})}
                                                        if body.get('agent') == 'antigravity' else {}),
                                                     **place)
                     except Exception:
                         if stack:
                             try:
-                                groups.remove(groups.pane_session(entry['id']), stack['id'])
+                                groups.remove(home, stack['id'])
                             except (groups.GroupError, OSError, subprocess.SubprocessError):
                                 pass
                         raise
+                    finally:
+                        if marker is not None:
+                            agent_tabs._end_start(home, marker, subprocess.run)
                 warning = (antigravity_accounts.mismatch_warning(entries)
                            if body.get('agent') == 'antigravity' and antigravity_provider._choice()[0] == 'google'
                            else None)
@@ -7666,6 +7697,7 @@ class Handler(BaseHTTPRequestHandler):
                     # A header proves nothing: Mak-only side effects also need the socket proof. Without it the message still goes.
                     if self.path == '/mobile/api/message' and not shell_mode and is_mak and _mak_reply(self.headers, message, config['agent']):
                         resume['on_sent'] = partial(_restart_saved_review, config, self.headers)
+                    agy_acp.take_sent_queue_id()  # B1942: drop an id a failed earlier send left on this thread
                     try:
                         with nullcontext() if is_mak else _agent_delivery(config):
                             delivery = send_text(config, message, user=is_mak, **resume)
@@ -7693,6 +7725,9 @@ class Handler(BaseHTTPRequestHandler):
                             op_settled = True
                         raise
                     payload = {'accepted': True, 'delivery': delivery}
+                    queue_id = agy_acp.take_sent_queue_id()
+                    if queue_id is not None:  # B1942: the page binds its bubble to this host entry
+                        payload['queue_id'] = queue_id
                     if op_id is not None:
                         payload['op_id'] = op_id
                     if op_claimed:  # before any other step: a later failure must not release a delivered send
@@ -8171,7 +8206,7 @@ if __name__ == '__main__':
     REMINDERS.start()  # its own thread: a failing session scan never delays a reminder
     outcome_store = outcomes.Store()
     watch_runner = watches.Runner(
-        watches.Store(), entries=current_sessions, fresh=fresh_sessions, reread=partial(reread_tabs, cached=False),
+        watches.Store(), entries=current_sessions, fresh=fresh_sessions, reread=reread_tabs,
         tmux_id=watch_tmux_id, status=shared_status, fresh_status=fresh_status, lock=SEND_LOCK,
         submit_locked=submit_locked, track=tracked_tether_delivery,
         send_gap=review_links.SEND_GAP, draft=_chat_draft,

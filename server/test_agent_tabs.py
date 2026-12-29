@@ -1037,7 +1037,7 @@ class AgentTabsTests(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertIn(made['path'], reply['error'])
         self.assertIn('That session has ended', reply['error'])
-        self.run.assert_not_called()
+        self.assertEqual([args.args[0][1] for args in self.run.call_args_list], ['display-message'])  # is the pane gone?
 
     def test_worktree_cwd_override_and_missing_folder_fallback(self):
         made = {'branch': 'feature/tab', 'path': str(self.root)}
@@ -1507,7 +1507,8 @@ class AgentTabsTests(unittest.TestCase):
         self.link(worker='%13', reviewer='%12')
         self.fresh.return_value = [dict(self.entries[0], thread='3c4a9a50-2c1e-4c5f-9b67-8d1f0e2a7b11'),
                                    *self.entries[1:]]
-        result, _ = self.close()
+        with patch.object(server, 'reread_tabs', side_effect=lambda entries, panes: entries):
+            result, _ = self.close()
         self.assertEqual(result[0], 400)
         self.assertEqual(self.kills(), [])
         self.fresh.assert_called()

@@ -1385,6 +1385,23 @@ class QueueTest(unittest.TestCase):
         end_turn(host)
         self.assertEqual(prompts(host), ['first', 'two'])
         self.assertEqual(take(host, message=two).code, 'stale')
+        # B1942: the snapshot and each queue event name what was taken back, never what was sent
+        self.assertEqual(host.snapshot()['taken'], [one])
+        self.assertEqual(events(host, 'queue')[-1]['taken'], [one])
+
+    def test_taken_back_ids_keep_the_last_ones(self):
+        host = queue_host(self)
+        go(host, 'first')
+        ids = []
+        for n in range(agy_acp_host.TAKEN_IDS + 2):
+            ids.append(later(host, f'm{n}').result['id'])
+            take(host, message=ids[-1])
+        later(host, 'held one')
+        call(host, host.cancel, 'Tether', host.tether, turn_token=token(host))
+        end_turn(host, {'stopReason': 'cancelled'})
+        held = host.queue[0]['id']
+        take(host, held=True)
+        self.assertEqual(host.snapshot()['taken'], ids[3:] + [held])
 
     def test_a_message_that_goes_out_now_cannot_be_cancelled(self):
         host = queue_host(self)

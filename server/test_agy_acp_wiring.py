@@ -111,6 +111,7 @@ class _FakeHostServer:
         self.config_options = json.loads(json.dumps(CONFIG_OPTIONS))
         self.received = []
         self.queue = None  # a list: this host can queue messages (B1930)
+        self.taken = None  # a list: this host names the messages taken back (B1942)
         self.last_turn = None
         self.lose_prompt_reply = False  # take the prompt, then drop the connection without an answer
         self._stop = threading.Event()
@@ -148,6 +149,7 @@ class _FakeHostServer:
             'seq': len(self.received),
             'last_turn': self.last_turn,
             **({} if self.queue is None else {'queue': self.queue}),
+            **({} if self.taken is None else {'taken': self.taken}),
         }
 
     def _serve(self):
@@ -184,6 +186,8 @@ class _FakeHostServer:
                         taken = [e for e in self.queue if (e['held'] if req.get('held') else e['id'] == req.get('message'))]
                         if taken or req.get('held'):
                             self.queue = [e for e in self.queue if e not in taken]
+                            if self.taken is not None:
+                                self.taken += [e['id'] for e in taken]
                             reply = {'id': rid, 'ok': True, 'result': {'text': '\n\n'.join(e['text'] for e in taken),
                                                                        'unsure': any(e['unsure'] for e in taken)}}
                         else:
@@ -703,7 +707,7 @@ class QueueAdapterTests(unittest.TestCase):
 
     def queued(self):
         self.pool.connect('%42', expected_instance=self.host.instance).snapshot(fresh=True)
-        return agy_acp.chat_queue(self.entry, pool=self.pool)
+        return agy_acp.chat_queue(self.entry, pool=self.pool)[0]
 
     def test_a_message_sent_mid_turn_is_queued_and_taken_back_by_id(self):
         proof = {}
@@ -716,6 +720,28 @@ class QueueAdapterTests(unittest.TestCase):
         with self.assertRaises(agy_acp.HostStale):  # given out once
             agy_acp.unqueue(self.entry, id='q0', pool=self.pool)
         self.assertEqual([e['text'] for e in self.queued()], ['two'])
+
+    def test_a_queued_send_names_its_host_id_once(self):
+        agy_acp.take_sent_queue_id()
+        agy_acp.send_prompt(self.entry, 'ok', pool=self.pool)
+        agy_acp.send_prompt(self.entry, 'ok', pool=self.pool)  # equal text: its own id, not the first entry's
+        self.assertEqual(agy_acp.take_sent_queue_id(), 'q1')
+        self.assertIsNone(agy_acp.take_sent_queue_id())
+        self.host.state, self.host.turn = 'idle', None
+        self.host.queue = []
+        agy_acp.send_prompt(self.entry, 'now', pool=self.pool)  # sent at once: no queue id
+        self.assertIsNone(agy_acp.take_sent_queue_id())
+
+    def test_the_chat_names_the_messages_taken_back(self):
+        agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
+        agy_acp.unqueue(self.entry, id='q0', pool=self.pool)
+        self.assertEqual(self.queued(), [])
+        self.assertEqual(agy_acp.chat_queue(self.entry, pool=self.pool)[1], [])  # a host from before B1942
+        self.host.taken = []
+        agy_acp.send_prompt(self.entry, 'two', pool=self.pool)
+        agy_acp.unqueue(self.entry, id='q0', pool=self.pool)
+        self.queued()
+        self.assertEqual(agy_acp.chat_queue(self.entry, pool=self.pool), ([], ['q0']))
 
     def test_a_queue_of_another_conversation_is_not_shown(self):
         agy_acp.send_prompt(self.entry, 'one', pool=self.pool)
@@ -801,7 +827,7 @@ class QueueAdapterTests(unittest.TestCase):
             self.assertEqual(sum(r['op'] == 'prompt' for r in self.host.received), prompts)  # never ahead of 'one'
             self.assertEqual(agy_acp._with_held(self.entry, {}, {'state': 'Idle'})['closeHold'], 'unsent')
             self.assertIsNone(agy_acp.finished_at(self.entry, pool=self.pool))
-            self.assertEqual(agy_acp.chat_queue(self.entry, pool=self.pool), [])
+            self.assertEqual(agy_acp.chat_queue(self.entry, pool=self.pool)[0], [])
         self.assertEqual([e['text'] for e in self.queued()], ['one'])
 
     def test_stop_does_not_run_when_the_hold_cannot_be_saved(self):
@@ -896,6 +922,14 @@ class QueueAdapterTests(unittest.TestCase):
                 seen.append(server.change_signature(self.entry))
             self.assertEqual(server.change_signature(self.entry), seen[-1])
         self.assertEqual(len(set(seen)), 4)
+
+    def test_an_open_stream_sees_a_message_queued_and_taken_back_between_two_checks(self):
+        session = self.pool.connect('%42', expected_instance=self.host.instance)
+        with mock.patch.object(agy_acp, 'POOL', self.pool):
+            session._on_event({'type': 'queue', 'queue': [], 'taken': []})
+            before = server.change_signature(self.entry)
+            session._on_event({'type': 'queue', 'queue': [], 'taken': ['q0']})
+            self.assertNotEqual(server.change_signature(self.entry), before)
 
     def test_a_tab_with_messages_is_not_finished(self):
         self.host.state, self.host.turn = 'idle', None
@@ -1249,6 +1283,22 @@ class ServerHttpRouteTests(unittest.TestCase):
                 else:
                     self.assertNotIn('code', first[1])
                     self.assertNotIn('replayed', again[1])
+
+    def test_a_queued_message_returns_its_host_id_to_the_page(self):
+        """B1942: the page binds its bubble to this id at once, so a Cancel elsewhere before its next read still clears it."""
+        self.host.state, self.host.queue = 'working', []
+        body = {'session': '%42', 'thread': self.host.session_id, 'message': 'ok'}
+        patcher = mock.patch.object(server, 'task_user_delivery')  # it reads the tmux pane
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with contextlib.redirect_stderr(io.StringIO()):
+            status, payload = self._post('/mobile/api/message', body)
+        self.assertEqual((status, payload.get('delivery'), payload.get('queue_id')), (200, 'queued', 'q0'), payload)
+        self.host.state, self.host.queue = 'idle', []
+        with contextlib.redirect_stderr(io.StringIO()):
+            status, payload = self._post('/mobile/api/message', dict(body, message='now'))
+        self.assertEqual(status, 200, payload)
+        self.assertNotIn('queue_id', payload)
 
     def test_acp_ask_answer_route_and_key_refusal(self):
         self.host.pending = [{
@@ -1758,7 +1808,8 @@ class ReviewR1RegressionTests(unittest.TestCase):
             look('ready')
             return Session()
 
-        entry = {'id': '%1', 'agent': 'claude', 'thread': '11111111-2222-3333-4444-555555555555', 'writable': True}
+        entry = {'id': '%1', 'agent': 'claude', 'thread': '11111111-2222-3333-4444-555555555555', 'writable': True,
+                 'transcript': '/none.jsonl'}
         body = {'session': '%1', 'thread': entry['thread'], 'agent': 'antigravity', 'channel': 'acp', 'message': 'Task'}
         run = lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
         with mock.patch.object(agy_acp, 'settings_path_for', return_value=settings), \
@@ -1778,7 +1829,32 @@ class ReviewR1RegressionTests(unittest.TestCase):
             with lock, self.assertRaisesRegex(RuntimeError, 'refused'):
                 delegate.start(entry, body, str(work), run=run, send_lock=lock)
             self.assertEqual(seen, [*waiting, ('close', True, None)])  # the close has the lock again
+            # A review link needs the source tab as it was before the wait. The new tab closes otherwise.
+            answer, review = {'ok': True}, dict(body, review='new')
+            for name, source, ok in (('same', entry, True), ('closed', None, False),
+                                     ('other chat', dict(entry, thread='new'), False)):
+                with self.subTest(name), mock.patch.object(delegate.review_links, 'add') as add, lock:
+                    seen.clear()
+
+                    def reread(panes):
+                        self.assertEqual((panes, lock.locked()), (['%1'], True))
+                        return [source] if source else []
+                    if ok:
+                        delegate.start(entry, review, str(work), run=run, send_lock=lock, reread=reread)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'closed or changed its chat'):
+                            delegate.start(entry, review, str(work), run=run, send_lock=lock, reread=reread)
+                    self.assertEqual((add.called, seen[2:]), (ok, [] if ok else [('close', True, None)]))
         self.assertFalse(lock.locked())
+
+    def test_the_start_lease_lasts_until_the_lock_is_back(self):
+        # A lease with a time limit could end while this waits for the lock, and a send would reach a half-made tab.
+        lock = send_timing.SendLock()
+        with mock.patch.object(pane_transition, 'claim', wraps=pane_transition.claim) as claim, lock:
+            with delegate.starting('%88', lock):
+                self.assertEqual(pane_transition.reason('%88'), pane_transition.STARTING)
+            self.assertIsNone(pane_transition.reason('%88'))
+        self.assertEqual(claim.call_args.args[2], float('inf'))
 
     def test_r1_14_audit_resolve_actor_preserves_acp_channel_on_deferred_close(self):
         # Deferred self-close passes an already captured actor with tab + agent + channel after the pane closed.

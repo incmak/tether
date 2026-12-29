@@ -73,6 +73,7 @@ MAX_LINE = 1 << 20
 MAX_PROMPT_CHARS = 100_000
 MAX_QUEUE = 20  # messages that may wait for the turn to end
 QUEUE_BYTES = 256 << 10  # their size as JSON: the snapshot must fit one socket message
+TAKEN_IDS = 50  # ids of the last queued messages taken back unsent: a page that sent one stops showing Sending (B1942)
 EVENT_BUFFER = 2000
 EVENT_BYTES = 8 << 20
 MAX_UPDATE_BYTES = 256 << 10
@@ -766,6 +767,7 @@ class Host:
         self.turn = None  # {'token', 'started_at', 'sent', 'cancelling'}
         self.pending = {}  # request id -> entry; each entry names the turn it belongs to
         self.queue = []  # messages sent while the agent worked (B1930); see _queue_prompt
+        self.taken = collections.deque(maxlen=TAKEN_IDS)  # ids that unqueue gave back, oldest first (B1942)
         self.last_turn = None  # how the last turn ended: {'token', 'stop_reason', 'error', 'ended_at'} (B1477)
         self.poisoned = set()  # (type, id) of request ids that agy sent twice in this turn
         self.tool_titles = {}
@@ -925,6 +927,7 @@ class Host:
             'tasks': [dict(task) for task in self.tasks.values()],
             'seq': self.seq, 'last_turn': dict(self.last_turn) if self.last_turn else None,
             'queue': self.public_queue(),  # Tether also reads from this key that the host can queue
+            'taken': list(self.taken),
         }
 
     def public_queue(self):
@@ -2078,7 +2081,7 @@ class Host:
         return {'queued': True, 'id': entry['id']}
 
     def _emit_queue(self):
-        self.emit({'type': 'queue', 'queue': self.public_queue()})
+        self.emit({'type': 'queue', 'queue': self.public_queue(), 'taken': list(self.taken)})
 
     def _send_next(self):
         """Send the first queued message when nothing runs. Each pump calls this after it applied all input."""
@@ -2129,6 +2132,7 @@ class Host:
                 raise OpError('busy', f'{self.name} is receiving this message now.')
         if taken:
             self.queue = [entry for entry in self.queue if entry not in taken]
+            self.taken.extend(entry['id'] for entry in taken)  # not sent: the page that sent one drops its bubble
             self._save_queue()
             self._emit_queue()
         return {'text': '\n\n'.join(entry['text'] for entry in taken), 'unsure': any(entry['unsure'] for entry in taken)}

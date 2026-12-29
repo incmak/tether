@@ -10,7 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import agent_tab_cli
 import agent_tabs
@@ -1313,6 +1313,7 @@ class EndpointTests(unittest.TestCase):
                 entries[0] = dict(entries[0], thread='changed')
                 return made
             with patch.object(server, 'current_sessions', side_effect=lambda: entries), \
+                    patch.object(server, 'reread_tabs', side_effect=lambda listed, panes: listed), \
                     patch.object(server, 'agent_folder', return_value=folder), \
                     patch.object(server.worktrees, 'from_body', side_effect=make) as create, \
                     patch.object(delegate, 'start') as start:
@@ -1394,6 +1395,27 @@ class EndpointTests(unittest.TestCase):
             start.side_effect = OSError('tmux failed')
             self.assertEqual(self.request(body(stack='Login'))[0], 503)
             remove.assert_called_once_with('$4', 'g0123abcd')
+
+    def test_a_direct_start_keeps_its_stack_and_the_session_from_before_the_wait(self):
+        # B1796: other work runs while the host starts, so the source tab can move or close before a failure.
+        stack = {'id': 'g0123abcd', 'name': 'Login'}
+        for outcome, status in ((('%13', 'task'), 201), (OSError('host failed'), 503)):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(server, 'sessions', return_value=[entry()]), \
+                    patch.object(server, 'agent_folder', return_value=folder), \
+                    patch.object(server.groups, 'pane_session', side_effect=['$4', server.groups.GroupError(400, 'gone')]), \
+                    patch.object(server.groups, 'create', return_value=stack), \
+                    patch('claude_acp.refusal', return_value=''), \
+                    patch.object(server.groups, 'start_begin', return_value='mark') as begin, \
+                    patch.object(server.groups, 'start_end') as end, \
+                    patch.object(server.groups, 'remove') as remove, \
+                    patch.object(delegate, 'start', side_effect=[outcome]) as start:
+                reply = self.request(body(agent='claude', channel='acp', stack='Login'))
+                self.assertEqual(reply[0], status, reply)
+                begin.assert_called_once_with('$4', 'g0123abcd')
+                self.assertEqual(end.call_args.args[:2], ('$4', 'mark'))
+                self.assertEqual(remove.call_args_list, [] if status == 201 else [call('$4', 'g0123abcd')])
+                self.assertIs(start.call_args.kwargs['reread'].func, server.reread_tabs)
 
     def test_existing_group_is_checked_and_passed(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(server, 'sessions', return_value=[entry()]), \

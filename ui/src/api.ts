@@ -429,6 +429,8 @@ export interface ChatData {
   // Prompts waiting in Claude's input queue or Codex's pending input preview, from any sender.
   // null: Tether could not read Codex's screen, so the queue is unknown.
   queued?: QueueEntry[] | null
+  // B1942, direct tabs: the ids of the last queued messages that a device took back unsent. A sent one is never here.
+  queue_taken?: string[]
   sending?: boolean  // B1625, only with sends=1: the server still has a send to this pane open, or it ended in the last 5 s
   // B1659, only with sends=1: the ids of sends to this pane that may have reached the agent. The list is complete for
   // sends after enteredSince (server time, ms); a restart of the server clears it.

@@ -783,6 +783,19 @@ class RestartRouteTests(unittest.TestCase):
             self.assertNotIn('restart', self.post(self.headers, body, '/mobile/api/merge')[1])
             listed.assert_not_called()
 
+    def test_a_merge_waits_for_a_tab_that_still_starts(self):
+        lease = server.pane_transition.claim('%8', server.pane_transition.STARTING, 60)
+        self.addCleanup(lease.release)
+        listed = Mock(returncode=0, stdout='%7\n%8\n')
+        with patch.object(server.tmux_merge, 'merge') as merge, patch.object(server.undo, 'record_merge'), \
+                patch.object(server.subprocess, 'run', return_value=listed) as run:
+            for kind, source in (('pane', '%8'), ('session', '$3')):
+                with self.subTest(kind=kind):
+                    self.assertEqual(self.post(self.headers, {'kind': kind, 'source': source, 'target': '$2'},
+                                               '/mobile/api/merge')[:2], (409, {'error': server.pane_transition.STARTING}))
+            self.assertIn('$3:', run.call_args.args[0])
+        merge.assert_not_called()
+
     def test_quick_move_reply_binds_the_restart_offer_to_the_tab_chat(self):
         body = {'pane': '%7', 'session': '$2', 'group': ''}
         place = {'session': '$2', 'group': '', 'sessionName': 'Beta', 'groupName': ''}

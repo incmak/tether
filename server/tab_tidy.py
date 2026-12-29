@@ -567,7 +567,7 @@ DIALOGS = {'codex-app-signin': 'app-signin', 'codex-rate-nudge': 'rate-nudge'}
 NUDGE_WAIT = 5  # seconds for Codex to show its input box after "Keep current model"
 
 
-def _pass_rate_nudge(target, detail, *, record, role, run, capture, screen_write, body, fresh, status, sleep,
+def _pass_rate_nudge(caller, target, detail, *, record, role, via, run, capture, screen_write, body, fresh, status, sleep,
                      timeline, last_turn, user_prompt_at, watching):
     """Before a close: on Codex's rate-limit model question (B1214), pick "Keep current model", the choice that changes
     nothing, then wait for the idle input box so the normal close reads its draft exactly. Returns the current target.
@@ -575,9 +575,16 @@ def _pass_rate_nudge(target, detail, *, record, role, run, capture, screen_write
     _capture_screen(target, run, capture, detail)
     if detail['screen'] != 'codex-rate-nudge':
         return target
-    current = next((entry for entry in fresh() if entry['id'] == target['id']), None)
-    if current is None or _tab_identity(current) != _tab_identity(target):  # target is from before the lock
+    entries = fresh()  # the rest of the list is from before the lock, and a key press cannot be taken back
+    current, live_caller = (next((entry for entry in entries if entry['id'] == tab['id']), None)
+                            for tab in (target, caller))
+    exists, live_record = helper_tabs.load(target['id'], run)
+    if (current is None or live_caller is None or _tab_identity(current) != _tab_identity(target)
+            or _tab_identity(live_caller) != _tab_identity(caller) or not exists or live_record != record):
         raise helper_tabs.Stale('The tab changed. Check the tab before closing it.')
+    if authority(live_caller, current, entries, record, run, via=via, action='close') != role:
+        raise helper_tabs.Stale('The tab changed. Check the tab before closing it.')
+    target = current
     # A close that will refuse must not write to the terminal. Run every close check that needs no screen first, as if
     # the question were gone: the viewer, the conversation, and the coordinator's finished check. close() runs them
     # all again on the idle screen.
@@ -596,7 +603,8 @@ def _pass_rate_nudge(target, detail, *, record, role, run, capture, screen_write
 
 
 def act(body, *, via, lock, fresh, run, status, timeline, last_turn, user_prompt_at, watching, web_draft, screen_write,
-        capture=None, write_note=None, clock=time.time, sleep=time.sleep):
+        capture=None, write_note=None, clock=time.time, sleep=time.sleep, reread=None):
+    """reread(entries, panes): the list with those panes read again (server.reread_tabs)."""
     pane = helper_tabs._pane(body)
     action, source = body['action'], body.get('session')
     detail = dict(action=action, outcome='refused', case=None, screen=None, digest=None, caller=source,
@@ -604,9 +612,11 @@ def act(body, *, via, lock, fresh, run, status, timeline, last_turn, user_prompt
     try:
         # close() reads the list again right before the kill and compares both tabs with this one, so this scan of
         # every tab does not need the lock, which every chat send waits for (B1796). dismiss() has no second read.
+        # Only the two tabs are read again under the lock: a close that will refuse must not save a draft note.
         listed = fresh() if action == 'close' else None
         with lock, ExitStack() as stack:
-            entries = fresh() if listed is None else listed
+            entries = (fresh() if listed is None else listed if reread is None
+                       else reread(listed, [source, pane]))
             by_pane = {entry['id']: entry for entry in entries}
             caller, target = by_pane.get(source), by_pane.get(pane)
             if target is not None:
@@ -625,7 +635,7 @@ def act(body, *, via, lock, fresh, run, status, timeline, last_turn, user_prompt
                 result = dismiss(target, detail, run=run, capture=capture, screen_write=screen_write, body=body)
             else:
                 if target['agent'] == 'codex':
-                    target = _pass_rate_nudge(target, detail, record=record, role=role, run=run, capture=capture,
+                    target = _pass_rate_nudge(caller, target, detail, record=record, role=role, via=via, run=run, capture=capture,
                                               screen_write=screen_write, body=body, fresh=fresh, status=status,
                                               sleep=sleep, timeline=timeline, last_turn=last_turn,
                                               user_prompt_at=user_prompt_at, watching=watching)

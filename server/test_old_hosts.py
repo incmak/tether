@@ -1,5 +1,6 @@
 import unittest_isolated  # noqa: F401
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -162,6 +163,19 @@ class UpgradeTests(unittest.TestCase):
         self.scan_after(61)
         self.assertEqual(self.updates, ['%42'])
         self.assertEqual(reasons, [None, None, old_hosts.UPDATING])  # the last scan runs under the lease
+
+    def test_an_error_in_the_last_read_ends_the_lease(self):
+        def scan():
+            if pane_transition.reason('%42') is not None:
+                raise subprocess.TimeoutExpired('tmux', 5)
+            return self.entries
+        self.watcher = old_hosts.Watcher(entries=scan, lock=threading.Lock(), draft=lambda e: '', changed=lambda: None,
+                                         clock=self.clock, update=self.update)
+        self.scan_after(0)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.scan_after(61)
+        self.assertEqual(self.updates, [])
+        self.assertIsNone(pane_transition.reason('%42'))
 
     def test_an_unreadable_queue_file_stops_the_update(self):
         (paths.acp_runtime() / 'tether-held.json').write_text('{not json')
