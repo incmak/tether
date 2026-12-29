@@ -223,13 +223,13 @@ class TidyTests(unittest.TestCase):
         self.events.append('screen lock')
         yield
 
-    def act(self, action='close', via='coordinator', pane='%2'):
+    def act(self, action='close', via='coordinator', pane='%2', **extra):
         return tab_tidy.act({'action': action, 'session': '%1', 'pane': pane}, via=via, lock=self.lock,
                             fresh=self.fresh, run=self.run_tmux, status=self.status, capture=self.capture,
                             timeline=self.timeline, last_turn=self.last_turn, watching=self.watching,
                             user_prompt_at=self.user_prompt_at,
                             web_draft=self.web_draft, write_note=self.write_note, clock=lambda: 0,
-                            screen_write=self.screen_write, sleep=lambda _: None)
+                            screen_write=self.screen_write, sleep=lambda _: None, **extra)
 
     def record_detail(self, outcome):
         rows = [row.kwargs for row in self.audit.call_args_list
@@ -645,6 +645,46 @@ class TidyTests(unittest.TestCase):
                 self.close.assert_not_called()
                 self.assertEqual(self.events, [])
                 self.assertEqual(self.record_detail('refused')['screen'], 'codex-rate-nudge')
+
+    def test_close_presses_no_key_when_the_tab_changed_before_the_lock(self):
+        self.rate_nudge()
+        self.fresh.side_effect = (self.entries, [self.caller, dict(self.target, owner_pid=42)])
+        with self.assertRaisesRegex(helper_tabs.Stale, 'The tab changed'):
+            self.act()
+        self.choose.assert_not_called()
+        self.assertEqual(self.events, [])
+
+    def test_close_presses_no_key_when_its_caller_or_authority_changed_before_the_lock(self):
+        other = dict(self.caller, thread='99999999-9999-4999-8999-999999999999')
+        later = dict(self.record, sent_at=2)
+        for name, entries, records in (('caller', [other, self.target], [self.record, self.record]),
+                                       ('caller gone', [self.target], [self.record, self.record]),
+                                       ('helper record', self.entries, [self.record, later])):
+            with self.subTest(name):
+                self.setUp()
+                self.rate_nudge()
+                if name != 'helper record':
+                    entries = [entry if entry['id'] == '%1' else self.target for entry in entries]
+                self.fresh.side_effect = (self.entries, entries)
+                self.load.side_effect = [(True, record) for record in records]
+                with self.assertRaisesRegex(helper_tabs.Stale, 'The tab changed'):
+                    self.act()
+                self.choose.assert_not_called()
+                self.assertEqual(self.events, [])
+
+    def test_close_saves_no_draft_note_for_a_tab_that_ended_before_the_lock(self):
+        self.draft.return_value = ['half a message']
+        self.web_draft.return_value = 'half a message'
+        reads = []
+
+        def reread(entries, panes):
+            reads.append((entries, panes))
+            return [self.caller]
+        with patch.object(self, 'write_note') as note, self.assertRaisesRegex(ValueError, 'ended'):
+            self.act(reread=reread)
+        self.assertEqual(reads, [(self.entries, ['%1', '%2'])])
+        note.assert_not_called()
+        self.close.assert_not_called()
 
     def test_close_presses_no_key_on_a_changed_rate_nudge(self):
         self.rate_nudge()

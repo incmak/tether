@@ -4,6 +4,7 @@ import time
 
 WAKING = 'This tab is waking. Try again in a moment.'
 SLEEPING = 'This tab is going to sleep.'
+STARTING = 'This tab is starting. Try again in a moment.'
 COMMAND = 'A command is still running in this tab.'
 _lock = Lock()
 _leases = {}

@@ -29,10 +29,12 @@ import delegate
 import held_messages
 import helper_close
 import model_picker
+import pane_transition
 import paths
 import projects
 import push
 import restart_tab
+import send_timing
 import server
 import task_tree_answer
 import terminal_input
@@ -1783,6 +1785,77 @@ class ReviewR1RegressionTests(unittest.TestCase):
                 delegate.start(entry, body, str(work), run=fake_run)
         self.assertEqual(closed, ['%88'])
 
+    def test_a_direct_start_lets_other_sends_run_while_the_host_starts(self):
+        # B1796: the wait takes up to 28 s, and every chat send waits for the send lock.
+        work = self.rdir / 'work'
+        work.mkdir()
+        settings = self.rdir / 'settings.json'
+        settings.write_text(json.dumps({'trustedWorkspaces': [os.path.realpath(work)]}))
+        lock, seen = send_timing.SendLock(), []
+
+        def look(step):
+            seen.append((step, lock.locked(), pane_transition.reason('%88')))
+
+        class Session:
+            def snapshot(self):
+                return {'session_id': 's1'}
+
+            def call(self, *_a, **_kw):
+                look('prompt')
+                return answer
+
+        def ready(*_a, **_kw):
+            look('ready')
+            return Session()
+
+        entry = {'id': '%1', 'agent': 'claude', 'thread': '11111111-2222-3333-4444-555555555555', 'writable': True,
+                 'transcript': '/none.jsonl'}
+        body = {'session': '%1', 'thread': entry['thread'], 'agent': 'antigravity', 'channel': 'acp', 'message': 'Task'}
+        run = lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
+        with mock.patch.object(agy_acp, 'settings_path_for', return_value=settings), \
+                mock.patch.object(antigravity_provider, 'launch', return_value=None), \
+                mock.patch.object(antigravity_provider, 'status', return_value={'agy_installed': True}), \
+                mock.patch.object(delegate, 'new_window_after', return_value='%88'), \
+                mock.patch.object(agy_acp, 'wait_ready', side_effect=ready), \
+                mock.patch.object(delegate.helper_close, 'close_pane', side_effect=lambda *_: look('close')):
+            answer = {'ok': True}
+            with lock:
+                self.assertEqual(delegate.start(entry, body, str(work), run=run, send_lock=lock)[0], '%88')
+                self.assertTrue(lock.locked())
+            waiting = [('ready', False, pane_transition.STARTING), ('prompt', False, pane_transition.STARTING)]
+            self.assertEqual(seen, waiting)
+            seen.clear()
+            answer = {'ok': False, 'error': 'refused'}
+            with lock, self.assertRaisesRegex(RuntimeError, 'refused'):
+                delegate.start(entry, body, str(work), run=run, send_lock=lock)
+            self.assertEqual(seen, [*waiting, ('close', True, None)])  # the close has the lock again
+            # A review link needs the source tab as it was before the wait. The new tab closes otherwise.
+            answer, review = {'ok': True}, dict(body, review='new')
+            for name, source, ok in (('same', entry, True), ('closed', None, False),
+                                     ('other chat', dict(entry, thread='new'), False)):
+                with self.subTest(name), mock.patch.object(delegate.review_links, 'add') as add, lock:
+                    seen.clear()
+
+                    def reread(panes):
+                        self.assertEqual((panes, lock.locked()), (['%1'], True))
+                        return [source] if source else []
+                    if ok:
+                        delegate.start(entry, review, str(work), run=run, send_lock=lock, reread=reread)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'closed or changed its chat'):
+                            delegate.start(entry, review, str(work), run=run, send_lock=lock, reread=reread)
+                    self.assertEqual((add.called, seen[2:]), (ok, [] if ok else [('close', True, None)]))
+        self.assertFalse(lock.locked())
+
+    def test_the_start_lease_lasts_until_the_lock_is_back(self):
+        # A lease with a time limit could end while this waits for the lock, and a send would reach a half-made tab.
+        lock = send_timing.SendLock()
+        with mock.patch.object(pane_transition, 'claim', wraps=pane_transition.claim) as claim, lock:
+            with delegate.starting('%88', lock):
+                self.assertEqual(pane_transition.reason('%88'), pane_transition.STARTING)
+            self.assertIsNone(pane_transition.reason('%88'))
+        self.assertEqual(claim.call_args.args[2], float('inf'))
+
     def test_r1_14_audit_resolve_actor_preserves_acp_channel_on_deferred_close(self):
         # Deferred self-close passes an already captured actor with tab + agent + channel after the pane closed.
         captured = {'source': 'agent-cli', 'pane': '%42', 'tab': 'ACP Worker', 'agent': 'antigravity', 'channel': 'acp'}
@@ -2010,15 +2083,22 @@ class ReviewR2RegressionTests(unittest.TestCase):
         handler.respond = lambda status, payload, *_a, **_kw: responses.append((status, payload))
         handler.deny = lambda: False
 
+        held = []
+
+        def failed_start(*_a, **_kw):
+            held.append((server.SEND_LOCK.locked(), pane_transition.reason('%50')))
+            raise agy_acp.HostError('host exited')
+
         with mock.patch.object(server, 'choose', return_value=shell_entry), \
                 mock.patch.object(server, '_check_tab_write'), \
                 mock.patch.object(antigravity_provider, 'launch', return_value=None), \
                 mock.patch.object(agy_acp, 'settings_path_for', return_value=settings), \
                 mock.patch.object(terminal_input, 'idle_shell_prompt', return_value='$ '), \
-                mock.patch.object(agy_acp, 'wait_ready', side_effect=agy_acp.HostError('host exited')), \
-                mock.patch.object(agy_acp, 'close_host'), \
+                mock.patch.object(agy_acp, 'wait_ready', side_effect=failed_start), \
+                mock.patch.object(agy_acp, 'close_host', side_effect=lambda *_a, **_k: held.append(server.SEND_LOCK.locked())), \
                 mock.patch.object(server.subprocess, 'run', side_effect=fake_run):
             handler.do_POST()
+        self.assertEqual(held, [(False, pane_transition.STARTING), True])  # B1796: other sends run during the wait
         self.assertEqual(len(responses), 1)
         self.assertGreaterEqual(responses[0][0], 400)
         flat = [' '.join(str(x) for x in c) for c in tmux_calls]

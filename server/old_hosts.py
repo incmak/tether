@@ -103,24 +103,29 @@ class Watcher:
         pane = entry['id']
         self._retry[key] = self._clock() + BACKOFF  # also after a start that left an old host
         self._quiet.pop(key, None)
-        with self._lock:  # no send to this tab runs now, and none can start until the lease ends
+        with self._lock:  # no send to this tab runs now, and the lease lets none start until it ends
             try:
                 lease = pane_transition.claim(pane, UPDATING, LEASE)
             except pane_transition.Conflict:
                 return
-            try:  # check again: a send, a draft or a short turn may have come while this waited for the lock
-                self._changed()
-                entries = list(self._entries())
-                entry = next((row for row in entries if row['id'] == pane and row.get('thread') == entry.get('thread')
-                              and row.get('acp_instance') == entry.get('acp_instance')), None)
-                _sess, snap = agy_acp._require_session(entry, pool=self._pool, fresh=True, run=self._run) if entry else (None, {})
-                busy = bool(entry is None or snap.get('instance') != key[1] or self._busy(entry, snap, seq))
-            except (agy_acp.HostError, RuntimeError, OSError) as exc:
-                busy = exc
-            if busy:
+        # Check again: a send, a draft or a short turn may have come while this waited for the lock. Not under the lock:
+        # this reads every tab, and every chat send waits for the lock (B1796). The lease keeps sends away from this tab.
+        busy = True
+        try:
+            self._changed()
+            entries = list(self._entries())
+            entry = next((row for row in entries if row['id'] == pane and row.get('thread') == entry.get('thread')
+                          and row.get('acp_instance') == entry.get('acp_instance')), None)
+            _sess, snap = agy_acp._require_session(entry, pool=self._pool, fresh=True, run=self._run) if entry else (None, {})
+            busy = bool(entry is None or snap.get('instance') != key[1] or self._busy(entry, snap, seq))
+        except (agy_acp.HostError, RuntimeError, OSError) as exc:
+            busy = exc
+        finally:
+            if busy:  # also after an error that _loop logs: the lease must not outlive this check
                 lease.release()
-                _log(f'{pane} not updated: it changed{f": {busy}" if busy is not True else ""}')
-                return
+        if busy:
+            _log(f'{pane} not updated: it changed{f": {busy}" if busy is not True else ""}')
+            return
         try:
             reply = self._update(entry, entries, run=self._run, sleep=self._sleep)
         except (restart_tab.Refused, pane_transition.Conflict, agy_acp.HostError, OSError, RuntimeError,

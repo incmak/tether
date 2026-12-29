@@ -1197,12 +1197,17 @@ class RouteTests(unittest.TestCase):
                         status, state = ask(action, error)
                         self.assertIn(status, expected)
                         self.assertIsNone(state)
-        with self.assertLogs(bridge.LOG, 'WARNING'), patch.object(server, 'choose', side_effect=temporary[0]):
-            value = handler(bridge.ANSWER_PATH, dict(handle, session=ENTRY['id'], thread=ENTRY['thread'],
-                                                     choice='allow', requestId='tap'))
-            with patch.object(bridge, 'enabled', return_value=True), patch.object(bridge, 'pending', self.store):
+        # With a thread, the read under the send lock fails first (B1796). Without one, the bridge's own lookup fails.
+        for named, logs in (({'thread': ENTRY['thread']}, contextlib.nullcontext()),
+                            ({}, self.assertLogs(bridge.LOG, 'WARNING'))):
+            with self.subTest(named=named), logs, patch.object(server, 'choose', side_effect=temporary[0]), \
+                    patch.object(bridge, 'enabled', return_value=True), patch.object(bridge, 'pending', self.store):
+                value = handler(bridge.ANSWER_PATH, dict(handle, session=ENTRY['id'], choice='allow',
+                                                         requestId='tap', **named))
                 value.do_POST()
-        self.assertEqual(value.send_response.call_args.args[0], 503)
+                self.assertEqual(value.send_response.call_args.args[0], 503)
+                self.assertIn(b'Try again.', value.wfile.getvalue())
+                self.assertNotIn(b'delivery', value.wfile.getvalue())
         self.assertEqual(ask('poll'), (200, 'pending'))
         self.assertEqual(ask('poll', nonce='foreign-nonce-1234567890-abcdefg')[0], 409)
         self.answer(handle, 'allow')

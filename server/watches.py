@@ -675,9 +675,9 @@ class Runner:
 
     def __init__(self, store, *, entries, fresh, tmux_id, status, fresh_status, lock, submit_locked,
                  track, send_gap, clock=time.time, launch=_launch, draft=None,
-                 on_event=None, on_parked_wake=None):
+                 on_event=None, on_parked_wake=None, reread=None):
         self.store = store
-        self.entries, self.fresh, self.tmux_id = entries, fresh, tmux_id
+        self.entries, self.fresh, self.reread, self.tmux_id = entries, fresh, reread, tmux_id
         self.status = status
         self.fresh_status, self.lock, self.submit_locked = fresh_status, lock, submit_locked
         self.track, self.send_gap, self.clock, self.launch, self.draft = track, send_gap, clock, launch, draft
@@ -959,10 +959,12 @@ class Runner:
         last = data.get('pane_wakes', {}).get(f"{watch['tmux']}/{watch['pane']}", float('-inf'))
         return watch if now - last >= self.send_gap and self.tmux_id() == watch['tmux'] else None
 
-    def _ready_entry(self, watch):
-        """The watch's tab from a fresh read, when it is idle and can take a message."""
+    def _ready_entry(self, watch, listed=None):
+        """The watch's tab from a fresh read, when it is idle and can take a message. listed: the tab from an earlier
+        read, so only that tab is read again. A scan of every tab under SEND_LOCK holds up every send (B1796)."""
         pane, tmux = watch['pane'], watch['tmux']
-        entry = next((row for row in self.fresh() if row['id'] == pane), None)
+        rows = self.reread([listed], [pane]) if listed and self.reread and listed['id'] == pane else self.fresh()
+        entry = next((row for row in rows if row['id'] == pane), None)
         if (not entry or entry.get('agent') not in AGENTS or not entry.get('writable')
                 or entry.get('sleeping') or entry.get('ambiguous') or entry.get('pending_conversation')
                 or not entry.get('transcript') or self.tmux_id() != tmux):
@@ -1014,15 +1016,16 @@ class Runner:
         return False
 
     def _wake_possible(self, watch_id):
-        """Check the tab before SEND_LOCK. These reads can take seconds, and every chat send waits for that lock."""
+        """The tab, checked before SEND_LOCK, or None. These reads can take seconds, and every chat send waits for
+        that lock."""
         with self.store.locked() as data:
             watch = self._wake_due(data, watch_id)
             if watch is None:
-                return False
+                return None
             watch = dict(watch)
         entry = self._ready_entry(watch)
         if entry is None:
-            return False
+            return None
         try:
             self._refuse_draft(entry)
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
@@ -1031,11 +1034,12 @@ class Runner:
                 if current and (current['pane'], current['tmux']) == (watch['pane'], watch['tmux']):
                     self._send_failed(watch_id, current, exc)
                     self.store.save(data)
-            return False
-        return True
+            return None
+        return entry
 
     def _wake(self, watch_id):
-        if not self._wake_possible(watch_id):
+        listed = self._wake_possible(watch_id)
+        if listed is None:
             return
         # SEND_LOCK serializes pane writes and fresh status checks across Tether.
         if not self.lock.acquire(timeout=TICK):
@@ -1044,7 +1048,7 @@ class Runner:
             with self.store.locked() as data:
                 # The tab can change before the lock is ours, so check everything again.
                 watch = self._wake_due(data, watch_id)
-                entry = watch and self._ready_entry(watch)
+                entry = watch and self._ready_entry(watch, listed)
                 if not entry:
                     return
                 wire = ''

@@ -338,7 +338,8 @@ def _send_state(target, status):
 
 
 def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, last_reply, timeline,
-        send_lock=None, watching=None, web_draft=None, screen_write=None, user_prompt_at=None, last_turn=None, reply_cut=None):
+        send_lock=None, watching=None, web_draft=None, screen_write=None, user_prompt_at=None, last_turn=None, reply_cut=None,
+        reread=None):
     """One coordinator command from the tab `caller`. Returns (HTTP status, reply)."""
     action = body.get('action')
     if action in ('close', 'dismiss'):
@@ -349,7 +350,7 @@ def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, 
         return 200, tab_tidy.act(body, via='coordinator', lock=send_lock if send_lock is not None else lock,
                                  fresh=fresh, run=run, status=fresh_status, timeline=timeline, last_turn=last_turn,
                                  user_prompt_at=user_prompt_at, watching=watching, web_draft=web_draft,
-                                 screen_write=screen_write)
+                                 screen_write=screen_write, reread=reread)
     if caller.get('agent') not in AGENTS:
         raise ValueError('Only a Claude or Codex tab can be the coordinator.')
     pane, session, chat = caller['id'], caller.get('tmux_session'), caller.get('transcript')
@@ -416,7 +417,8 @@ def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, 
 
 
 def serve(handler, body, *, sessions, fresh, lock, run, status, fresh_status, send, last_reply, timeline,
-          send_lock=None, watching=None, web_draft=None, screen_write=None, user_prompt_at=None, last_turn=None, reply_cut=None):
+          send_lock=None, watching=None, web_draft=None, screen_write=None, user_prompt_at=None, last_turn=None, reply_cut=None,
+          reread=None):
     credential = handler.headers.get('X-Tether-Hook', '')
     if (not auth.is_loopback(handler.client_address[0]) or not credential
             or not hmac.compare_digest(credential.encode(), auth.session_value().encode())):
@@ -434,7 +436,7 @@ def serve(handler, body, *, sessions, fresh, lock, run, status, fresh_status, se
         handler.respond(*act(body, caller, entries, fresh=fresh, lock=lock, run=run, status=status,
                              fresh_status=fresh_status, send=send, last_reply=last_reply, timeline=timeline,
                              send_lock=send_lock, watching=watching, web_draft=web_draft, screen_write=screen_write,
-                             user_prompt_at=user_prompt_at, last_turn=last_turn, reply_cut=reply_cut))
+                             user_prompt_at=user_prompt_at, last_turn=last_turn, reply_cut=reply_cut, reread=reread))
 
 
 def message(events, mode):

@@ -445,6 +445,25 @@ class Endpoints(unittest.TestCase):
         self.assertFalse(self.server.apply_brief_name(self.entry, 'X'))
         self.assertEqual(self.names(), [])
 
+    def test_naming_reads_only_its_tab_under_the_send_lock(self):
+        # B1796: a scan of every tab can take seconds, and every chat send waits for that lock.
+        def scan(*_, **__):
+            self.assertFalse(self.server.SEND_LOCK.locked())
+            return [self.entry]
+
+        def read(pane, thread, *, cached):
+            self.assertTrue(self.server.SEND_LOCK.locked())
+            self.assertEqual((pane, cached), ('%12', False))
+            return live
+        with mock.patch.object(self.server, 'current_sessions', side_effect=scan), \
+                mock.patch.object(self.server, 'send_target', side_effect=read):
+            for live in (dict(self.entry, thread=OTHER), dict(self.entry, agent_name='From /rename')):
+                self.assertFalse(self.server.apply_brief_name(self.entry, 'X'))
+            self.assertEqual(self.names(), [])
+            live = self.entry
+            self.assertTrue(self.server.apply_brief_name(self.entry, 'X'))
+        self.assertEqual(len(self.names()), 1)
+
     def test_a_name_the_user_cleared_is_not_replaced(self):
         self.assertEqual(self.request('/mobile/api/pane-name', {'pane': '%12', 'name': ''})[0], 200)
         command, = [argv for argv in self.calls if '@chat_name_by' in argv]

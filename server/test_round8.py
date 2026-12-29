@@ -149,7 +149,7 @@ class PaneGuardTests(unittest.TestCase):
               for action in ('register', 'poll', 'retire')],
         ]
 
-        def select(*, allow_stale=True):
+        def select(*, allow_stale=True, refresh=False):
             self.assertFalse(allow_stale, 'guarded pane resolution permits a stale list')
             return [ENTRY]
 
@@ -164,7 +164,8 @@ class PaneGuardTests(unittest.TestCase):
                         patch.object(server, 'live_status', return_value={'state': 'Idle'}), \
                         patch.object(server.subprocess, 'run') as run:
                     handler.do_POST()
-                    sessions.assert_called_once_with(allow_stale=False)
+                    # A bound write reads before the send lock and again under it (B1796). select() refuses a stale read.
+                    self.assertIn(sessions.call_count, (1, 2))
                     run.assert_not_called()
 
     def make_persistent_store(self, path):

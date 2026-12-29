@@ -267,7 +267,7 @@ class AgentTabsTests(unittest.TestCase):
     def test_browser_and_agent_link_use_same_function_under_send_lock(self):
         def link_pair(body, entries, last_reply, *, reset=False):
             self.assertTrue(server.SEND_LOCK.locked())
-            self.assertIs(entries, self.entries)
+            self.assertEqual(entries, self.entries)
             self.assertIs(last_reply, self.reply)
             return {'linked': True}
         with patch.object(agent_tabs, 'link_pair', side_effect=link_pair) as link:
@@ -279,6 +279,48 @@ class AgentTabsTests(unittest.TestCase):
             self.assertEqual(link.call_count, 2)
             self.assertEqual([call.kwargs for call in link.call_args_list], [{'reset': True}, {}])
         self.run.assert_not_called()
+
+    def test_no_scan_of_every_tab_under_the_send_lock(self):
+        # B1796: a scan can take seconds, and every chat send waits for that lock. Only the named tabs are read there.
+        scans, reads = [], []
+
+        def scan(*_, **__):
+            scans.append(server.SEND_LOCK.locked())
+            return self.entries
+
+        def read(pane, thread, *, cached=True):
+            self.assertTrue(server.SEND_LOCK.locked())
+            reads.append(pane)
+            return next(entry for entry in self.entries if entry['id'] == pane)
+
+        def mismatch(*_, **__):
+            self.assertFalse(server.SEND_LOCK.locked())  # it reads the account of every Antigravity tab
+            return 'Two accounts'
+        with patch.object(server, 'current_sessions', side_effect=scan), \
+                patch.object(server, 'send_target', side_effect=read), \
+                patch.object(agent_tabs.helper_tabs, 'read_panes', return_value={}), \
+                patch.object(delegate, 'start', return_value=('%15', 'task')), \
+                patch.object(agent_tabs.antigravity_accounts, 'mismatch_warning', side_effect=mismatch) as warning:
+            self.assertEqual(self.request({'action': 'start', 'message': 'task', 'agent': 'antigravity'}),
+                             (201, {'pane': '%15', 'name': 'task', 'warning': 'Two accounts'}))
+            warning.assert_called_once()
+            self.assertTrue(scans)
+            self.assertNotIn(True, scans)
+            self.assertEqual(set(reads), {'%12'})
+            for body, panes in (({'action': 'link', 'worker': '%12', 'reviewer': '%13'}, {'%12', '%13'}),
+                                ({'action': 'list'}, set())):
+                with self.subTest(action=body['action']):
+                    scans.clear(), reads.clear()
+                    self.assertEqual(self.request(body)[0], 200)
+                    self.assertTrue(scans)
+                    self.assertNotIn(True, scans)
+                    self.assertEqual(set(reads), panes)
+
+    def test_a_tab_that_ended_before_the_lock_is_refused(self):
+        with patch.object(server, 'send_target', side_effect=ValueError('That session has ended. Select another tab.')):
+            self.assertEqual(self.request({'action': 'link', 'worker': '%12', 'reviewer': '%13'}),
+                             (400, {'error': 'That session has ended. Select another tab.'}))
+        self.assertEqual(review_links.reviewed_by(), {})
 
     def test_browser_link_route_success_errors_auth_and_size(self):
         path = '/mobile/api/review-link'
@@ -995,7 +1037,7 @@ class AgentTabsTests(unittest.TestCase):
         self.assertEqual(status, 503)
         self.assertIn(made['path'], reply['error'])
         self.assertIn('That session has ended', reply['error'])
-        self.run.assert_not_called()
+        self.assertEqual([args.args[0][1] for args in self.run.call_args_list], ['display-message'])  # is the pane gone?
 
     def test_worktree_cwd_override_and_missing_folder_fallback(self):
         made = {'branch': 'feature/tab', 'path': str(self.root)}
@@ -1465,7 +1507,8 @@ class AgentTabsTests(unittest.TestCase):
         self.link(worker='%13', reviewer='%12')
         self.fresh.return_value = [dict(self.entries[0], thread='3c4a9a50-2c1e-4c5f-9b67-8d1f0e2a7b11'),
                                    *self.entries[1:]]
-        result, _ = self.close()
+        with patch.object(server, 'reread_tabs', side_effect=lambda entries, panes: entries):
+            result, _ = self.close()
         self.assertEqual(result[0], 400)
         self.assertEqual(self.kills(), [])
         self.fresh.assert_called()
