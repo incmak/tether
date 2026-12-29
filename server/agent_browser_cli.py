@@ -37,6 +37,10 @@ Tether runs one shared browser that the user can watch from desktop or phone.
   If this chat already has a live grant, you get that grant again with
   "reused":true: same tab and end time; --url and --minutes do not apply,
   so navigate the tab yourself.
+- All tabs of the Signed-in browser share Mak's logins, so a sign-in in any of its tabs normally works in yours.
+  Before you say that Mak is not signed in, run ask-signed, open the site in the granted tab and check there.
+  A login page in the Test browser proves nothing: Mak's logins are never there. Your Chrome has its own logins.
+  A few sites keep a login in one tab only; then ask Mak to sign in in the granted tab.
 - Use signed-in access only for a task Mak asked for.
 - Before a risky or destructive step, stop and ask Mak in chat, then wait for a yes: send, post or reply as Mak; pay or buy; delete; change account, security or sharing settings; accept terms. You decide what else is risky. When unsure, ask.
 - "reason":"busy" means other chats hold all signed-in tabs. Tell Mak, or ask again later.

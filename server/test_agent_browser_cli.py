@@ -38,6 +38,14 @@ class NoteTests(unittest.TestCase):
         self.assertIn('acts in the granted signed-in tab while the grant is live and returns to the Test browser when it ends.', text)
         self.assertIn('any process in this tab using `PLAYWRIGHT_MCP_CDP_ENDPOINT` reaches that granted tab', text)
 
+    def test_note_says_logins_are_shared_and_to_check_them_before_asking_mak(self):
+        text = ' '.join(agent_browser_cli.note().split())
+        self.assertIn('All tabs of the Signed-in browser share Mak\'s logins', text)
+        self.assertIn('Before you say that Mak is not signed in, run ask-signed, open the site in the granted tab and '
+                      'check there.', text)
+        self.assertIn('A login page in the Test browser proves nothing', text)
+        self.assertIn('Your Chrome has its own logins', text)
+
     def test_note_contains_absolute_ask_command(self):
         text = agent_browser_cli.note()
         command = text.rsplit('`', 2)[1]
