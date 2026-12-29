@@ -133,11 +133,11 @@ function SidebarUsageSetting({ api, hidden, onChange }: { api: Api; hidden: stri
 }
 
 /** A deep link into Settings: the layout maker, the push switch, or the spend limits (a paused paid route's push). */
-export type SettingsStart = 'layout-maker' | 'notifications' | 'spend-limits'
+export type SettingsStart = 'layout-maker' | 'notifications' | 'spend-limits' | 'captain'
 export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, onOpenUsage, start }: { api: Api; prefs: Prefs; update: (change: (current: Prefs) => Partial<Prefs>) => void; rejectedZone?: string; onReload: () => void; onClose: () => void; onOpenUsage?: () => void; start?: SettingsStart }) {
   const modal = useModal(true, onClose, undefined, { view: 'settings' })
   const wide = useWide()
-  const [selected, setSelected] = useState<SettingsGroup | null>(start === 'layout-maker' ? 'appearance' : start === 'notifications' ? 'notifications' : start === 'spend-limits' ? 'spend' : null)
+  const [selected, setSelected] = useState<SettingsGroup | null>(start === 'layout-maker' ? 'appearance' : start === 'notifications' ? 'notifications' : start === 'spend-limits' ? 'spend' : start === 'captain' ? 'agents' : null)
   // The group to give focus back to when the phone returns to the index.
   const returnTo = useRef<SettingsGroup | null>(null)
   const heading = useRef<HTMLHeadingElement>(null)
@@ -216,7 +216,7 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
   const kept = keepHistory ? items.filter(item => item.id === 'command-history' && !visible.includes(item)) : []
   const group = SETTINGS_GROUPS.find(group => group.id === current)
   // Opened from /chat/?go=notifications: show the notification switch, not the top of its group.
-  useEffect(() => { if (start === 'notifications') body.current?.querySelector('[data-setting="notifications"]')?.scrollIntoView({ block: 'start' }) }, [start])
+  useEffect(() => { if (start === 'notifications' || start === 'captain') body.current?.querySelector(`[data-setting="${start}"]`)?.scrollIntoView({ block: 'start' }) }, [start])
   // When the control you used leaves the screen (a phone index row, or a search result), focus goes to the new page's
   // title, and Back on a phone returns it to the row.
   // A deep link on a phone opens straight on a page, so it starts there too.

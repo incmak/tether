@@ -31,7 +31,10 @@ KEYS = {'pinned': list, 'sidePins': list, 'order': list, 'paneOrder': dict, 'sor
         'archived': dict, 'archivedTabs': dict, 'hideHelpers': bool, 'shownHelpers': dict, 'autoResume': bool, 'layout': dict, 'repos': dict, 'files.pinned': list, 'hosts': list, 'sessionFolder': str,
         'colors': dict, 'groups': list, 'groupOf': dict, 'groupBy': str, 'waitingOrder': str, 'attention': bool, 'imagePromptTuned': bool, 'mainModel': str,
         'activity': bool, 'activityAgents': bool, 'uiUsage': bool, 'fridayActs': bool, 'task_auto_close': bool, 'timeZone': str,
-        'sidebarUsageHidden': list, 'agyFullAuto': bool, 'projectMode': bool, 'projectsOff': list}
+        'sidebarUsageHidden': list, 'agyFullAuto': bool, 'projectMode': bool, 'projectsOff': list,
+        'projectIcons': dict, 'projectAlerts': dict}
+# What each project has: a lucide icon name, and the quietest alerts its tabs may send (push.PANE_LEVELS; all is not kept).
+PROJECT_VALUES = {'projectIcons': re.compile(r'[a-z0-9-]{1,40}'), 'projectAlerts': re.compile('important|urgent|off')}
 GROUP_ID = re.compile(r'[a-z0-9-]{1,40}')
 MAX_STAMP_BROWSERS = 32
 STAMP_ID = re.compile(r'[!-~]{1,128}')
@@ -167,6 +170,9 @@ def _validate_changes(changes):
             raise ValueError('Invalid preference: %s.' % key)
         if key == 'projectsOff' and not (len(value) <= 500 and all(isinstance(item, str) and re.fullmatch(r'[0-9a-f]{12}', item) for item in value)):
             raise ValueError('Invalid preference: projectsOff.')
+        if key in PROJECT_VALUES and not (len(value) <= 500 and all(re.fullmatch(r'[0-9a-f]{12}', item) and isinstance(choice, str)
+                                                                    and PROJECT_VALUES[key].fullmatch(choice) for item, choice in value.items())):
+            raise ValueError('Invalid preference: %s.' % key)
         if key == 'sidePins':
             if not (len(value) <= 40 and all(isinstance(item, dict) and set(item) <= {'pane', 'note'}
                     and isinstance(item.get('pane'), str) and 0 < len(item['pane']) <= 64

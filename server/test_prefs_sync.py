@@ -245,9 +245,10 @@ class PrefsSyncTests(unittest.TestCase):
             prefs_sync.save({'archivedTabs': ['%1']})
 
     def test_project_switches_sync_and_refuse_bad_ids(self):
-        good = {'projectMode': False, 'projectsOff': ['0123456789ab']}
+        good = {'projectMode': False, 'projectsOff': ['0123456789ab'], 'projectIcons': {'0123456789ab': 'git-branch'}, 'projectAlerts': {'0123456789ab': 'urgent'}}
         self.assertEqual(prefs_sync.save(good)['prefs'], good)
-        for bad in ({'projectMode': 1}, {'projectsOff': ['../x']}, {'projectsOff': [7]}, {'projectsOff': ['0123456789ab'] * 501}):
+        for bad in ({'projectMode': 1}, {'projectsOff': ['../x']}, {'projectsOff': [7]}, {'projectsOff': ['0123456789ab'] * 501},
+                    {'projectIcons': {'../x': 'bug'}}, {'projectIcons': {'0123456789ab': 'a b'}}, {'projectAlerts': {'0123456789ab': 'loud'}}, {'projectAlerts': {'0123456789ab': 1}}):
             with self.subTest(bad=str(bad)[:40]), self.assertRaises(ValueError):
                 prefs_sync.save(bad)
 

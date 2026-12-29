@@ -170,6 +170,7 @@ import tmux_priority
 import auto_resume
 import auto_stacks
 import window_size
+import projects
 import projects_api
 import work_api
 import work_feeds
@@ -313,7 +314,30 @@ def deliver_reminder_push(reminder):
 
 
 REMINDERS = reminders.Ticker({'push': deliver_reminder_push, 'ping': urgent_ping.remind})
-NOTIFIER = push.Notifier(notify, watching, levels=push.pane_levels, delivery=push.delivery_settings,
+
+
+def project_alerts(project):
+    """The alert level that a project allows. A failed read must not hide an alert."""
+    try:
+        return prefs_sync.load()['prefs'].get('projectAlerts', {}).get(project, 'all')
+    except (OSError, ValueError, AttributeError):
+        return 'all'
+
+
+def tab_project_alerts(entry):
+    try:
+        return project_alerts(projects.session_project(entry.get('tmux_session'), create=False)[0])
+    except (OSError, subprocess.SubprocessError, projects.ProjectError):
+        return 'all'
+
+
+def captain_push(project, job, text):
+    if push.allows(project_alerts(project), 'important'):
+        push.send_all({'title': 'Captain', 'body': text, 'tag': f'captain-{job}', 'priority': 'important', 'silent': False,
+                       'go': 'captain', 'url': '/chat/?go=captain'}, False)
+
+
+NOTIFIER = push.Notifier(notify, watching, levels=push.pane_levels, delivery=push.delivery_settings, project_level=tab_project_alerts,
                         context=lambda entry: notification_context(entry),
                         finished_low=lambda entry: review_links.in_parent_stage(entry['id'], entry.get('thread')))
 WORK_WATCHER = work_api.Watcher(notify, delivery=push.delivery_settings)
@@ -8268,9 +8292,7 @@ if __name__ == '__main__':
     threading.Thread(target=backlog.watch, daemon=True).start()
     threading.Thread(target=backlog_github.watch, daemon=True).start()  # linked items sync with GitHub (B1459)
     threading.Thread(target=teams_replies.watch, args=(urgent_ping._config, teams_answer), daemon=True).start()
-    captain.start(lambda project, job, text: push.send_all(
-        {'title': 'Captain', 'body': text, 'tag': f'captain-{job}', 'priority': 'important', 'silent': False,
-         'go': 'captain', 'url': '/chat/?go=captain'}, False))
+    captain.start(captain_push)
     _start_calls()
     backgrounds.upgrade_soon()  # small copies for photos saved before they existed
     office_addon.start_listener()

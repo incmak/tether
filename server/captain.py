@@ -252,7 +252,8 @@ class Captain:
     def add_project(self, project, name, repo, test):
         if not re.fullmatch(r'[0-9a-f]{12}', str(project or '')):
             raise CaptainError('Choose a project.')
-        found = worktrees.info(repo) if isinstance(repo, str) and os.path.isabs(repo) else None
+        repo = os.path.expanduser(repo) if isinstance(repo, str) else ''  # the page knows folders as ~/...
+        found = worktrees.info(repo) if os.path.isabs(repo) else None
         if not found:
             raise CaptainError('Choose a folder that is in a Git repository.')
         if not isinstance(test, str) or not test.strip() or len(test) > 500 or '\n' in test:

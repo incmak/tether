@@ -96,6 +96,45 @@ def read_vapid_public_at_lock(path, result, reached):
         result.write_text(push.vapid_keys(path)[1])
 
 
+
+class ProjectAlertTests(unittest.TestCase):
+    """A project's alert level limits its tabs: a tab can be quieter than its project, not louder."""
+
+    def sent(self, tab, project):
+        clock, sent = [0], []
+        notifier = push.Notifier(lambda payload, urgent: sent.append(payload), clock=lambda: clock[0],
+                                 levels=lambda: {'%1': tab}, delivery=lambda: dict.fromkeys(push.DEFAULT_DELIVERY, 'sound'),
+                                 project_level=lambda entry: project)
+        entry = {'id': '%1', 'label': 'one:0.0', 'agent': 'claude', 'tmux_session': '$1'}
+        for now, state in ((0, 'Working'), (20, 'Idle'), (30, 'Idle')):  # a finished turn is not urgent
+            clock[0] = now
+            notifier.observe(entry, {'state': state})
+        return len(sent)
+
+    def test_the_quieter_of_tab_and_project_applies(self):
+        for tab, project, count in (('all', 'all', 1), ('all', 'urgent', 0), ('all', 'off', 0), ('off', 'all', 0), ('urgent', 'all', 0)):
+            with self.subTest(tab=tab, project=project):
+                self.assertEqual(self.sent(tab, project), count)
+
+    def test_the_level_comes_from_the_tab_project_and_a_failed_read_keeps_alerts(self):
+        saved = {'prefs': {'projectAlerts': {'0123456789ab': 'off'}}}
+        with patch.object(server.prefs_sync, 'load', return_value=saved), \
+                patch.object(server.projects, 'session_project', return_value=('0123456789ab', 'Garden')) as found:
+            self.assertEqual(server.tab_project_alerts({'tmux_session': '$1'}), 'off')
+            found.assert_called_once_with('$1', create=False)
+            found.side_effect = server.projects.ProjectError(404, 'gone')
+            self.assertEqual(server.tab_project_alerts({'tmux_session': '$1'}), 'all')
+        with patch.object(server.prefs_sync, 'load', side_effect=OSError):
+            self.assertEqual(server.project_alerts('0123456789ab'), 'all')
+
+    def test_captain_follows_the_project_level(self):
+        for level, count in (('all', 1), ('important', 1), ('urgent', 0), ('off', 0)):
+            with self.subTest(level=level), patch.object(server, 'project_alerts', return_value=level), \
+                    patch.object(push, 'send_all') as send:
+                server.captain_push('0123456789ab', 3, 'Ready')
+                self.assertEqual(send.call_count, count)
+
+
 class VapidKeyTests(unittest.TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'push_keys.json'

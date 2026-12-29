@@ -414,10 +414,10 @@ class Notifier:
 
     MESSAGES = {'done': 'Finished', 'approval': 'Needs approval', 'input': 'Needs your input'}
 
-    def __init__(self, send, watching=lambda session: False, settle=4, minimum_work=5, clock=time.monotonic, muted=lambda: (), reply=lambda entry: '', context=None, levels=lambda: {}, delivery=lambda: DEFAULT_DELIVERY, finished_low=lambda entry: False):
+    def __init__(self, send, watching=lambda session: False, settle=4, minimum_work=5, clock=time.monotonic, muted=lambda: (), reply=lambda entry: '', context=None, levels=lambda: {}, delivery=lambda: DEFAULT_DELIVERY, finished_low=lambda entry: False, project_level=lambda entry: 'all'):
         self.send, self.watching, self.settle, self.minimum_work, self.clock, self.muted = send, watching, settle, minimum_work, clock, muted
         self.reply, self.context, self.levels, self.delivery = reply, context, levels, delivery
-        self.finished_low = finished_low
+        self.finished_low, self.project_level = finished_low, project_level
         self.seen = {}
         self.holds = needs.AutoBlockHold()
 
@@ -473,7 +473,8 @@ class Notifier:
         if kind == 'done' and priority == 'important' and (self.finished_low(entry) or opened_by_tab):
             priority = 'low'
         mode = self.delivery().get(priority, DEFAULT_DELIVERY[priority])
-        if mode == 'off' or not allows(self.levels().get(entry['id'], 'all'), priority):
+        # A project limits its tabs: a tab can be quieter than its project, not louder.
+        if mode == 'off' or not allows(self.levels().get(entry['id'], 'all'), priority) or not allows(self.project_level(entry), priority):
             return
         payload = {'title': notification_title(entry), 'body': self.MESSAGES[kind], 'tag': 'session-' + entry['id'],
                    'session': entry['id'], 'priority': priority, 'silent': mode == 'silent', 'url': '/mobile/#session=' + quote(entry['id'], safe='')}

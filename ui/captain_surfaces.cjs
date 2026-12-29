@@ -40,7 +40,7 @@ const OTHER = 'bbbbbbbbbbbb'
 const twoProjects = async (page, more = {}) => {
   // Every device shares the projects' switches, so an earlier surface can have left one off.
   const reset = await page.evaluate(() => fetch('/mobile/api/prefs', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Codex-Mobile': '1' },
-    body: JSON.stringify({ changes: { projectsOff: [] }, stamps: { projectsOff: [Date.now(), 'verify'] } }) }).then(answer => answer.ok))
+    body: JSON.stringify({ changes: { projectsOff: [], projectAlerts: {}, projectIcons: {}, pinned: [] }, stamps: Object.fromEntries(['projectsOff', 'projectAlerts', 'projectIcons', 'pinned'].map(key => [key, [Date.now(), 'verify']])) }) }).then(answer => answer.ok))
   if (!reset) throw new Error('The project switches could not be reset')
   const data = await page.evaluate(() => fetch('/mobile/api/sessions').then(answer => answer.json()))
   const own = data.sessions[0]
@@ -48,6 +48,8 @@ const twoProjects = async (page, more = {}) => {
   const mark = project => ({ project, revision: 1, context: false, stale: [] })
   await page.route('**/mobile/api/sessions*', route => route.fulfill({ json: { ...data, sessions: [...data.sessions, { ...twin, ...more }] } }))
   await page.route('**/mobile/api/side-shells*', route => route.fulfill({ json: { shells: [] } }))
+  const levels = ['Ask first', 'Careful', 'Standard', 'Independent', 'Autopilot', 'Full auto'].map((name, level) => ({ level, name, summary: `Sample text for level ${level}.` }))
+  await page.route('**/mobile/api/autonomy?project=*', route => route.fulfill({ json: { levels, global: 4, level: 4, source: 'global', project: { override: false, level: 4 }, reviewers: {}, tiers: [], models: { claude: [], codex: [] }, efforts: [] } }))
   await page.route('**/mobile/api/projects/marks', route => route.fulfill({ json: { [own.tmux_session]: mark(P), $990: mark(OTHER) } }))
   await page.reload()
 }
@@ -58,14 +60,50 @@ const openSwitch = async (page, ctx, more) => {
   await button.waitFor()
   return button
 }
+const pickRow = async page => {
+  const fold = page.locator('.project-menu[open] .pm-more[aria-expanded=false]') // the sample's own project can be quiet
+  if (await fold.count()) await fold.click()
+  await page.locator('.project-menu[open] .pm-row:not([data-project=""])', { hasNotText: 'Garden' }).first().locator('.pm-go').click()
+}
 const pickOwn = async (page, ctx, more) => {
   await (await openSwitch(page, ctx, more)).click()
-  await page.locator('.sm-panel [role=option]').nth(1).click()
+  await pickRow(page)
   await page.locator('.project-elsewhere').filter({ visible: true }).first().waitFor()
 }
 module.exports = {
-  'project-list': { about: 'The project list, with what waits in each', landmark: '.sm-panel >> text=Garden',
+  'project-list': { about: 'The project list, with what waits in each', landmark: '.project-menu[open] >> text=Garden >> nth=0',
     open: async (page, ctx) => { await (await openSwitch(page, ctx)).click() } },
+  'project-settings': { about: 'The settings of one project: hide with a way back, alerts, icon, and a jump to the waiting tab', landmark: '.project-menu[open] .pm-body >> text=Needs you >> nth=0', prepare,
+    open: async (page, ctx) => {
+      await (await openSwitch(page, ctx)).click()
+      const menu = page.locator('.project-menu[open]'), row = menu.locator('.pm-row', { hasText: 'Garden' })
+      if (!ctx.phone) {
+        await row.hover()
+        if (await row.locator('.pm-actions').evaluate(node => getComputedStyle(node).opacity) !== '1') throw new Error('The buttons do not show under the pointer')
+        await row.getByRole('button', { name: 'Pin Garden' }).click()
+        await menu.getByRole('button', { name: 'Unpin Garden' }).waitFor()
+        const fold = menu.locator('.pm-more[aria-expanded=false]')
+        if (await fold.count()) await fold.click()
+        const own = await menu.locator('.pm-row:not([data-project=""])', { hasNotText: 'Garden' }).first().locator('.pm-name').textContent()
+        await menu.locator('.pm-search input').fill(own); await menu.locator('.pm-search input').press('Enter')
+        await menu.waitFor({ state: 'detached' })
+        const now = page.getByRole('button', { name: `Project: ${own}` }).filter({ visible: true }).first()
+        await now.click()
+      }
+      await row.getByRole('button', { name: 'Settings for Garden' }).click()
+      const body = menu.locator('.pm-body')
+      await body.getByRole('switch', { name: /^Show in the list/ }).click()
+      if (!ctx.phone) await menu.getByRole('button', { name: 'Show 1 hidden' }).waitFor()
+      await body.getByRole('switch', { name: /^Show in the list/ }).click()
+      await body.getByRole('button', { name: /^Alerts/ }).click()
+      await page.getByRole('option', { name: 'Urgent only' }).click()
+      await body.getByRole('button', { name: 'Icon' }).click()
+      await body.getByRole('button', { name: 'rocket', exact: true }).click()
+      await page.waitForFunction(() => fetch('/mobile/api/prefs').then(answer => answer.json()).then(({ prefs }) => prefs.projectAlerts?.bbbbbbbbbbbb === 'urgent' && prefs.projectIcons?.bbbbbbbbbbbb === 'rocket'))
+      await body.getByRole('button', { name: 'Icon' }).click()
+      await body.getByRole('button', { name: 'Release notes' }).waitFor()
+      await body.evaluate(node => node.scrollTo(0, 0)); await body.evaluate(node => node.parentElement.scrollTo(0, 0))
+    } },
   'project-home': { about: 'Home with the project switcher', landmark: '.project-switch >> visible=true',
     open: async page => {
       await page.route('**/mobile/api/attention', route => route.fulfill({ json: { handled_today: 0 } }))
@@ -79,7 +117,7 @@ module.exports = {
       await page.getByRole('button', { name: 'Sessions', exact: true }).filter({ visible: true }).first().click()
       if (!(await nav.textContent()).includes('Garden')) throw new Error('All projects does not show both')
       await button.click()
-      await page.locator('.sm-panel [role=option]').nth(1).click()
+      await pickRow(page)
       await page.getByText('1 elsewhere').filter({ visible: true }).first().waitFor()
       if ((await nav.textContent()).includes('Garden')) throw new Error('The other project is still in the list')
       await page.getByRole('button', { name: /^Catch up/ }).filter({ visible: true }).first().click()
@@ -98,7 +136,7 @@ module.exports = {
       if (ctx.phone && !await page.locator('.project-switch').filter({ visible: true }).count()) await page.getByRole('button', { name: /^(Open sessions(?:\.|$)|(?:Sessions|Menu|Open menu)$)/ }).first().click()
       await page.getByText('2 elsewhere').filter({ visible: true }).first().waitFor() // the approval and the Captain question
       await page.getByRole('button', { name: /^Project: / }).filter({ visible: true }).first().click()
-      if ((await page.locator('.sm-panel').textContent()).includes('Garden')) throw new Error('The project is still on')
+      if ((await page.locator('.project-menu[open] .pm-list').textContent()).includes('Garden')) throw new Error('The project is still on')
       await page.keyboard.press('Escape')
     } },
   'project-urgent': { about: 'An urgent question of another project opens the deck with its card', landmark: '.action-deck[open] >> text=Delete the old release?',
