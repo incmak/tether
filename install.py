@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import re
 import runpy
 import shlex
 import shutil
@@ -235,12 +236,14 @@ def installed_environment(units_dir, name):
         return {}
     try:
         data = plistlib.loads(path.read_bytes())
-    except (ValueError, OSError):  # plistlib.InvalidFileException is a ValueError
+    except Exception:  # a damaged plist raises ExpatError, AttributeError, LookupError and others, not only ValueError
         return {}
     environment = data.get('EnvironmentVariables') if isinstance(data, dict) else None
     if not isinstance(environment, dict):
         return {}
-    return {key: value for key, value in environment.items() if isinstance(value, str)}
+    # A binary plist can hold control characters that plistlib refuses to write back.
+    return {key: value for key, value in environment.items()
+            if isinstance(key, str) and isinstance(value, str) and not re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', key + value)}
 
 
 def unit_text(description, command, environment, *, oneshot=False, priority=False):
@@ -625,7 +628,7 @@ def make_plan(args, repo=ROOT, home=None):
                 current_env = {}
                 voice_file = unit_path(units_dir, UNIT_NAMES[2])
                 if voice_file.is_file() and not TERMUX:
-                    current_env = (plistlib.loads(voice_file.read_bytes()).get('EnvironmentVariables', {}) if DARWIN
+                    current_env = (installed_environment(units_dir, UNIT_NAMES[2]) if DARWIN
                                    else legacy_settings(UNIT_NAMES[2], units_dir)[1])
                 for source in (os.environ, current_env, legacy_env):
                     for key in ('TETHER_WHISPER_PROMPT', 'MOBILE_TMUX_WHISPER_PROMPT'):

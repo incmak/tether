@@ -256,10 +256,24 @@ class DarwinInstallTests(unittest.TestCase):
 
     def test_unreadable_chat_plist_keeps_nothing_and_still_plans(self):
         self.units.mkdir(parents=True)
-        (self.units / 'local.tether.chat.plist').write_text('not a plist')
+        whole = plistlib.dumps({'EnvironmentVariables': {'MOBILE_TMUX_ALLOWED_HOSTS': 'tether.example.com'}})
+        for content in (b'not a plist', b'', whole[:-30], whole.replace(b'tether.example', b'\xff'),
+                        b'<?xml version="1.0"?><plist version="1.0"><date>x</date></plist>',
+                        plistlib.dumps(['x']), plistlib.dumps({'EnvironmentVariables': ['x']})):
+            with self.subTest(content=content):
+                for name in ('chat', 'voice'):
+                    (self.units / f'local.tether.{name}.plist').write_bytes(content)
+                env = self.plist(self.plan('--voice'))['EnvironmentVariables']
+                self.assertNotIn('MOBILE_TMUX_ALLOWED_HOSTS', env)
+                self.assertEqual(env['MOBILE_TMUX_AUTH'], 'token')
+
+    def test_unusable_chat_values_are_dropped_and_the_rest_kept(self):
+        self.units.mkdir(parents=True)
+        (self.units / 'local.tether.chat.plist').write_bytes(plistlib.dumps({'EnvironmentVariables': {
+            'NUMBER': 1, 'FLAG': True, 'LIST': ['x'], 'CONTROL': 'a\x01', 'GOOD': 'kept'}}, fmt=plistlib.FMT_BINARY))
         env = self.plist(self.plan())['EnvironmentVariables']
-        self.assertNotIn('MOBILE_TMUX_ALLOWED_HOSTS', env)
-        self.assertEqual(env['MOBILE_TMUX_AUTH'], 'token')
+        self.assertEqual(env['GOOD'], 'kept')
+        self.assertFalse({'NUMBER', 'FLAG', 'LIST', 'CONTROL'} & set(env))
 
     def test_service_file_omits_empty_environment(self):
         data = plistlib.loads(installer.service_file('tether.service', 'Chat', ['python', 'server.py'], {}).encode())
