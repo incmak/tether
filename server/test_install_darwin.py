@@ -270,10 +270,10 @@ class DarwinInstallTests(unittest.TestCase):
     def test_unusable_chat_values_are_dropped_and_the_rest_kept(self):
         self.units.mkdir(parents=True)
         (self.units / 'local.tether.chat.plist').write_bytes(plistlib.dumps({'EnvironmentVariables': {
-            'NUMBER': 1, 'FLAG': True, 'LIST': ['x'], 'CONTROL': 'a\x01', 'GOOD': 'kept'}}, fmt=plistlib.FMT_BINARY))
+            'NUMBER': 1, 'FLAG': True, 'LIST': ['x'], 'CONTROL': 'a\x01', 'NONCHAR': 'a\uffff', 'GOOD': 'kept'}}, fmt=plistlib.FMT_BINARY))
         env = self.plist(self.plan())['EnvironmentVariables']
         self.assertEqual(env['GOOD'], 'kept')
-        self.assertFalse({'NUMBER', 'FLAG', 'LIST', 'CONTROL'} & set(env))
+        self.assertFalse({'NUMBER', 'FLAG', 'LIST', 'CONTROL', 'NONCHAR'} & set(env))
 
     def test_service_file_omits_empty_environment(self):
         data = plistlib.loads(installer.service_file('tether.service', 'Chat', ['python', 'server.py'], {}).encode())

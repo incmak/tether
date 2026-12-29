@@ -243,7 +243,7 @@ def installed_environment(units_dir, name):
         return {}
     # A binary plist can hold control characters that plistlib refuses to write back.
     return {key: value for key, value in environment.items()
-            if isinstance(key, str) and isinstance(value, str) and not re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', key + value)}
+            if isinstance(key, str) and isinstance(value, str) and not re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]', key + value)}
 
 
 def unit_text(description, command, environment, *, oneshot=False, priority=False):
