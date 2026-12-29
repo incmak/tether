@@ -141,7 +141,7 @@ export function CaptainPage({ captain, project: from, onOpenTab, onClose }: { on
           {(job.state === 'working' || job.state === 'queued') && <button type="button" disabled={busy} onClick={() => void run({ action: 'pause', job: job.id })}>Pause</button>}
           {(job.state === 'paused' || job.state === 'failed') && <button type="button" className="primary" disabled={busy} onClick={() => void run({ action: 'resume', job: job.id })}>Continue</button>}
           {job.state === 'you' && <button type="button" className="primary" onClick={() => { pick(job.project); setFront(job.id); setJobId(null) }}>Answer</button>}
-          {(job.state === 'you' || job.state === 'paused' || job.state === 'failed') && job.folder && <button type="button" disabled={busy} onClick={() => void openTab(job)}>Open as a tab</button>}
+          {(job.state === 'you' || job.state === 'paused' || job.state === 'failed') && job.folder && job.flow !== 'review' && <button type="button" disabled={busy} onClick={() => void openTab(job)}>Open as a tab</button>}
         </div>
         {problem && <p className="cap-problem" role="alert">{problem}</p>}
         {job.report && <><h3>{job.flow === 'plan' || job.step === 'plan' ? 'Plan' : 'Report'}</h3><Report text={job.report} /></>}

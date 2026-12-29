@@ -1176,6 +1176,26 @@ class EndpointTests(unittest.TestCase):
         handler.do_POST()
         return handler.respond.call_args.args
 
+    def test_a_captain_job_opens_in_its_own_folder_and_stays_when_the_tab_does_not_start(self):
+        entry = {'id': '%13', 'agent': 'claude', 'thread': 't', 'dir': '~', 'tmux_session': '$1'}
+        with tempfile.TemporaryDirectory(dir=server.paths.HOME) as folder:
+            jobs = server.captain.Captain(Path(folder) / 'state.json')
+            jobs.data['jobs'] = [{'id': 1, 'project': 'a' * 12, 'state': 'you', 'title': 'Fix a', 'events': []}]
+            with patch.object(server.captain, 'get_captain', return_value=jobs), patch.object(jobs, 'handoff', return_value=(folder, 'Go on.')) as handoff, \
+                    patch.object(server, 'current_sessions', return_value=[entry]), patch.object(server, 'reread_tabs', return_value=[entry]), \
+                    patch.object(server.delegate, 'start', side_effect=RuntimeError('tmux failed')) as start:
+                body = {'session': '%13', 'thread': 't', 'agent': 'claude', 'context': False, 'review': False, 'captain_job': 1}
+                self.assertGreaterEqual(self.request(body)[0], 400)
+                self.assertEqual((jobs.data['jobs'][0]['state'], jobs.opening), ('you', set()))
+                start.side_effect = None
+                start.return_value = ('%30', 'Fix a')
+                # The page's own folder and text do not count: Captain gives them.
+                self.assertEqual(self.request({**body, 'cwd': '/', 'message': 'other'})[0], 201)
+                self.assertEqual((start.call_args.kwargs['cwd'], start.call_args.args[1]['message']), (folder, 'Go on.'))
+                self.assertEqual(jobs.data['jobs'][0]['result'], 'Goes on in a tab')
+                handoff.side_effect = server.captain.CaptainError('Pause this job first.', 409)
+                self.assertEqual(self.request(body), (409, {'error': 'Pause this job first.'}))
+
     def test_review_stop_returns_result_without_choose_or_tmux_writes(self):
         with patch.object(server, 'choose') as choose, \
                 patch.object(server.subprocess, 'run') as run, \

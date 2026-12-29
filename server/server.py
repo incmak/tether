@@ -7049,11 +7049,7 @@ class Handler(BaseHTTPRequestHandler):
                 delegate.check_place(body)
                 job = body.pop('captain_job', None)  # Open as a tab: Captain gives the folder and the first message
                 if job is not None:
-                    try:
-                        body['cwd'], body['message'] = captain.get_captain().handoff(job)
-                    except captain.CaptainError as error:
-                        self.respond(error.status, {'error': str(error)})
-                        return
+                    body['cwd'], body['message'] = captain.get_captain().handoff(job)
                 entry = delegate.validate(body, entries)
                 folder = agent_folder(entry)
                 chosen = chat_folder(body['cwd']) if 'cwd' in body else None
@@ -7063,7 +7059,8 @@ class Handler(BaseHTTPRequestHandler):
                 # stack: a new stack for the new tab (New stack with a first task). It goes away again when the start fails.
                 stack = home = marker = None
                 # Making a worktree takes a while, so read the list again, before the lock.
-                with worktrees.keeping(made), nullcontext(current_sessions() if made else entries) as entries, pane_write():
+                with worktrees.keeping(made), nullcontext(current_sessions() if made else entries) as entries, \
+                        captain.get_captain().taking(job) if job is not None else nullcontext(), pane_write():
                     if acp_deadline is not None and acp_deadline - time.monotonic() <= 0:
                         raise agy_acp.HostError(f'{agy_acp.start_name(body.get("agent"))} start timed out waiting for the write lock.')
                     if made or generation != SESSIONS_GENERATION[0]:
@@ -7103,8 +7100,6 @@ class Handler(BaseHTTPRequestHandler):
                 warning = (antigravity_accounts.mismatch_warning(entries)
                            if body.get('agent') == 'antigravity' and antigravity_provider._choice()[0] == 'google'
                            else None)
-                if job is not None:
-                    captain.get_captain().let_go(job)
                 launch_notice = launch_info.get('fallback_notice')
                 self.respond(201, {'pane': pane, 'name': name, **({'worktree': made} if made else {}),
                                    **({'group': stack} if stack else {}),
@@ -7799,6 +7794,8 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(409, {'error': str(exc)})
         except undo.CloseInterrupted as exc:
             task_tree_api.interrupted_response(self, exc)
+        except captain.CaptainError as exc:
+            self.respond(exc.status, {'error': str(exc)})
         except ask_bridge.HoldConflict as exc:
             self.respond(409, exc.response())
         except agy_acp.HostStale as exc:

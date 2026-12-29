@@ -292,10 +292,11 @@ function App() {
   const [captainPage, setCaptainPage] = useState(false)
   const captain = useCaptain(api, captainPage)
   const marksRef = useRef<ProjectMarks>({})
-  const rootRef = useRef((id: string) => id)
+  /** The Captain project for a project: its own when it has one, else the one of the project that it is part of. */
+  const captainProject = useRef((id: string) => id)
   const captainOn = !!captain.state?.on, captainAct = captain.act
   const toCaptain = useMemo(() => captainOn ? async (from: Pane, text: string) => {
-    await captainAct({ action: 'send', project: rootRef.current(marksRef.current[from.tmux_session]?.project ?? '') || null, folder: from.dir, text })
+    await captainAct({ action: 'send', project: captainProject.current(marksRef.current[from.tmux_session]?.project ?? '') || null, folder: from.dir, text })
     setNotice('Sent to Captain. It works in the background.')
   } : null, [captainOn, captainAct])
   const [fridayPage, setFridayPage] = useState(false)  // More › Friday: the thinking chat in full (B347)
@@ -751,7 +752,12 @@ function App() {
   }), [asks, work.data, captainRows])
   const projectScope = useProjectScope({ sessions, marks, pane, prefs, update, now, asks: projectAsks })
   const { scope: scopeId, sessions: scopedSessions } = projectScope
-  useEffect(() => { rootRef.current = projectScope.root })
+  const captainOf = (id: string) => {
+    const has = (item: string) => !!captain.state?.projects[item]?.on, root = projectScope.root(id)
+    // A chosen project without Captain opens the first of its parts that has one.
+    return has(id) ? id : has(root) ? root : projectScope.all.find(row => row.id === id)?.parts.find(part => has(part.id))?.id ?? root
+  }
+  useEffect(() => { captainProject.current = captainOf })
   const scopedPanes = useMemo(() => scopeId ? panes.filter(item => scopeId.has(item.tmux_session)) : panes, [scopeId, panes])
   const scopedAsks = useMemo(() => scopeId ? asks.filter(ask => scopedPanes.some(item => item.id === ask.pane)) : asks, [scopeId, asks, scopedPanes])
   const inbox = useMemo(() => desktop ? inboxItems(scopedPanes, prefs.seen, readingId, scopedAsks) : [], [desktop, scopedPanes, prefs.seen, readingId, scopedAsks])
@@ -1788,7 +1794,7 @@ function App() {
     {cleanup && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening clean-up…" />}><CleanUp api={api} onClose={() => setCleanup(false)} /></Suspense>}
     {deck && <ActionDeck api={api} items={deckCards} sessions={sessions} review={review} onOpen={openPane} onClose={() => setDeck(false)} onUpdate={() => void refresh()} />}
     {liveMode && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening ${ASSISTANT}…`} />}><Live api={api} panes={panes} sessions={sessions} visibleSidebarTab={visibleSidebarTab} home={groups} chatsLoading={loading} attention={{ asks: waiting, count: waitingCount }} selected={pane} acts={prefs.fridayActs} onShowPane={onShowPane} onShowSession={onShowSession} commands={view ? commands.filter(item => !item.label.includes('Live mode')) : []} onClose={() => setLive(false)} onBacklog={() => setBacklog({ mode: 'sheet' })} onPage={() => setFridayPage(true)} reveal={liveReveal} from={liveFrom} /></Suspense>}
-    {captainPage && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening Captain…" />}><CaptainPage captain={captain} project={projectScope.id ?? (owner && marks[owner.id]?.project && projectScope.root(marks[owner.id].project))} onOpenTab={openCaptainJob} onClose={() => setCaptainPage(false)} /></Suspense>}
+    {captainPage && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening Captain…" />}><CaptainPage captain={captain} project={projectScope.id || (owner && marks[owner.id]?.project) ? captainOf(projectScope.id ?? marks[owner!.id].project) : undefined} onOpenTab={openCaptainJob} onClose={() => setCaptainPage(false)} /></Suspense>}
     {fridayPage && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening the ${ASSISTANT} page…`} />}><FridayPage api={api} calling={liveMode} onCall={() => { setFridayPage(false); openLive() }} onClose={() => setFridayPage(false)} /></Suspense>}
     {view && <Inbox api={api} items={inbox} sessions={scopedSessions} selected={openId} open={desk.inbox} decisions={decisionsGroup(true)} decisionCount={decisionCount} onToggle={() => { if (!home) setDesk({ inbox: !desk.inbox }) }} onOpen={openPane} onUpdate={() => void refresh()} />}
     {panelsOn && <PanelHandles grid={fitLayout.grid} closed={panelsClosed}
