@@ -273,6 +273,19 @@ def main(args=None):
     return 1
 
 
+def mcp_can_switch(cdp):
+    """True when this tab's Playwright MCP uses the address that Tether routes to a grant: ?token= on the current
+    port. An agent keeps the environment it started with, so an older chat can still have the /cdp/<token> form or a
+    previous port. agy's MCP reads the address from Tether's config itself (agy_browser_mcp)."""
+    if os.environ.get('ANTIGRAVITY_AGENT'):
+        return True
+    return os.environ.get('PLAYWRIGHT_MCP_CDP_ENDPOINT') == cdp.replace('/cdp/', '/cdp?token=', 1)
+
+
+MCP_NOTE = ("This tab's browser tools cannot switch to the granted tab: they do not use Tether's current browser "
+            'address. Use the cdp URL from a script. Restarting this tab in Tether fixes the tools.')
+
+
 def ask_signed(args):
     class Parser(argparse.ArgumentParser):
         def error(self, message):
@@ -307,6 +320,8 @@ def ask_signed(args):
             if (not isinstance(result.get('cdp'), str) or not isinstance(result.get('tab'), str)
                     or type(result.get('expires')) not in (int, float)):
                 raise ValueError('Invalid signed browser grant.')
+            if result.get('mcp') is True and not mcp_can_switch(trusted):
+                result.update(mcp=False, mcp_note=MCP_NOTE)
         elif (result.get('reason') not in ('denied', 'timeout', 'busy', 'failed')
               or 'error' in result and not isinstance(result['error'], str)):
             raise ValueError('Invalid signed browser response.')

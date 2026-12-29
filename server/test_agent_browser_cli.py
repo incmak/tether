@@ -520,6 +520,30 @@ class CliTests(unittest.TestCase):
         self.run_cli('ask-signed', 'Task', '--browser', 'server')
         self.assertEqual(self.requests[-1][2]['browser'], 'server')
 
+    def test_signed_mcp_is_true_only_when_this_tabs_mcp_address_can_switch(self):
+        # Only the ?token= form is routed to a grant (browser_cdp.Handler.upgrade). A chat that started before
+        # ea9cadbb keeps the /cdp/<token> form, so its browser tools stay on the Test browser.
+        grant = {'ok': True, 'cdp': 'ws://127.0.0.1:123/cdp-signed/approved-token', 'tab': 'tab-id',
+                 'expires': 1800000000, 'mcp': True}
+        port = self.server.server_port
+        current = f'ws://127.0.0.1:{port}/cdp?token=test-token'
+        for name, address, agy, granted, expected in (
+                ('current', current, '', True, True),
+                ('old form', self.url, '', True, False),
+                ('old port', 'ws://127.0.0.1:1/cdp?token=test-token', '', True, False),
+                ('no address', '', '', True, False),
+                ('agy gives its MCP the address itself', self.url, '1', True, True),
+                ('the server said no', current, '', False, False)):
+            with self.subTest(name=name):
+                self.result = dict(grant, mcp=granted)
+                run = self.run_cli('ask-signed', 'Task', PLAYWRIGHT_MCP_CDP_ENDPOINT=address, ANTIGRAVITY_AGENT=agy)
+                self.assertEqual((run.returncode, run.stderr), (0, ''))
+                shown = json.loads(run.stdout)
+                note = shown.pop('mcp_note', None)
+                self.assertEqual(shown, dict(grant, mcp=expected))
+                self.assertEqual(note is not None, granted and not expected)
+                self.assertNotIn('test-token', run.stdout)
+
     def test_signed_wait_timeout_validation_and_redacted_errors(self):
         with mock.patch.dict(os.environ, TETHER_CDP_URL=self.url), \
                 mock.patch.object(agent_browser_cli, 'resolve', return_value=(mock.Mock(), self.url, False)), \
