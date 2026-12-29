@@ -67,7 +67,7 @@ import { WorktreeMark } from './Worktree'
 import { Elapsed, NoticeStack, formatElapsed } from './Notices'
 import type { NoticeItem, NoticeVariant } from './Notices'
 import { State } from './NewSession'
-import { Linked, Message as ChatMessageRow, convertMessage, SelectionCopy } from './Messages'
+import { CheckPrefill, Linked, Message as ChatMessageRow, convertMessage, SelectionCopy } from './Messages'
 import { INTERRUPTED } from './injectedPrompt'
 import type { WatchRun } from './Messages'
 import type { PrefillDraft } from './NeedsYouCard'
@@ -2205,9 +2205,9 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
           <button type="button" onClick={() => startWith('/')}><Blocks size={16} />Commands & skills</button>
         </div>}</div>}
 
-      {activePane.agent === 'shell' ? <ShellOutput key={activePane.id} folder={activePane.dir} text={messages.map(message => message.text).join('\n')} /> : <Transcript api={api} session={activePane.id} pane={pane} agent={activePane.agent} onUpdate={onUpdate} setToast={setToast}
+      {activePane.agent === 'shell' ? <ShellOutput key={activePane.id} folder={activePane.dir} text={messages.map(message => message.text).join('\n')} /> : <CheckPrefill.Provider value={writable ? prefillNeeds : null}><Transcript api={api} session={activePane.id} pane={pane} agent={activePane.agent} onUpdate={onUpdate} setToast={setToast}
         stoppedReview={stoppedReview} stallNotices={stallNotices} liveWork={liveWork} runningShown={!!footer.running} turnEnds={turnEnds}
-        activeNeedsId={activeNeedsId} onPrefill={writable ? prefillNeeds : undefined} />}
+        activeNeedsId={activeNeedsId} onPrefill={writable ? prefillNeeds : undefined} /></CheckPrefill.Provider>}
       {bang && <><div className="user-message"><span>{bangItem?.text ?? `!${bang.command}`}</span></div>
         <div className="assistant-message bang-run" role="status"><small><Terminal size={12} />Running{bang.seconds != null ? ` · ${bang.seconds}s` : ''}<button type="button" className="bang-stop" aria-label="Stop this command" disabled={!writable || acting} onClick={() => void sendKey('C-c')}><X size={13} />Stop</button></small><pre>{bang.output ? <Linked text={bang.output} /> : 'No output yet'}</pre></div></>}
       {shown === 'Working' && preview && <div className="assistant-message reply-preview"><small>typing</small><div>{preview}</div></div>}

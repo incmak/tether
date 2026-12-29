@@ -88,6 +88,7 @@ function check(name, p) {
   const noteBg = mix(chipTokens.error, p.surface, notCheckedShare)
   at('not-checked label', chipTokens.error, noteBg, 4.5)
   at('not-checked text', p.text, noteBg, 4.5)
+  at('not-checked button', chipTokens.error, p.surface, 4.5)
 }
 const vars = text => Object.fromEntries([...text.matchAll(/--([a-z-]+):\s*(#[0-9a-f]{6})\b/g)].map(m => [m[1], m[2]]))
 const palette = v => ({ bg: v.bg, sidebar: v.sidebar, surface: v.surface, bubble: v.bubble, hover: v.hover, muted: v.muted, text: v.text, accent: v.accent, accentText: v['accent-text'], fill: v['accent-fill'], ink: v['accent-ink'] })

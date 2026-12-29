@@ -11,7 +11,7 @@ const mod = {}
 runInNewContext(ts.transpileModule(readFileSync('src/notChecked.ts', 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText, { exports: mod })
-const { notCheckedText, separateNotChecked, remarkNotChecked } = mod
+const { notCheckedText, separateNotChecked, remarkNotChecked, checkRequest, addCheckRequest } = mod
 
 // [reply, what the line says it skipped (null: no line)]
 const CASES = [
@@ -42,6 +42,15 @@ const python = execFileSync('python3', ['-c', [
   'print(json.dumps([attention.not_checked_text(reply) for reply in json.load(sys.stdin)]))',
 ].join('\n')], { input: JSON.stringify(CASES.map(([reply]) => reply)) })
 assert.deepEqual(JSON.parse(String(python)), CASES.map(([, want]) => want), 'server/attention.py agrees')
+
+// The callout's button: one line per skipped item, below an existing draft, and only once.
+const request = checkRequest([{ text: 'the Codex\n screens', item: false }, { text: 'logs', item: true }, { text: ' ', item: true }])
+assert.equal(request, 'Please check what you did not check:\nthe Codex screens\n- logs')
+assert.equal(checkRequest([]), '')
+assert.equal(addCheckRequest('', request), request)
+assert.equal(addCheckRequest('1A\n', request), `1A\n${request}`)
+assert.equal(addCheckRequest(`1A\n${request}`, request), `1A\n${request}`)
+assert.equal(addCheckRequest('1A', ''), '1A')
 
 // A label line inside a paragraph gets a paragraph of its own; fences, quotes and indented lines stay as they are.
 assert.equal(separateNotChecked('Done.\nNot checked: logs'), 'Done.\n\nNot checked: logs')

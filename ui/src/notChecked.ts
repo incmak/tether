@@ -70,6 +70,18 @@ export function separateNotChecked(text: string): string {
   return out.join('\n')
 }
 
+/** The message the callout's button writes: each skipped item on its own line. */
+export function checkRequest(parts: { text: string; item: boolean }[]): string {
+  const lines = parts.map(part => ({ ...part, text: part.text.replace(/\s+/g, ' ').trim() })).filter(part => part.text)
+  return lines.length ? `Please check what you did not check:\n${lines.map(part => part.item ? `- ${part.text}` : part.text).join('\n')}` : ''
+}
+
+/** Put the request below what is already in the message box. A second press adds nothing. */
+export function addCheckRequest(draft: string, request: string): string {
+  if (!request || draft.includes(request)) return draft
+  return draft.trim() ? `${draft.trimEnd()}\n${request}` : request
+}
+
 type Node = { type: string; value?: string; children?: Node[]; data?: { hName?: string; hProperties?: Record<string, unknown> } }
 const START = /^\s*Not checked\s*:\s*/i
 

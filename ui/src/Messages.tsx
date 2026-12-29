@@ -7,7 +7,7 @@ import { NeedsYouCard, type PrefillDraft } from './NeedsYouCard'
 import { COORDINATOR_RULES, INTERRUPTED } from './injectedPrompt'
 import { hasShellMode, shellCommand } from './shellCommand'
 import { copyText } from './clipboard'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { Blocks, CalendarClock, RefreshCw, Clock3, Layers, Check, Copy, Share, ChevronRight, X, MessageSquare, MessageSquareReply, MessageCircleQuestion, Info, ShieldAlert, Square, Play, Eye, ClipboardPlus, Radio, TriangleAlert } from 'lucide-react'
 import { MessagePrimitive } from '@assistant-ui/react'
@@ -23,7 +23,7 @@ import { ToolGroup } from './ToolGroup'
 import { SentContent, sentContent } from './SentImages'
 import { InlineCode, Link, remarkPaths } from './MediaLink'
 import { remarkTabs } from './tabLinks'
-import { notCheckedText, remarkNotChecked, separateNotChecked } from './notChecked'
+import { addCheckRequest, checkRequest, notCheckedText, remarkNotChecked, separateNotChecked } from './notChecked'
 import { canReadAloud, speak, stopSpeaking, useReadAloudHeld, useSpeaking } from './speech'
 import { RateButtons } from './ReplyFeedback'
 
@@ -370,10 +370,21 @@ function QuoteBlock(props: React.ComponentProps<'blockquote'>) {
   const quote = useRef<HTMLQuoteElement>(null)
   return <div className="quote-block"><blockquote ref={quote} {...props} /><CopyButton text={() => quote.current ? visibleText(quote.current) : ''} label="Copy quote" className="copy-chip" /></div>
 }
+/** Writes in this chat's message box. Null where no message can be sent, so the callout then has no button. */
+export const CheckPrefill = createContext<PrefillDraft | null>(null)
 // B1546: "Not checked:" and the list below it (notChecked.ts). Red, with an icon and a label, so it never reads as plain prose.
 function NotCheckedNote({ className, children, ...props }: React.ComponentProps<'aside'>) {
+  const body = useRef<HTMLDivElement>(null)
+  const prefill = useContext(CheckPrefill)
   if (className !== 'not-checked') return <aside className={className} {...props}>{children}</aside>
-  return <aside className="not-checked" role="note" {...props}><div className="not-checked-label"><TriangleAlert size={15} aria-hidden="true" />Not checked</div>{children}</aside>
+  const ask = () => {
+    const parts = [...body.current?.querySelectorAll<HTMLElement>('p, li') ?? []].filter(part => part.matches('li') || !body.current?.contains(part.closest('li')))
+    const request = checkRequest(parts.map(part => ({ text: visibleText(part), item: part.matches('li') })))
+    if (request) prefill?.(draft => addCheckRequest(draft, request), true)
+  }
+  return <aside className="not-checked" role="note" {...props}><div className="not-checked-label"><TriangleAlert size={15} aria-hidden="true" />Not checked</div>
+    <div ref={body} className="not-checked-body">{children}</div>
+    {prefill && <button type="button" className="not-checked-ask" onClick={ask}>Ask to check</button>}</aside>
 }
 export function Markdown() { return <MarkdownTextPrimitive remarkPlugins={[remarkGfm, remarkNotChecked, remarkPaths, remarkTabs]} preprocess={separateNotChecked} smooth={false} components={{ CodeHeader, code: InlineCode, a: Link, blockquote: QuoteBlock, aside: NotCheckedNote }} /> }
 export const convertMessage = (message: ChatMessage): ThreadMessageLike => ({
