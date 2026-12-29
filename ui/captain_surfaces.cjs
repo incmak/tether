@@ -93,7 +93,7 @@ module.exports = {
       if (await menu.locator('.pm-detail').count()) {
         const title = menu.locator('.pm-detail h3'), other = menu.locator('.pm-row:not([data-project=""])', { hasNotText: 'Garden' }).first(), own = await other.locator('.pm-name').textContent()
         const shows = async (name, why) => { await page.waitForTimeout(250); if (await title.textContent() !== name) throw new Error(`${why}: the details show ${await title.textContent()}`) }
-        const touch = await page.evaluate(() => matchMedia('(pointer: coarse)').matches)
+        const touch = await page.evaluate(() => matchMedia('(any-pointer: coarse)').matches)
         if (touch) { for (const node of await menu.locator('.pm-actions').all()) if (await node.evaluate(item => getComputedStyle(item).opacity) !== '1') throw new Error('A button that takes taps is invisible') }
         await other.hover(); await shows(own, 'A pointer that rests on a row')
         const from = await row.locator('.pm-name').boundingBox(), to = await menu.locator('.pm-detail').boundingBox()
@@ -103,6 +103,7 @@ module.exports = {
         await row.getByRole('button', { name: 'Settings for Garden' }).click()
         await menu.locator('.pm-body').getByRole('button', { name: 'Rename' }).first().click(); await menu.getByLabel('New name').fill('Half typed')
         await other.hover(); await shows('Garden', 'An open rename form')
+        await menu.locator('.pm-search input').fill(own); await menu.locator('.pm-search input').press('ArrowDown'); await shows('Garden', 'A search with an open rename form'); await menu.locator('.pm-search input').fill('')
         if (await menu.getByLabel('New name').inputValue() !== 'Half typed') throw new Error('The typed name is lost')
         await menu.locator('.pm-body').getByRole('button', { name: 'Rename' }).first().click()
       }

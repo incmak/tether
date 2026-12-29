@@ -37,8 +37,8 @@
 .pm-actions { display: flex; flex: none; padding-inline-end: 3px; }
 .pm-actions button { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; color: var(--muted); }
 .pm-actions button[aria-pressed=true] { color: var(--accent-ink); }
-/* Touch never points at a row, so there the buttons always show. */
-@media (pointer: fine) {
+/* Touch never points at a row, so a screen that takes touch always shows the buttons, also beside a mouse. */
+@media not all and (any-pointer: coarse) {
   .wide .pm-row:not(.on, :focus-within) .pm-actions { opacity: 0; }
   .wide .pm-row:not([data-project=""]) .pm-check { position: absolute; right: 0; }
   .wide .pm-row:is(.on, :focus-within):not([data-project=""]) .pm-check { visibility: hidden; }

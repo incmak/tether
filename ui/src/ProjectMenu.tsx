@@ -51,15 +51,16 @@ export function ProjectMenu({ scope, at, onClose, ...actions }: Props) {
   const current = visible.includes(active) ? active : visible[0]
   const hidden = scope.all.filter(row => row.off)
 
+  // An open form (rename, Captain set-up) stays until the person chooses another project's settings.
+  const typing = () => !!modal.ref.current?.querySelector('.pm-detail form')
   const show = (id: string, wait = 0) => { clearTimeout(timer.current); if (id && id !== shown) timer.current = setTimeout(() => setShown(id), wait) }
-  // A pointer on its way to the details crosses other rows: the details change only when it rests on one. An open form
-  // (rename, Captain set-up) stays until the person chooses another project's settings.
-  const over = (id: string) => { setActive(id); if (!modal.ref.current?.querySelector('.pm-detail form')) show(id, 110) }
+  // A pointer on its way to the details crosses other rows: the details change only when it rests on one.
+  const over = (id: string) => { setActive(id); if (!typing()) show(id, 110) }
   const arrive = () => clearTimeout(timer.current)
   const search = (text: string) => {
     setQuery(text); setActive('')
     const word = text.trim().toLowerCase(), first = word && scope.all.filter(row => row.name.toLowerCase().includes(word)).sort(byNeed)[0]
-    if (first) show(first.id)
+    if (first && !typing()) show(first.id)
   }
   const pick = (id: string) => { scope.pick(id); onClose() }
   const pin = (row: ProjectRow) => update(now => ({ pinned: now.pinned.includes(row.session.id) ? now.pinned.filter(id => id !== row.session.id) : [...now.pinned, row.session.id] }))
@@ -69,7 +70,7 @@ export function ProjectMenu({ scope, at, onClose, ...actions }: Props) {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
     event.preventDefault(); event.stopPropagation()
     const next = visible[Math.max(0, Math.min(visible.length - 1, visible.indexOf(current) + (event.key === 'ArrowDown' ? 1 : -1)))]
-    setActive(next); show(next)
+    setActive(next); if (!typing()) show(next)
     list.current?.querySelector(`[data-project="${next}"]`)?.scrollIntoView({ block: 'nearest' })
   }
 
