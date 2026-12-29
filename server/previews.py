@@ -26,7 +26,6 @@ MAX_BYTES = 50 * 1024 * 1024
 PAGE_SUFFIXES = {'.html', '.htm'}
 # Hidden folders where agents save pages for the user (B1960). Every other hidden folder or file stays closed.
 WORK_FOLDERS = {'.release-work', '.work-notes', '.worktrees'}
-PROJECTS = ('.tether', 'projects')  # in the home folder: Tether's project folders, one level below
 TYPES = {
     '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
     '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.cjs': 'text/javascript; charset=utf-8',
@@ -65,8 +64,6 @@ def scratch_root():
 
 def _hidden(parts):
     """True when a path below the home or scratchpad folder is hidden and is not in a folder for agents' work."""
-    if parts[:2] == PROJECTS:
-        parts = parts[2:]
     return parts[-1].startswith('.') or any(part.startswith('.') and part not in WORK_FOLDERS for part in parts[:-1])
 
 
@@ -104,10 +101,10 @@ class Previews:
         path, root = self.resolve(name, folder)
         if path.suffix.lower() not in PAGE_SUFFIXES:
             raise ValueError('Tether previews HTML pages only.')
-        # The link opens the page's whole folder, so a page directly in the home or scratchpad folder, in a work folder
-        # or in a project folder (its notes) is refused.
+        # The link opens the page's whole folder, so a page directly in the home or scratchpad folder, or in a
+        # work folder itself, is refused.
         parent = path.parent.relative_to(root).parts
-        if not parent or parent[-1] in WORK_FOLDERS or (parent[:2] == PROJECTS and len(parent) < 4):
+        if not parent or parent[-1] in WORK_FOLDERS:
             raise ValueError('Move the page into its own folder to preview it.')
         now = self.clock()
         with self.lock:
