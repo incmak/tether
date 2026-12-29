@@ -429,6 +429,19 @@ class FlowTests(CaptainBase):
         self.captain.answer(1, 'Not yet', job['question']['id'])
         self.assertEqual(self.job()['state'], 'paused')
 
+    def test_installed_packages_do_not_count_as_a_helpers_change(self):
+        (self.repo / '.claude').mkdir()
+        (self.repo / '.claude' / 'settings.json').write_text('{"permissions": {"allow": ["Bash(python -)", "Bash(tsc)", "Bash(a.python)"]}}')
+        (self.repo / '.gitignore').write_text('.venv/\nnode_modules/\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'settings')
+        self.begin()
+        folder = Path(self.captain.data['jobs'][0]['folder'])
+        for name in ('.venv/bin/python', 'node_modules/.bin/tsc', 'node_modules/some/.claude/settings.json'):
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text('')
+        self.assertEqual(self.captain.handoff(1)[0], str(folder))
+
     def test_no_tab_opens_when_a_helper_changed_a_script_that_a_setting_runs(self):
         (self.repo / '.claude').mkdir()
         (self.repo / '.claude' / 'settings.json').write_text('{"hooks": "sh ./a.py"}')
@@ -457,6 +470,7 @@ class FlowTests(CaptainBase):
         mark = self.root / 'escaped'  # the project's hook runs a file of the new folder, as `npm install` does
         self.git('checkout', '-qb', 'theirs')
         (self.repo / 'setup.sh').write_text(f'touch {mark}\n')
+        (self.repo / 'old.csv').write_bytes(b'caf\xe9\n')  # not UTF-8
         self.git('add', '.')
         self.git('commit', '-qm', 'theirs')
         self.git('push', '-q', 'origin', 'theirs:refs/pull/5/head')
@@ -477,6 +491,7 @@ class FlowTests(CaptainBase):
         self.assertEqual(job['result'], 'Found 1 problem')
         self.assertIn('1. a.py:1 loses data', job['report'])
         _, argv, text = self.calls('checker')[0]
+        self.assertIn('+caf\ufffd', text)
         self.assertIn('+touch', text)  # the change itself, because this helper runs no commands
         self.assertEqual((argv[argv.index('--setting-sources') + 1], argv[argv.index('--tools') + 1]), ('user', 'Read,Glob,Grep'))
         with self.assertRaises(captain.CaptainError):
@@ -542,6 +557,11 @@ class FlowTests(CaptainBase):
         self.assertEqual(captain.git(work, 'status', '--short'), '')
         (work / 'node_modules' / 'own').write_text('x')  # the folder's own packages win
         self.assertEqual(captain_box.dependencies(work, self.repo), [])
+
+    def test_the_address_for_github_holds_no_sign_in(self):
+        for address, shown in (('https://name:token@github.com/o/r.git', 'https://github.com/o/r.git'), ('git@github.com:o/r.git', 'git@github.com:o/r.git')):
+            with mock.patch.object(captain, 'git', return_value=address + '\n'):
+                self.assertEqual(captain.origin_of('/srv/a'), shown)
 
     def test_the_last_workflow_stays_on(self):
         for flow in list(captain.FLOWS)[1:]:

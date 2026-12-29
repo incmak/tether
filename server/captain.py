@@ -145,14 +145,14 @@ def clip(text, limit=MAX_TEXT):
     return text if len(text) <= limit else text[:limit - 1] + '…'
 
 
-def git(folder, *args, timeout=60):
-    done = subprocess.run(['git', '-C', str(folder), *args], capture_output=True, text=True, timeout=timeout)
+def git(folder, *args, timeout=60, errors=None):
+    done = subprocess.run(['git', '-C', str(folder), *args], capture_output=True, text=True, errors=errors, timeout=timeout)
     if done.returncode:
         raise RuntimeError(clip(done.stderr or done.stdout or 'git failed.', 400))
     return done.stdout
 
 
-def job_git(repo, folder, *args, timeout=60):
+def job_git(repo, folder, *args, timeout=60, errors=None):
     """Git in a folder that a helper wrote. Git must read no settings from there: a setting can name a command to run.
     So the folder's .git must still be the link that Tether made, and no other repository may be inside."""
     link = Path(folder) / '.git'
@@ -169,7 +169,12 @@ def job_git(repo, folder, *args, timeout=60):
         if place != str(folder) and '.git' in (*folders, *files):
             raise RuntimeError(f'The job made another Git repository in {os.path.relpath(place, folder)}. Remove it first.')
     return git(folder, '--git-dir', str(target), '--work-tree', str(folder), '-c', 'core.fsmonitor=false',
-               '-c', 'core.hooksPath=/dev/null', *args, timeout=timeout)
+               '-c', 'core.hooksPath=/dev/null', *args, timeout=timeout, errors=errors)
+
+
+def origin_of(repo):
+    """Origin's address for `gh -R`, without a sign-in that it can hold: other programs can read a command's arguments."""
+    return re.sub(r'(?<=://)[^/@]*@', '', git(repo, 'remote', 'get-url', 'origin').strip())
 
 
 def agent_command(schema, *, tools, model, prompt=None, resume=None, sources='project'):
@@ -468,8 +473,9 @@ class Captain:
         for name in AGENT_SETTINGS:
             with contextlib.suppress(OSError):
                 named += (Path(job['folder']) / name).read_text(errors='replace')
-        if any(part in AGENT_FILES for name in touched for part in name.split('/')) or \
-                any(name and name.rsplit('/', 1)[-1] in named for name in touched):
+        # Installed packages are listed too. Their own settings are not the project's, so only a full path counts there.
+        if any(part in AGENT_FILES for name in touched if not set(name.split('/')) & set(captain_box.INSTALLED) for part in name.split('/')) or \
+                any(name and name in named and re.search(rf'(?<![\w.-]){re.escape(name)}(?![\w/-])', named) for name in touched):
             raise CaptainError(f'A helper changed agent settings in this job. Read {job["folder"]} before you start a tab there.', 409)
         done = '\n'.join(f'- {row["who"]}: {row["text"]}' for row in job['events'][-12:])
         parts = [f'Go on with this job. A Captain helper worked on it in this folder, on the branch {job["branch"]}. '
@@ -862,7 +868,7 @@ class Captain:
     def _review(self, job):
         repo, number = self._repo(job), job['number']
         # The address of origin: gh can choose a fork's upstream, and the code comes from origin.
-        origin = git(repo['path'], 'remote', 'get-url', 'origin').strip()
+        origin = origin_of(repo['path'])
         done = subprocess.run(['gh', 'pr', 'view', str(number), '-R', origin, '--json', 'title,body,baseRefName,baseRefOid'], cwd=repo['path'],
                               capture_output=True, text=True, timeout=120)
         if done.returncode:
@@ -880,7 +886,7 @@ class Captain:
             if git(repo['path'], 'merge-base', base, head).strip() == head:  # merged already: compare with the base of that time
                 base = pull['baseRefOid']
             self._place(job, start=head, base=git(repo['path'], 'merge-base', base, head).strip())
-        diff = self._git(job, 'diff', '--no-ext-diff', '--no-textconv', job['base'], 'HEAD')
+        diff = self._git(job, 'diff', '--no-ext-diff', '--no-textconv', job['base'], 'HEAD', errors='replace')
         cut = f' (only its first {MAX_DIFF} of {len(diff)} characters: say in "summary" that you did not see all of it)' if len(diff) > MAX_DIFF else ''
         text = REVIEW_PROMPT.format(task=job['task'], number=number, title=clip(pull['title'], 300), body=clip(pull['body'], 6000), cut=cut, diff=diff[:MAX_DIFF])
         result, _ = self._ask(job['id'], CHECKER, job['folder'], text, tools='Read,Glob,Grep', sources='user')
@@ -968,7 +974,7 @@ class Captain:
         body = (f'{job.get("summary") or job["title"]}\n\nTests passed; {checked}.\n\n'
                 '🤖 Generated with [Claude Code](https://claude.com/claude-code)')
 
-        origin = git(repo, 'remote', 'get-url', 'origin').strip()
+        origin = origin_of(repo)
 
         def gh(*args):
             done = subprocess.run(['gh', 'pr', *args, '-R', origin, '--head', job['branch']], cwd=repo, capture_output=True, text=True,
