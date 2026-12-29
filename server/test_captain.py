@@ -27,8 +27,9 @@ role = 'captain' if 'reply' in schema else 'builder' if 'status' in schema else 
 with open(box / 'calls', 'a') as out: out.write(json.dumps([role, argv, text]) + '\n')
 replies = box / role
 rows = json.loads(replies.read_text())
-row = rows.pop(0) if len(rows) > 1 else rows[0]
-if len(rows): replies.write_text(json.dumps(rows))
+row = rows[0]
+# Write only to drop a used row: two helpers run at once, and one must not read the file while the other empties it.
+if len(rows) > 1: replies.write_text(json.dumps(rows[1:]))
 if row.get('hang'):
     print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'name': 'Bash', 'input': {'command': 'sleep  9'}}]}}), flush=True)
     import time; time.sleep(60)

@@ -36,6 +36,7 @@ function fixtures(state) {
       ...(state === 'heads-tasks' ? { goal: 'Review overlays', tasks: ['1 shell', '1 monitor'] } : {}),
       notices: state === 'toast' ? ['Fixture notice: Review the overlay result.'] : [],
     },
+    captain: { on: false },
     'projects/marks': {},
     'projects/backlog': { text: '' },
     'work/board': { revision: 1, projects: [], items: [], stages: [] },  // Home and the sidebar read the work board

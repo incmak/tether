@@ -23,7 +23,7 @@ const { Composer } = load('Composer.tsx', {
   './paneState': { shortFolder: folder => folder }, './keys': { keyLabel: key => key }, './history': { history: () => [], loadHistory() {}, remember() {} },
   './Sidebar': { chatTitle: () => 'Fixture' }, './AttachMenu': { useAttachMenu: () => ({ inputs: 'ATTACH-INPUTS', button: 'ATTACH-BUTTON', menu: null }) },
   './composerMorph': { useComposerMorph() {} }, './Suggest': { Suggestions: none }, './ImageViewer': { ImageViewer: none }, './Pasted': { PasteChip: none },
-  './useDictation': { useDictation: () => ({}) }, './host': { useHost: () => 'Test server' }, './wheelSideways': { wheelSideways() {} },
+  './captainState': { CaptainSender: React.createContext(null) }, './useDictation': { useDictation: () => ({}) }, './host': { useHost: () => 'Test server' }, './wheelSideways': { wheelSideways() {} },
 })
 const render = (agent, draft) => renderToStaticMarkup(React.createElement(Composer, {
   api() {}, pane: { id: '%1', agent, dir: '/srv/project', writable: true }, thread: 't1', disabled: false, draft, setDraft() {}, recoverable: [], onRecover() {}, onSend() {}, onStop() {},
