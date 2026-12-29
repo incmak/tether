@@ -3,7 +3,7 @@ import type { KeyboardEvent, ReactNode } from 'react'
 import { Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Eye, Pin, PinOff, Plus, Search, Settings2 } from 'lucide-react'
 import { errorText, SESSION_NAME, SESSION_NAME_HELP, type Api, type Pane } from './api'
 import { useAutonomy } from './Autonomy'
-import { jobName, type CaptainJob, type CaptainState } from './captainState'
+import { jobName, type CaptainJob, type CaptainProject, type CaptainRepo, type CaptainState } from './captainState'
 import { useModal, usePopover, type Anchor } from './hooks'
 import { ProjectIcon } from './projectIcon'
 import type { Prefs } from './prefs'
@@ -90,8 +90,8 @@ export function ProjectMenu({ scope, at, onClose, ...actions }: Props) {
     </div>
   }
   const detailRow = scope.all.find(row => row.id === (at ? shown : step))
-  const detail = detailRow && <ProjectDetail key={detailRow.id} row={detailRow} {...actions} pinned={prefs.pinned.includes(detailRow.session.id)} onPin={() => pin(detailRow)}
-    onLeave={onClose} head={at ? <h3>{detailRow.name}</h3> : undefined} />
+  const detail = detailRow && <ProjectDetail others={scope.all.filter(other => other.id !== detailRow.id)} key={detailRow.id} row={detailRow} {...actions} pinned={prefs.pinned.includes(detailRow.session.id)} onPin={() => pin(detailRow)}
+    onJoined={parent => { if (at) setShown(parent); else setStep(parent); setActive(parent) }} onLeave={onClose} head={at ? <h3>{detailRow.name}</h3> : undefined} />
   const phoneStep = !at && detail
 
   return <dialog {...modal} {...popover} className={at ? 'sheet popover project-menu wide' : 'sheet project-menu'} aria-label="Projects">
@@ -126,14 +126,14 @@ function Go({ label, note, onClick, expanded }: { label: string; note?: string; 
   return <button type="button" className="pm-set" aria-expanded={expanded} onClick={onClick}><span>{label}{note && <small>{note}</small>}</span>{expanded ? <ChevronDown size={16} aria-hidden="true" /> : <ChevronRight size={16} aria-hidden="true" />}</button>
 }
 
-function ProjectDetail({ row, head, api, prefs, update, captain, jobs, pinned, onPin, onLeave, onOpenPane, onOpenCaptain, onCaptainSettings, onInstructions, onRenamed }: ProjectMenuActions & { row: ProjectRow; head?: ReactNode; pinned: boolean; onPin: () => void; onLeave: () => void }) {
+function ProjectDetail({ row, others, onJoined, head, api, prefs, update, captain, jobs, pinned, onPin, onLeave, onOpenPane, onOpenCaptain, onCaptainSettings, onInstructions, onRenamed }: ProjectMenuActions & { row: ProjectRow; others: ProjectRow[]; onJoined: (parent: string) => void; head?: ReactNode; pinned: boolean; onPin: () => void; onLeave: () => void }) {
   const [part, setPart] = useState<'icon' | 'rename' | 'captain' | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const autonomy = useAutonomy(api, row.id)
   const levels = autonomy.data?.levels ?? [], own = autonomy.data?.project?.override ? String(autonomy.data.project.level) : ''
   const setup = captain.state?.projects[row.id]
-  const questions = jobs.filter(job => job.project === row.id && job.state === 'you')
+  const questions = jobs.filter(job => [row.id, ...row.parts.map(part => part.id)].includes(job.project) && job.state === 'you')
   const leave = (go: () => void) => () => { onLeave(); go() }
   const toggle = (next: typeof part) => () => { setError(''); setPart(part === next ? null : next) }
   async function run(action: () => Promise<unknown>) {
@@ -163,12 +163,19 @@ function ProjectDetail({ row, head, api, prefs, update, captain, jobs, pinned, o
     {!captain.state?.on ? <Go label="Captain" note="Off in Settings" onClick={leave(onCaptainSettings)} />
       : setup ? <Switch label="Captain" note="Runs tasks in helpers, without tabs." checked={setup.on} disabled={busy} onChange={on => void run(() => captain.act({ action: 'switch', project: row.id, on }))} />
       : <Go label="Captain" note="Not set up" expanded={part === 'captain'} onClick={toggle('captain')} />}
-    {part === 'captain' && !setup && <CaptainSetup folder={row.session.dir} busy={busy} onSave={(repo, test) => void run(async () => {
-      await captain.act({ action: 'project', project: row.id, name: row.name, repo, test })
+    {captain.state?.on && setup && <Go label="Captain’s repositories and workflows" expanded={part === 'captain'} onClick={toggle('captain')} />}
+    {part === 'captain' && setup && captain.state && <CaptainParts setup={setup} flows={captain.state.flows} folder={row.session.dir} busy={busy}
+      act={body => run(() => captain.act({ project: row.id, name: row.name, ...body }))} />}
+    {part === 'captain' && !setup && <RepoForm folder={row.session.dir} submit="Set up and turn on" busy={busy} onSave={body => void run(async () => {
+      await captain.act({ action: 'project', project: row.id, name: row.name, ...body })
       await captain.act({ action: 'switch', project: row.id, on: true })
       setPart(null)
     })} />}
     <hr />
+    {row.parts.length === 0 && others.length > 0 && <div className="pm-set"><span>Part of</span><SelectMenu label="Part of" className="sm-field pm-field" value="" options={[{ value: '', label: 'No other project' }, ...others.map(other => ({ value: other.id, label: other.name }))]}
+      onChange={parent => { update(now => ({ projectParents: { ...now.projectParents, [row.id]: parent } })); onJoined(parent) }} /></div>}
+    {row.parts.map(part => <div key={part.id} className="pm-set"><span>{part.session.name}<small>Part of this project</small></span><button type="button" className="pm-split" aria-label={`Separate ${part.session.name}`}
+      onClick={() => update(now => { const next = { ...now.projectParents }; delete next[part.id]; return { projectParents: next } })}>Separate</button></div>)}
     <Go label="Icon" expanded={part === 'icon'} onClick={toggle('icon')} />
     {part === 'icon' && <div className="pm-icons" role="group" aria-label="Project icon">{PROJECT_ICONS.map(icon => <button key={icon} type="button" aria-label={icon} title={icon} aria-pressed={prefs.projectIcons[row.id] === icon}
       onClick={() => choose('projectIcons', prefs.projectIcons[row.id] === icon ? null : icon)}><ProjectIcon id="x" name="" icons={{ x: icon }} size={18} /></button>)}</div>}
@@ -189,10 +196,37 @@ function ProjectDetail({ row, head, api, prefs, update, captain, jobs, pinned, o
   </div>
 }
 
-function CaptainSetup({ folder, busy, onSave }: { folder: string; busy: boolean; onSave: (repo: string, test: string) => void }) {
-  return <form className="pm-form" onSubmit={event => { event.preventDefault(); const data = new FormData(event.currentTarget); onSave(String(data.get('repo')).trim(), String(data.get('test')).trim()) }}>
-    <label>Repository folder<input name="repo" required defaultValue={folder} autoComplete="off" spellCheck={false} disabled={busy} /></label>
-    <label>Command that runs the tests<input name="test" required placeholder="npm test" autoComplete="off" spellCheck={false} disabled={busy} /></label>
-    <button className="primary" disabled={busy}>Set up and turn on</button>
+/** Captain's repositories and workflows in one project. */
+function CaptainParts({ setup, flows, folder, busy, act }: { setup: CaptainProject; flows: CaptainState['flows']; folder: string; busy: boolean; act: (body: Record<string, unknown>) => Promise<boolean> }) {
+  const [open, setOpen] = useState<string | null>(null)  // the repository whose form shows, '' for a new one
+  const toggle = (path: string) => () => setOpen(open === path ? null : path)
+  const save = (body: RepoValues) => { void act({ action: 'project', ...body }).then(done => { if (done) setOpen(null) }) }
+  return <div className="pm-parts">
+    <p className="pm-title">Repositories</p>
+    {setup.repos.map(repo => <div key={repo.path}>
+      <Go label={repo.name} note={[repo.test, repo.base && `into ${repo.base}`, repo.draft && 'drafts', repo.ticket && 'needs a ticket'].filter(Boolean).join(' · ')} expanded={open === repo.path} onClick={toggle(repo.path)} />
+      {open === repo.path && <RepoForm repo={repo} folder={repo.path} submit="Save" busy={busy} onSave={save} onRemove={() => void act({ action: 'remove-repo', repo: repo.path })} />}
+    </div>)}
+    <Go label="Add a repository" expanded={open === ''} onClick={toggle('')} />
+    {open === '' && <RepoForm folder={setup.repos.length ? '' : folder} submit="Add" busy={busy} onSave={save} />}
+    <p className="pm-title">Workflows</p>
+    {flows.map(flow => <Switch key={flow.id} label={flow.name} note={flow.about} checked={!setup.off.includes(flow.id)} disabled={busy} onChange={on => void act({ action: 'flow', flow: flow.id, on })} />)}
+  </div>
+}
+
+type RepoValues = { repo: string; test: string; base: string; draft: boolean; ticket: boolean }
+/** A saved repository keeps its folder: another folder is another repository. */
+function RepoForm({ repo, folder, submit, busy, onSave, onRemove }: { repo?: CaptainRepo; folder: string; submit: string; busy: boolean; onSave: (body: RepoValues) => void; onRemove?: () => void }) {
+  return <form className="pm-form" onSubmit={event => {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget), text = (key: string) => String(data.get(key) ?? '').trim()
+    onSave({ repo: repo?.path ?? text('repo'), test: text('test'), base: text('base'), draft: data.has('draft'), ticket: data.has('ticket') })
+  }}>
+    {!repo && <label>Repository folder<input name="repo" required defaultValue={folder} autoComplete="off" spellCheck={false} disabled={busy} /></label>}
+    <label>Command that runs the tests<input name="test" required defaultValue={repo?.test} placeholder="npm test" autoComplete="off" spellCheck={false} disabled={busy} /></label>
+    <label>Pull requests go into<input name="base" defaultValue={repo?.base} placeholder="The default branch" autoComplete="off" autoCapitalize="off" spellCheck={false} disabled={busy} /></label>
+    <label className="pm-check"><input type="checkbox" name="draft" defaultChecked={repo?.draft} disabled={busy} />Open them as drafts</label>
+    <label className="pm-check"><input type="checkbox" name="ticket" defaultChecked={repo?.ticket} disabled={busy} />Every change needs a ticket number</label>
+    <div className="pm-form-end"><button className="primary" disabled={busy}>{submit}</button>{onRemove && <button type="button" className="pm-remove" disabled={busy} onClick={onRemove}>Remove from Captain</button>}</div>
   </form>
 }

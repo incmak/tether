@@ -32,9 +32,10 @@ KEYS = {'pinned': list, 'sidePins': list, 'order': list, 'paneOrder': dict, 'sor
         'colors': dict, 'groups': list, 'groupOf': dict, 'groupBy': str, 'waitingOrder': str, 'attention': bool, 'imagePromptTuned': bool, 'mainModel': str,
         'activity': bool, 'activityAgents': bool, 'uiUsage': bool, 'fridayActs': bool, 'task_auto_close': bool, 'timeZone': str,
         'sidebarUsageHidden': list, 'agyFullAuto': bool, 'projectMode': bool, 'projectsOff': list,
-        'projectIcons': dict, 'projectAlerts': dict}
-# What each project has: a lucide icon name, and the quietest alerts its tabs may send (push.PANE_LEVELS; all is not kept).
-PROJECT_VALUES = {'projectIcons': re.compile(r'[a-z0-9-]{1,40}'), 'projectAlerts': re.compile('important|urgent|off')}
+        'projectIcons': dict, 'projectAlerts': dict, 'projectParents': dict}
+# What each project has: a lucide icon name, and the quietest alerts its tabs may send (push.PANE_LEVELS; all is not kept),
+# and the project that it is part of.
+PROJECT_VALUES = {'projectIcons': re.compile(r'[a-z0-9-]{1,40}'), 'projectAlerts': re.compile('important|urgent|off'), 'projectParents': re.compile(r'[0-9a-f]{12}')}
 GROUP_ID = re.compile(r'[a-z0-9-]{1,40}')
 MAX_STAMP_BROWSERS = 32
 STAMP_ID = re.compile(r'[!-~]{1,128}')

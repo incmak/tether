@@ -121,6 +121,8 @@ class ProjectAlertTests(unittest.TestCase):
         with patch.object(server.prefs_sync, 'load', return_value=saved), \
                 patch.object(server.projects, 'session_project', return_value=('0123456789ab', 'Garden')) as found:
             self.assertEqual(server.tab_project_alerts({'tmux_session': '$1'}), 'off')
+            saved['prefs']['projectParents'] = {'ba9876543210': '0123456789ab'}  # a part follows its project
+            self.assertEqual(server.project_alerts('ba9876543210'), 'off')
             found.assert_called_once_with('$1', create=False)
             found.side_effect = server.projects.ProjectError(404, 'gone')
             self.assertEqual(server.tab_project_alerts({'tmux_session': '$1'}), 'all')

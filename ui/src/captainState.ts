@@ -2,31 +2,35 @@ import { createContext, useCallback, useEffect, useState } from 'react'
 import { errorText, type Api, type Pane } from './api'
 
 export interface CaptainStep { who?: string; text: string; at: number }
-export interface CaptainQuestion { id: string; kind: 'choice' | 'stuck' | 'ship'; text: string; options: { label: string; detail: string }[] }
+export interface CaptainQuestion { id: string; kind: 'choice' | 'stuck' | 'ship' | 'plan' | 'report' | 'ticket'; text: string; options: { label: string; detail: string }[] }
 export interface CaptainJob {
-  id: number; project: string; title: string; ref: string; step: 'build' | 'test' | 'check' | 'ship'
+  id: number; project: string; title: string; ref: string; step: 'plan' | 'look' | 'review' | 'build' | 'test' | 'check' | 'ship'
+  flow: string; steps: string[]; report: string; repo: string; folder: string
   state: 'queued' | 'working' | 'you' | 'paused' | 'failed' | 'done'
   question: CaptainQuestion | null; events: CaptainStep[]; live: CaptainStep[]; helper: string
   files: [string, number, number][]; proof: { tests?: boolean; checked?: boolean }; result: string; branch: string; created: number
 }
+export interface CaptainRepo { name: string; path: string; test: string; base: string; draft: boolean; ticket: boolean }
+export interface CaptainFlow { id: string; name: string; about: string }
+export interface CaptainProject { name: string; on: boolean; repos: CaptainRepo[]; off: string[] }
 export interface CaptainLine { who: 'you' | 'captain'; text: string; jobs: number[]; at: number }
 export interface CaptainState {
-  on: boolean; limit: number; missing: string | null; steps: string[]; talking: string[]; jobs: CaptainJob[]
-  projects: Record<string, { name: string; repo: string; test: string; on: boolean }>
+  on: boolean; limit: number; missing: string | null; flows: CaptainFlow[]; talking: string[]; jobs: CaptainJob[]
+  projects: Record<string, CaptainProject>
   chats: Record<string, CaptainLine[]>
 }
 
 /** Sends one task from a tab to the Captain of that tab's project. Null while Captain is off. */
 export const CaptainSender = createContext<((from: Pane, text: string) => Promise<void>) | null>(null)
 
-const DOING = { build: 'Builder is working', test: 'Running the tests', check: 'Checker is reading the change', ship: 'Opening the pull request' }
+const DOING = { plan: 'Builder is writing the plan', look: 'Builder is looking for the cause', review: 'Checker is reading the pull request', build: 'Builder is working', test: 'Running the tests', check: 'Checker is reading the change', ship: 'Opening the pull request' }
 export const jobName = (job: CaptainJob) => `${job.ref ? job.ref + ' ' : ''}${job.title}`
 export function jobLine(job: CaptainJob, limit: number) {
   if (job.state === 'done') return job.result.startsWith('https://') ? 'Pull request opened' : job.result
   if (job.state === 'failed') return 'Stopped by a problem'
   if (job.state === 'paused') return 'Paused'
   if (job.state === 'queued') return `Waiting: ${limit} helpers work at once`
-  if (job.state === 'you') return job.question?.kind === 'ship' ? 'Ready to open a pull request' : 'Has a question'
+  if (job.state === 'you') return { ship: 'Ready to open a pull request', plan: 'The plan is ready', report: 'The report is ready' }[job.question?.kind as string] ?? 'Has a question'
   return job.live.length ? `${job.helper}: ${job.live[job.live.length - 1].text}` : DOING[job.step]
 }
 

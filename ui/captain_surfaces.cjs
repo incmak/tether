@@ -1,10 +1,11 @@
 // Captain at 320 and 1280 px, with the sample jobs of the approved prototype. Run: node ui/tools/verify.cjs --recipe ui/captain_surfaces.cjs --surface project-list,project-home,project-one,project-last,project-urgent,captain,captain-keep,captain-dark,captain-job,captain-list,captain-send,captain-settings
 const P = 'aaaaaaaaaaaa', at = Math.floor(Date.now() / 1000)
 const step = (who, text, ago) => ({ who, text, at: at - ago * 60 })
-const base = { project: P, ref: '', question: null, live: [], proof: {}, result: '', branch: 'captain/1', files: [] }
+const base = { project: P, ref: '', question: null, flow: 'fix', steps: ['build', 'test', 'check', 'ship'], report: '', repo: '/srv/tether', folder: '/srv/job', live: [], proof: {}, result: '', branch: 'captain/1', files: [] }
 const state = {
-  on: true, limit: 2, missing: null, steps: ['build', 'test', 'check', 'ship'], talking: [],
-  projects: { [P]: { name: 'Tether', repo: '/srv/tether', test: 'python3 scripts/run_tests.py server', on: true } },
+  on: true, limit: 2, missing: null, flows: [['fix', 'Fix a ticket', 'Change, test and check. Then it asks you.'], ['plan', 'Plan first', 'A plan for your OK first, then the change.'],
+    ['cause', 'Find the cause', 'A report on the cause. Nothing changes.'], ['review', 'Review a pull request', 'A list of problems. Nothing goes to GitHub.']].map(([id, name, about]) => ({ id, name, about })), talking: [],
+  projects: { [P]: { name: 'Tether', on: true, off: [], repos: [{ name: 'tether', path: '/srv/tether', test: 'python3 scripts/run_tests.py server', base: '', draft: false, ticket: false }] } },
   chats: { [P]: [{ who: 'you', text: 'Fix BS-1600 and BS-1601, and check why the export is slow.', jobs: [], at: at - 1100 },
     { who: 'captain', text: 'Started all three. I’ll come back when something needs you.', jobs: [1, 2, 3], at: at - 1080 }] },
   jobs: [
@@ -16,6 +17,9 @@ const state = {
       live: [step('', 'Searching for parse_date', 1), step('', 'Reading server/filing/dates.py', 0), step('', 'Changing server/filing/dates.py', 0)] },
     { ...base, id: 3, title: 'Export is slow', step: 'build', state: 'queued', helper: 'Builder', created: at - 120, events: [] }],
 }
+const PLAN = { ...state.jobs[0], step: 'plan', flow: 'plan', steps: ['plan', 'build', 'test', 'check', 'ship'], helper: 'Builder', proof: {}, files: [], events: [step('Builder', 'wrote the plan', 2)],
+  report: '**Cause:** `names.py:41` writes the full name, and the file system stops at 255 bytes.\n\n1. Cut the name at 120 characters.\n2. Keep the file ending.\n3. Add a test with a long name.\n\n**Risk:** two long names can become equal, so a short number goes at the end.',
+  question: { id: 'q1', kind: 'plan', text: 'Cut long names before the file is written', options: [{ label: 'Build it', detail: 'Or type what to change in the plan.' }] } }
 const prepare = page => page.route('**/mobile/api/captain', route => {
   return route.fulfill({ json: state })
 })
@@ -40,7 +44,7 @@ const OTHER = 'bbbbbbbbbbbb'
 const twoProjects = async (page, more = {}) => {
   // Every device shares the projects' switches, so an earlier surface can have left one off.
   const reset = await page.evaluate(() => fetch('/mobile/api/prefs', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Codex-Mobile': '1' },
-    body: JSON.stringify({ changes: { projectsOff: [], projectAlerts: {}, projectIcons: {}, pinned: [] }, stamps: Object.fromEntries(['projectsOff', 'projectAlerts', 'projectIcons', 'pinned'].map(key => [key, [Date.now(), 'verify']])) }) }).then(answer => answer.ok))
+    body: JSON.stringify({ changes: { projectsOff: [], projectAlerts: {}, projectIcons: {}, projectParents: {}, pinned: [] }, stamps: Object.fromEntries(['projectsOff', 'projectParents', 'projectAlerts', 'projectIcons', 'pinned'].map(key => [key, [Date.now(), 'verify']])) }) }).then(answer => answer.ok))
   if (!reset) throw new Error('The project switches could not be reset')
   const data = await page.evaluate(() => fetch('/mobile/api/sessions').then(answer => answer.json()))
   const own = data.sessions[0]
@@ -177,6 +181,75 @@ module.exports = {
     } },
   'captain-dark': { about: 'The Captain chat in the Ink dark theme', prepare: dark, open, landmark: 'html[data-theme=dark] .captain-page[open] .cap-ask' },
   captain: { about: 'The Captain chat with a question', prepare, open, landmark: '.captain-page[open] .cap-ask' },
+  'captain-plan': { about: 'A plan that waits for approval, and the workflow choice for the next message', landmark: '.captain-page[open] .cap-report >> text=names.py >> nth=0',
+    prepare: page => page.route('**/mobile/api/captain', route => route.fulfill({ json: { ...state, jobs: [PLAN, ...state.jobs.slice(1)] } })), open },
+  'captain-flow': { about: 'The person chooses the workflow, and the message carries it', landmark: '[role=listbox] >> text=Find the cause',
+    prepare: page => page.route('**/mobile/api/captain', route => route.fulfill({ json: { ...state, jobs: state.jobs.slice(1) } })),
+    open: async (page, ctx) => {
+      if (ctx.phone) await page.getByRole('button', { name: /^(Open sessions(?:\.|$)|(?:Sessions|Menu|Open menu|Home)$)/ }).first().click()
+      await page.getByRole('button', { name: /^Captain/ }).first().click()
+      const pick = page.locator('.cap-flow'), bodies = []
+      page.on('request', request => { if (request.method() === 'POST' && request.url().endsWith('/mobile/api/captain')) bodies.push(request.postDataJSON()) })
+      await pick.click(); await page.getByRole('option', { name: /^Find the cause/ }).click()
+      await page.locator('.cap-composer input').fill('Why is the export slow?'); await page.locator('.cap-composer button[type=submit]').click()
+      await page.waitForFunction(() => !document.querySelector('.cap-composer input').value)
+      if (bodies[0]?.flow !== 'cause') throw new Error('Wrong request: ' + JSON.stringify(bodies))
+      if (!(await pick.textContent()).includes('Captain picks')) throw new Error('The choice stayed for the next message')
+      await pick.click()
+    } },
+  'project-group': { about: 'A project becomes part of another: one row, its tabs count there, and it can separate again', landmark: '.project-menu[open] .pm-body >> text=Part of this project',
+    open: async (page, ctx) => {
+      await (await openSwitch(page, ctx)).click()
+      const menu = page.locator('.project-menu[open]')
+      const row = menu.locator('.pm-row', { hasText: 'Garden' })
+      const join = async () => {
+        await menu.getByRole('button', { name: 'Settings for Garden' }).click()
+        await menu.getByRole('button', { name: /^Part of/ }).click()
+        await page.getByRole('option').nth(1).click()
+      }
+      await join()
+      await menu.getByRole('button', { name: 'Separate Garden' }).waitFor()
+      await menu.locator('.pm-body').getByRole('button', { name: 'Release notes' }).waitFor() // its waiting tab counts in the parent
+      if (!ctx.phone && await row.count()) throw new Error('The part still has its own row')
+      await menu.getByRole('button', { name: 'Separate Garden' }).click()
+      if (ctx.phone) await menu.getByRole('button', { name: 'Back to projects' }).click()
+      await row.first().waitFor()
+      await join()
+      await menu.getByRole('button', { name: 'Separate Garden' }).scrollIntoViewIfNeeded()
+    } },
+  'captain-tab': { about: 'A waiting job opens as a tab: the request names the job, and a refusal shows', landmark: '.captain-page[open] .cap-panel >> text=Open as a tab', prepare, expect: { delegate: 409 },
+    open: async (page, ctx) => {
+      const own = await page.evaluate(() => fetch('/mobile/api/sessions').then(answer => answer.json())).then(data => data.sessions[0].tmux_session)
+      await page.route('**/mobile/api/projects/marks', route => route.fulfill({ json: { [own]: { project: P, revision: 1, context: false, stale: [] } } }))
+      await page.reload()
+      const bodies = []
+      await page.route('**/mobile/api/delegate', route => { bodies.push(route.request().postDataJSON()); return route.fulfill({ status: 409, json: { error: 'A helper changed agent settings in this job.' } }) })
+      await open(page, ctx)
+      await page.locator('.cap-job').first().click()
+      await page.getByRole('button', { name: 'Open as a tab' }).click()
+      await page.locator('.cap-panel').getByText('A helper changed agent settings').waitFor()
+      if (bodies.length !== 1 || bodies[0].captain_job !== 1 || 'message' in bodies[0] || 'cwd' in bodies[0]) throw new Error('Wrong request: ' + JSON.stringify(bodies))
+    } },
+  'project-captain': { about: 'Captain in the settings of one project: two repositories and the workflows', landmark: '.project-menu[open] .pm-parts >> text=Workflows',
+    prepare: page => page.route('**/mobile/api/captain', route => route.fulfill({ json: { ...state, projects: { ...state.projects, [OTHER]: { ...state.projects[P], name: 'Garden', off: ['review'],
+      repos: [{ name: 'garden-api', path: '/srv/garden-api', test: 'npm run test', base: 'dev', draft: true, ticket: true }, { name: 'garden-jobs', path: '/srv/garden-jobs', test: 'pytest', base: '', draft: false, ticket: false }] } } } })),
+    open: async (page, ctx) => {
+      await (await openSwitch(page, ctx)).click()
+      const menu = page.locator('.project-menu[open]'), bodies = []
+      page.on('request', request => { if (request.method() === 'POST' && request.url().endsWith('/mobile/api/captain')) bodies.push(request.postDataJSON()) })
+      await menu.getByRole('button', { name: 'Settings for Garden' }).click()
+      await menu.getByRole('button', { name: /repositories and workflows/ }).click()
+      await menu.getByRole('button', { name: /^garden-api/ }).click()
+      await menu.getByLabel('Pull requests go into').fill('main')
+      await menu.getByRole('button', { name: 'Save', exact: true }).click()
+      await menu.getByLabel('Pull requests go into').waitFor({ state: 'detached' })
+      await menu.getByRole('switch', { name: /^Review a pull request/ }).click()
+      await page.waitForTimeout(300)
+      const [saved, flow] = bodies
+      if (saved?.base !== 'main' || saved.repo !== '/srv/garden-api' || !saved.draft || !saved.ticket || flow?.flow !== 'review' || flow.on !== true) throw new Error('Wrong request: ' + JSON.stringify(bodies))
+      await menu.getByRole('button', { name: /^garden-api/ }).click()
+      await menu.locator('.pm-parts').evaluate(node => node.scrollIntoView({ block: 'start' }))
+    } },
   'captain-job': { about: 'One working job, with the live steps of its helper', prepare, landmark: '.captain-page[open] .cap-live',
     open: async (page, ctx) => { await open(page, ctx); await page.locator('.cap-job').nth(1).click() } },
   'captain-list': { about: 'The list of projects and jobs', prepare, landmark: '.captain-page[open] .cap-side .cap-row.kid >> nth=0',
@@ -210,7 +283,7 @@ module.exports = {
       if (bodies.length !== 2 || bodies.some(body => body.action !== 'send' || body.text !== 'Fix the slow export' || !body.folder)) throw new Error('Wrong request: ' + JSON.stringify(bodies))
       await box.fill('Fix the slow export'); await plus.click()
     } },
-  'captain-settings': { about: 'The switches in Settings', prepare, landmark: 'dialog.preferences[open] >> text=Tests: python3 scripts/run_tests.py server',
+  'captain-settings': { about: 'The switches in Settings', prepare, landmark: 'dialog.preferences[open] >> text=/^tether$/',
     open: async (page, ctx) => {
       if (ctx.phone) await page.getByRole('button', { name: /^(Open sessions(?:\.|$)|(?:Sessions|Menu|Open menu|Home)$)/ }).first().click()
       await page.getByRole('button', { name: 'Settings', exact: true }).first().click()

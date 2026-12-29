@@ -162,7 +162,10 @@ def _same_worktree_dir(base_fd, name, dir_fd, identity):
                 pass
 
 
-def create(folder, branch):
+def create(folder, branch, *, start=None, deps=True):
+    """start: the commit to begin from, instead of the main checkout's HEAD. deps=False is for code that nobody here has
+    read: it installs nothing and runs no hooks, because both can run files of the new folder
+    (a hook of the project often installs packages)."""
     if not isinstance(branch, str) or not branch:
         raise ValueError('Enter a branch name for the new worktree.')
     repo = info(folder)
@@ -185,13 +188,15 @@ def create(folder, branch):
         raise ValueError(f'{path} already exists.')
     if os.path.lexists(base) and not base.is_dir():
         raise ValueError(f'{base} is not a folder.')
-    head = _git(main, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}')
+    head = _git(main, 'rev-parse', '--verify', '--quiet', (start or 'HEAD') + '^{commit}')
     if head.returncode:
-        raise ValueError('The repository has no commits yet.')
+        raise ValueError('That commit is not in the repository.' if start else 'The repository has no commits yet.')
     base_fd, dir_fd, identity = _create_worktree_dir(base, name)
     try:
         try:
-            added = _git(main, 'worktree', 'add', '-b', branch, '--', str(path), head.stdout.strip(),
+            # The project's own post-checkout hook runs in the new folder, and often installs packages there.
+            hooks = () if deps else ('-c', 'core.hooksPath=/dev/null')
+            added = _git(main, *hooks, 'worktree', 'add', '-b', branch, '--', str(path), head.stdout.strip(),
                          timeout=ADD_TIMEOUT)
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f'Worktree creation timed out at {path}. Check it before retrying.') from exc
@@ -219,7 +224,7 @@ def create(folder, branch):
             except OSError:
                 pass
     try:
-        deps = worktree_deps.install(path)
+        deps = worktree_deps.install(path) if deps else None
     except Exception as exc:
         deps = worktree_deps.failed(exc)
     return Worktree({'branch': branch, 'path': str(path), 'deps': deps},

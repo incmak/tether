@@ -23,14 +23,16 @@ import captain_net
 import paths
 
 AGENT_MEMORY = '1500M'
-TEST_MEMORY = '6G'
+TEST_MEMORY = '12G'  # a suite of 32,000 tests with 4 workers took 8 GB (2026-12-30)
 KEEP = ('PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'USER', 'LOGNAME', 'SHELL')
 BUS = ('DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR')  # systemd-run needs these; the helper inside must not have them
 SYSTEM = ('/usr', *('/etc/' + name for name in (
     'alternatives', 'ca-certificates', 'fonts', 'group', 'hosts', 'ld.so.cache', 'ld.so.conf', 'ld.so.conf.d', 'locale.alias',
     'localtime', 'mime.types', 'nsswitch.conf', 'passwd', 'python3', 'python3.12', 'ssl', 'timezone')))
 LINKS = ('/bin', '/lib', '/lib64', '/sbin')
-HOME_READ = ('.local/share/pnpm/store', '.cache/ms-playwright')  # node_modules links into the store
+# node_modules links into the pnpm store, and a .venv into uv's Pythons.
+HOME_READ = ('.local/share/pnpm/store', '.cache/ms-playwright', '.local/share/uv/python')
+INSTALLED = ('node_modules', '.venv')
 STATE = '/claude'  # Claude's own folder in the box
 TOKEN_SPARE = 5 * 60
 
@@ -79,8 +81,24 @@ def environment(*, claude=False):
     return env
 
 
-def command(argv, folder, *, write, memory=AGENT_MEMORY, home=None, read=(), door=None, state=None):
+def dependencies(folder, main):
+    """Installed packages of the main checkout that this worktree lacks: [(from, to)]. Makes the empty folders to show
+    them in. Git ignores both names, and a tracked or already filled folder stays as it is."""
+    found = []
+    for name in INSTALLED:
+        source, target = Path(main) / name, Path(folder) / name
+        if source.is_symlink() or not source.is_dir() or target.is_symlink() or (target.exists() and any(target.iterdir())):
+            continue
+        ignored = subprocess.run(['git', '-C', str(main), 'check-ignore', '-q', name + '/'], capture_output=True, timeout=30)
+        if ignored.returncode == 0:
+            target.mkdir(exist_ok=True)
+            found.append((source, target))
+    return found
+
+
+def command(argv, folder, *, write, memory=AGENT_MEMORY, home=None, read=(), door=None, state=None, packages=()):
     """read: more folders to show, read-only (a worktree's main .git). door: the socket of a captain_net.Door.
+    packages: from dependencies(). Read-only, also at their own path, because a .venv names itself in its scripts.
     state: a folder that keeps Claude's conversation for a later turn; without it the conversation ends here."""
     reason = missing()
     if reason:
@@ -100,6 +118,8 @@ def command(argv, folder, *, write, memory=AGENT_MEMORY, home=None, read=(), doo
     for path in read:
         box += ['--ro-bind', str(path), str(path)]
     box += ['--bind' if write else '--ro-bind', str(folder), str(folder)]
+    for source, target in packages:
+        box += ['--ro-bind', str(source), str(source), '--ro-bind', str(source), str(target)]
     if (folder / '.git').exists():
         box += ['--ro-bind', str(folder / '.git'), str(folder / '.git')]
     if door:

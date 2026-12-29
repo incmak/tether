@@ -10,7 +10,7 @@ export function CaptainSettings({ api }: { api: Api }) {
   const change = (body: Record<string, unknown>) => { setProblem(''); void act({ action: 'switch', ...body }).catch(failure => setProblem(errorText(failure))) }
   return <>
     <Toggle scope="This server" title="Captain" note="One chat for each project. Helpers do the work without opening tabs. Off: queued jobs wait; a running step finishes first." checked={!!state?.on} disabled={!state || !!state.missing} onChange={on => change({ on })} />
-    {state?.on && Object.entries(state.projects).map(([id, row]) => <Toggle key={id} scope="This server" title={row.name} note={`Tests: ${row.test}`} checked={row.on} onChange={on => change({ on, project: id })} />)}
+    {state?.on && Object.entries(state.projects).map(([id, row]) => <Toggle key={id} scope="This server" title={row.name} note={row.repos.map(repo => repo.name).join(', ')} checked={row.on} onChange={on => change({ on, project: id })} />)}
     {state?.on && !Object.keys(state.projects).length && <p className="setting-note">No project is set up yet.</p>}
     {(problem || error || state?.missing) && <p className="setting-note" role="alert">{problem || error || state?.missing}</p>}
   </>

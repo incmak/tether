@@ -317,9 +317,10 @@ REMINDERS = reminders.Ticker({'push': deliver_reminder_push, 'ping': urgent_ping
 
 
 def project_alerts(project):
-    """The alert level that a project allows. A failed read must not hide an alert."""
+    """The alert level that a project allows; one that is part of another follows that one. A failed read must not hide an alert."""
     try:
-        return prefs_sync.load()['prefs'].get('projectAlerts', {}).get(project, 'all')
+        saved = prefs_sync.load()['prefs']
+        return saved.get('projectAlerts', {}).get(saved.get('projectParents', {}).get(project, project), 'all')
     except (OSError, ValueError, AttributeError):
         return 'all'
 
@@ -7046,6 +7047,13 @@ class Handler(BaseHTTPRequestHandler):
                 generation = SESSIONS_GENERATION[0]
                 entries = current_sessions()
                 delegate.check_place(body)
+                job = body.pop('captain_job', None)  # Open as a tab: Captain gives the folder and the first message
+                if job is not None:
+                    try:
+                        body['cwd'], body['message'] = captain.get_captain().handoff(job)
+                    except captain.CaptainError as error:
+                        self.respond(error.status, {'error': str(error)})
+                        return
                 entry = delegate.validate(body, entries)
                 folder = agent_folder(entry)
                 chosen = chat_folder(body['cwd']) if 'cwd' in body else None
@@ -7095,6 +7103,8 @@ class Handler(BaseHTTPRequestHandler):
                 warning = (antigravity_accounts.mismatch_warning(entries)
                            if body.get('agent') == 'antigravity' and antigravity_provider._choice()[0] == 'google'
                            else None)
+                if job is not None:
+                    captain.get_captain().let_go(job)
                 launch_notice = launch_info.get('fallback_notice')
                 self.respond(201, {'pane': pane, 'name': name, **({'worktree': made} if made else {}),
                                    **({'group': stack} if stack else {}),

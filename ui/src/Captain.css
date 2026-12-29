@@ -58,16 +58,29 @@
 .captain-page .cap-buttons button { min-height: 44px; padding: 0 16px; border: 0; border-radius: 12px; background: var(--line); color: var(--text); font-weight: 600; white-space: nowrap; }
 .captain-page .cap-buttons .primary { background: var(--accent-fill); color: var(--accent-text); }
 .captain-page .cap-buttons .plain { background: none; }
+.captain-page .cap-flow { display: flex; align-items: center; gap: 6px; width: fit-content; max-width: 100%; min-height: 36px; margin: 0; padding: 0 10px; border: 0; border-radius: 18px; background: none; color: var(--muted); font-size: 13.5px; }
+.cap-report { font-size: 14.5px; line-height: 1.5; overflow-wrap: anywhere; }
+.captain-page .cap-report :is(p, ul, ol, pre, table) { margin: 0 0 10px; }
+.captain-page .cap-report ul { padding-left: 20px; list-style: disc; }
+.captain-page .cap-report ol { padding-left: 22px; list-style: decimal; }
+.captain-page .cap-report :is(h1, h2, h3, h4) { margin: 12px 0 6px; padding: 0; font-size: 14.5px; font-weight: 600; }
+.cap-report pre { overflow: auto; padding: 10px; border-radius: 8px; background: var(--hover); }
+.cap-report code { font-size: 13px; }
+.cap-report a { color: var(--accent-ink); }
+.cap-ask .cap-report { max-height: 30dvh; overflow: auto; padding: 0 8px; }
 .cap-composer { display: flex; align-items: center; padding: 4px 4px 4px 14px; border: 1px solid var(--line); border-radius: 26px; background: var(--surface); }
 .cap-composer:focus-within { border-color: var(--accent); }
 .captain-page .cap-composer input { flex: 1; min-width: 0; min-height: 44px; padding: 0 6px; border: 0; outline: 0; background: none; color: inherit; font-size: 16px; box-shadow: none; }
-.captain-page .cap-composer button { display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 50%; background: var(--accent-fill); color: var(--accent-text); }
-.captain-page .cap-composer button:disabled { opacity: .5; }
+.cap-composer.two { flex-wrap: wrap; justify-content: space-between; padding-left: 6px; }
+.captain-page .cap-composer.two input { flex: 1 0 100%; padding: 0 10px; }
+.captain-page .cap-composer button[type=submit] { display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 50%; background: var(--accent-fill); color: var(--accent-text); }
+.captain-page .cap-composer button[type=submit]:disabled { opacity: .5; }
 .cap-panel { width: 390px; border-left: 1px solid var(--line); background: var(--bg); display: flex; flex-direction: column; min-height: 0; }
 .cap-panel-body { overflow: auto; padding: 18px; overflow-wrap: anywhere; }
 .cap-panel-body h2 { font-size: 19px; font-weight: 600; line-height: 1.3; }
 .cap-panel-body > p { color: var(--muted); font-size: 14px; }
 .cap-panel-body > a { display: inline-flex; align-items: center; min-height: 44px; color: var(--accent-ink); }
+.captain-page .cap-panel-body .cap-problem { padding: 10px 0 0; }
 .captain-page .cap-panel-body h3 { font-size: 14px; font-weight: 600; margin: 24px 0 8px; }
 .captain-page .cap-panel-body .cap-buttons { padding: 14px 0 0; }
 .cap-live li { padding: 4px 0; font-size: 14px; color: var(--muted); }
@@ -78,7 +91,7 @@
 .cap-files li { display: flex; gap: 10px; padding: 6px 0; font-size: 14px; font-variant-numeric: tabular-nums; }
 .cap-files li span:first-child { flex: 1; min-width: 0; }
 .captain-page .cap-shade { display: none; }
-@media (hover: hover) { .captain-page :is(.cap-row, .cap-job, .cap-option):not(:disabled):hover { background: var(--hover); } }
+@media (hover: hover) { .captain-page :is(.cap-flow, .cap-row, .cap-job, .cap-option):not(:disabled):hover { background: var(--hover); } }
 @media (max-width: 1080px) { .cap-panel { position: fixed; inset: 0 0 0 auto; width: min(420px, 100%); z-index: 3; box-shadow: -20px 0 50px #0006; } }
 @media (max-width: 760px) {
   .captain-page[open] { grid-template-columns: minmax(0, 1fr); }
@@ -87,7 +100,7 @@
   .cap-side { position: fixed; inset: 0 auto 0 0; width: min(320px, 88%); z-index: 4; visibility: hidden; transform: translateX(-100%); }
   .list-open .cap-side { visibility: visible; transform: none; }
   .captain-page .cap-shade { display: block; position: fixed; inset: 0; z-index: 3; border: 0; border-radius: 0; background: #0009; }
-  .captain-page .cap-row { min-height: 46px; }
+  .captain-page :is(.cap-row, .cap-flow) { min-height: 46px; }
   .cap-panel { width: 100%; box-shadow: none; }
   .cap-log { padding: 16px 14px; }
   .cap-dock { padding-inline: 10px; }

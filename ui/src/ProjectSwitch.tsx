@@ -8,7 +8,7 @@ import './ProjectSwitch.css'
 
 type Scope = ReturnType<typeof useProjectScope>
 /** A chosen project always keeps its switch: without it nothing says that other tabs are hidden, and there is no way back. */
-export const hasProjectSwitch = (scope: Scope) => scope.rows.length > 1 || !!scope.id || scope.all.some(row => row.off)
+export const hasProjectSwitch = (scope: Scope) => scope.rows.length > 1 || !!scope.id || scope.all.some(row => row.off || row.parts.length > 0)
 
 /** Chooses the project that the window shows. Other projects' waiting tabs stay counted beside the name. */
 export function ProjectSwitch({ scope, ...actions }: { scope: Scope } & ProjectMenuActions) {
