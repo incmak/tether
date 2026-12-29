@@ -420,6 +420,13 @@ async function main() {
         const dark = await alert.evaluate(node => getComputedStyle(node.parentElement).backgroundColor)
         if (dark === 'rgb(255, 255, 255)' || dark === colors[1]) errors.push(`the error screen ignores the dark theme: ${dark}`)
         if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `${name}-error-dark.png`) })
+        const phoneWidth = drawer.getByRole('button', { name: 'Phone width' })
+        if (await phoneWidth.isVisible()) {
+          await phoneWidth.click()
+          const narrow = await alert.evaluate(node => [node, node.parentElement].map(item => getComputedStyle(item).backgroundColor))
+          if (narrow[0] !== narrow[1]) errors.push(`at phone width the error sits on another color: ${narrow.join(' on ')}`)
+          await phoneWidth.click()
+        }
         await page.evaluate(() => { delete document.documentElement.dataset.theme })
         if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `${name}-error.png`) })
         await closeDrawer()
