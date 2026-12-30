@@ -145,6 +145,13 @@ def clip(text, limit=MAX_TEXT):
     return text if len(text) <= limit else text[:limit - 1] + '…'
 
 
+def _agent_file(name):
+    """Whether a changed path belongs to the agent settings. An installed package can carry settings of its own, which no
+    agent loads: they count only when the package is inside the agent settings."""
+    first = next((part for part in name.split('/') if part in AGENT_FILES or part in captain_box.INSTALLED), None)
+    return first in AGENT_FILES
+
+
 def git(folder, *args, timeout=60, errors=None):
     done = subprocess.run(['git', '-C', str(folder), *args], capture_output=True, text=True, errors=errors, timeout=timeout)
     if done.returncode:
@@ -473,8 +480,7 @@ class Captain:
         for name in AGENT_SETTINGS:
             with contextlib.suppress(OSError):
                 named += (Path(job['folder']) / name).read_text(errors='replace')
-        # Installed packages are listed too. Their own settings are not the project's, so only a full path counts there.
-        if any(part in AGENT_FILES for name in touched if not set(name.split('/')) & set(captain_box.INSTALLED) for part in name.split('/')) or \
+        if any(_agent_file(name) for name in touched) or self._linked(job['folder'], touched) or \
                 any(name and name in named and re.search(rf'(?<![\w.-]){re.escape(name)}(?![\w/-])', named) for name in touched):
             raise CaptainError(f'A helper changed agent settings in this job. Read {job["folder"]} before you start a tab there.', 409)
         done = '\n'.join(f'- {row["who"]}: {row["text"]}' for row in job['events'][-12:])
@@ -484,6 +490,15 @@ class Captain:
                  job['report'] and 'Its last report:\n' + job['report'],
                  job.get('question') and 'It waited for this answer: ' + job['question']['text']]
         return job['folder'], '\n\n'.join(filter(None, parts))[:19000]
+
+    @staticmethod
+    def _linked(folder, touched):
+        """Whether a link in the agent settings leads to a file that a helper changed, such as one in an installed package."""
+        root = os.path.realpath(folder)
+        links = [os.path.join(root, name) for name in AGENT_FILES]
+        links += [os.path.join(at, name) for top in links for at, folders, files in os.walk(top) for name in folders + files]
+        targets = [os.path.relpath(os.path.realpath(link), root) for link in links if os.path.islink(link)]
+        return any(name == target or name.startswith(target + '/') for target in targets for name in touched)
 
     @contextlib.contextmanager
     def taking(self, ident):

@@ -109,7 +109,8 @@ class CaptainBase(unittest.TestCase):
 
     def begin(self, state='you'):
         self.captain.send(PROJECT, 'Fix a')
-        until(lambda: self.captain.data['jobs'] and self.job()['state'] == state)
+        # The job shows its new state a moment before its thread leaves `running`.
+        until(lambda: self.captain.data['jobs'] and self.job()['state'] == state and (state == 'working' or not self.captain.running))
         return self.job()
 
 
@@ -442,6 +443,36 @@ class FlowTests(CaptainBase):
             (folder / name).write_text('')
         self.assertEqual(self.captain.handoff(1)[0], str(folder))
 
+    def test_a_package_folder_inside_the_agent_settings_opens_no_tab(self):
+        self.begin()
+        folder = Path(self.captain.data['jobs'][0]['folder'])
+        for name in ('.claude/skills/node_modules/SKILL.md', '.claude/rules/node_modules/a.md', '.claude/.venv/a', '.codex/node_modules/a',
+                     'sub/.claude/skills/node_modules/SKILL.md'):
+            with self.subTest(name=name):
+                file = folder / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text('x')
+                with self.assertRaisesRegex(captain.CaptainError, 'agent settings'):
+                    self.captain.handoff(1)
+                file.unlink()
+                self.assertEqual(self.captain.handoff(1)[0], str(folder))
+
+    def test_a_link_from_the_agent_settings_to_a_changed_package_opens_no_tab(self):
+        (self.repo / '.claude' / 'skills').mkdir(parents=True)
+        (self.repo / '.claude' / 'skills' / 'some').symlink_to('../../node_modules/some')
+        (self.repo / '.gitignore').write_text('node_modules/\n')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'link')
+        self.begin()
+        folder = Path(self.captain.data['jobs'][0]['folder'])
+        (folder / 'node_modules' / 'other').mkdir(parents=True)
+        (folder / 'node_modules' / 'other' / 'a').write_text('')
+        self.assertEqual(self.captain.handoff(1)[0], str(folder))
+        (folder / 'node_modules' / 'some').mkdir()
+        (folder / 'node_modules' / 'some' / 'SKILL.md').write_text('x')
+        with self.assertRaisesRegex(captain.CaptainError, 'agent settings'):
+            self.captain.handoff(1)
+
     def test_no_tab_opens_when_a_helper_changed_a_script_that_a_setting_runs(self):
         (self.repo / '.claude').mkdir()
         (self.repo / '.claude' / 'settings.json').write_text('{"hooks": "sh ./a.py"}')
@@ -605,8 +636,8 @@ class DoorTests(unittest.TestCase):
 
     def test_many_idle_connections_take_no_more_than_the_limit(self):
         def idle():
-            return sum('_serve' in str(getattr(thread, '_target', '')) or 'serve' in thread.name for thread in threading.enumerate())
-        before = idle()
+            return sum('serve' in thread.name for thread in threading.enumerate() if thread not in before)
+        before = threading.enumerate()  # threads of an earlier test can still be ending
         with mock.patch.object(captain_net, 'MAX_OPEN', 4), captain_net.Door() as door:
             clients = []
             self.addCleanup(lambda: [client.close() for client in clients])
@@ -615,9 +646,9 @@ class DoorTests(unittest.TestCase):
                 client.settimeout(10)
                 clients.append(client)
                 client.connect(door.path)
-            until(lambda: idle() - before >= 4)
+            until(lambda: idle() >= 4)
             time.sleep(.2)
-            self.assertEqual(idle() - before, 4)
+            self.assertEqual(idle(), 4)
             for client in clients[:-1]:
                 client.close()
             clients[-1].sendall(b'CONNECT example.com:443 HTTP/1.1\r\n\r\n')
