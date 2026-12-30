@@ -480,6 +480,21 @@ class FlowTests(CaptainBase):
                 captain.git(job['folder'], 'commit', '-qm', 'no link')
                 job['base'] = captain.git(job['folder'], 'rev-parse', 'HEAD').strip()
 
+    def test_an_untouched_job_opens_when_git_changes_a_settings_file_at_checkout(self):
+        (self.repo / '.gitattributes').write_text('*.ps1 text eol=crlf\n')
+        (self.repo / '.claude').mkdir()
+        (self.repo / '.claude' / 'x.ps1').write_text('a\n')
+        (self.repo / '.claude' / 'settings.json').write_text('{"deny": ["Edit(.git/**)"]}')  # names the worktree's own .git
+        self.git('add', '.')
+        self.git('commit', '-qm', 'settings')
+        self.begin()
+        file = Path(self.captain.data['jobs'][0]['folder']) / '.claude' / 'x.ps1'
+        self.assertEqual(file.read_bytes(), b'a\r\n')
+        self.captain.handoff(1)
+        file.write_bytes(b'b\r\n')
+        with self.assertRaisesRegex(captain.CaptainError, 'agent settings'):
+            self.captain.handoff(1)
+
     def test_agent_settings_that_git_does_not_list_open_no_tab(self):
         sha = self.git('rev-parse', 'HEAD').strip()
         for name in ('.gemini', 'vendor/x'):  # submodules without content

@@ -199,12 +199,15 @@ def check_agent_settings(repo, folder, base):
                 before[name] = about.split()[2]
     found, links = set(), set()
     for place, folders, files in os.walk(folder, onerror=_unreadable):
-        for name in folders + files:
-            path = os.path.join(place, name)
-            if os.path.islink(path):
-                links.add(os.path.relpath(path, folder))
-            elif name in files:
-                found.add(os.path.relpath(path, folder))
+        inside = os.path.relpath(place, folder)
+        for names, kind in ((folders, None), (files, found)):
+            for name in names:
+                path = name if inside == '.' else f'{inside}/{name}'
+                if os.path.islink(os.path.join(folder, path)):
+                    links.add(path)
+                elif kind is not None:
+                    kind.add(path)
+    found.discard('.git')  # the worktree's own link, which job_git checks
     settings = {name for name in found | set(before) if _agent_file(name)}
 
     def same(name):
@@ -212,7 +215,12 @@ def check_agent_settings(repo, folder, base):
         if name not in before or name not in found or not stat.S_ISREG(os.lstat(path).st_mode):
             return False
         data = Path(path).read_bytes()
-        return hashlib.new('sha1' if len(before[name]) == 40 else 'sha256', b'blob %d\0' % len(data) + data).hexdigest() == before[name]
+        if hashlib.new('sha1' if len(before[name]) == 40 else 'sha256', b'blob %d\0' % len(data) + data).hexdigest() == before[name]:
+            return True
+        # Git can change a file at checkout, such as its line ends. The project's own repository says how, not the job's folder.
+        asked = subprocess.run(['git', '-C', str(repo), f'--attr-source={base}', 'cat-file', '--filters', f'{base}:{name}'],
+                               capture_output=True, timeout=60)
+        return asked.returncode == 0 and asked.stdout == data
 
     # A link can lead through others to any file, so Tether does not follow them.
     if any(map(_agent_file, links)):
@@ -226,7 +234,7 @@ def check_agent_settings(repo, folder, base):
             return name in text and re.search(rf'(?<![\w.-]){re.escape(name)}(?![\w-])', text)
         changed = any(named(name) and (name in links or not same(name)) for name in found | links | set(before))
     if changed:
-        raise CaptainError(f'A helper changed agent settings in this job. Read {folder} before you start a tab there.', 409)
+        raise CaptainError(f'This job changed agent settings, or a file that they name. Read {folder} before you start a tab there.', 409)
 
 
 def origin_of(repo):
