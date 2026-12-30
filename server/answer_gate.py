@@ -69,8 +69,8 @@ POST_ROUTES = {
             'browser/bookmarks/add', 'browser/bookmarks/remove'),
     **_rows(MAK, 'decides a review: grant, stall, a link that resets the round cap, or a stop',
             'review-grant', 'review-stalled', 'review-link', 'review-stop'),
-    **_rows(MAK, 'starts Captain jobs, answers their questions, approves their pull requests and turns Captain on',
-            'captain'),
+    **_rows(MAK, 'answers Captain jobs, approves and merges their pull requests, opens the Captain tab and turns Captain on',
+            'captain', 'captain-tab'),
     **_rows(MAK, 'changes what agents may do: autonomy, levels, gates, limits, launch flags, trust, roles, passkeys, '
                  'approval rules',
             'autonomy', 'autonomy/decisions', 'autonomy/lessons', 'autonomy/review', 'autonomy/setup', 'codex-level',
@@ -93,8 +93,8 @@ POST_ROUTES = {
             'projects/personal-notes'),
     # --- agent-allowed ---
     **_rows(AGENT, "an agent tool route: it proves the caller's pane itself (agent_tab_cli, agent_coordinator_cli, "
-                   'agent_watch_cli, agent_outcome_cli)',
-            'agent-tab', 'coordinator', 'watches', 'outcomes'),
+                   'agent_watch_cli, agent_outcome_cli, agent_captain_cli)',
+            'agent-tab', 'coordinator', 'watches', 'outcomes', 'captain-agent'),
     **_rows(AGENT, 'an agent hook: the hook credential or HMAC proves it, and it only reports to Tether',
             'ask-hook', 'command-history/friday', 'command/friday-confirm', 'friday-think/friday-ticket', 'friday-ask/ask'),
     **_rows(AGENT, "an ordinary message to a tab (tether broadcast sends them); shell mode and the Mak's-reply cap "

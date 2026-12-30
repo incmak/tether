@@ -2604,6 +2604,12 @@ button.resource-warning > svg:last-child { margin-left: auto; color: var(--muted
 .sidebar-backlog > span:first-of-type { flex: 1; }
 .sidebar-backlog-count { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .sidebar-backlog-new { flex: none; padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent-ink); font-size: 11px; font-weight: 600; line-height: 18px; font-variant-numeric: tabular-nums; }
+.captain-tabs { margin: 0 8px 8px; }
+.captain-tabs button { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; gap: 10px; align-items: center; width: 100%; min-height: 44px; padding: 4px 10px; border: 0; border-radius: 9px; background: none; color: var(--text); font-size: 15px; line-height: 1.45; text-align: left; }
+.captain-tabs button[aria-current] { background: var(--surface); box-shadow: 0 0 0 1px var(--line); }
+.captain-tabs small { display: block; color: var(--muted); font-size: 13px; }
+.captain-tabs em { color: var(--attention-ink); font-size: 13px; font-style: normal; font-weight: 600; }
+@media (hover: hover) { .captain-tabs button:hover { background: var(--hover); } }
 .rail-menu-label { margin: 2px 6px 2px; color: var(--muted); font-size: 12px; font-weight: 600; }
 .rail-saved-layouts { display: flex; flex-direction: column; }
 .rail-saved-name { min-width: 0; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

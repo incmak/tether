@@ -10,11 +10,12 @@ import type { Prefs } from './prefs'
 import type { ProjectRow, useProjectScope } from './projectScope'
 import { SelectMenu } from './SelectMenu'
 import { PANE_ICONS, paneTitle } from './Sidebar'
+import './ProjectMenu.css'
 
 export interface ProjectMenuActions {
   api: Api; prefs: Prefs; update: (edit: (current: Prefs) => Partial<Prefs>) => void
   captain: { state?: CaptainState; act: (body: Record<string, unknown>) => Promise<void> }; jobs: CaptainJob[]
-  onOpenPane: (pane: Pane) => void; onOpenCaptain: () => void; onCaptainSettings: () => void
+  onOpenPane: (pane: Pane) => void; onOpenCaptain: (job: CaptainJob) => void; onCaptainSettings: () => void
   onInstructions: (session: string) => void; onNew: () => void; onRenamed: () => void
 }
 type Props = ProjectMenuActions & { scope: ReturnType<typeof useProjectScope>; at?: Anchor; onClose: () => void }
@@ -150,7 +151,7 @@ function ProjectDetail({ row, others, onJoined, head, api, prefs, update, captai
     {head}
     {row.waiting > 0 ? <div role="group" aria-label="Needs you"><p className="pm-title">Needs you</p>
       {row.waits.map(pane => <button key={pane.id} type="button" className="pm-more pm-wait" onClick={leave(() => onOpenPane(pane))}><CircleAlert size={16} aria-hidden="true" /><span>{paneTitle(pane)}</span><ChevronRight size={16} aria-hidden="true" /></button>)}
-      {questions.map(job => <button key={`job-${job.id}`} type="button" className="pm-more pm-wait" onClick={leave(onOpenCaptain)}><CircleAlert size={16} aria-hidden="true" /><span>Captain: {jobName(job)}</span><ChevronRight size={16} aria-hidden="true" /></button>)}
+      {questions.map(job => <button key={`job-${job.id}`} type="button" className="pm-more pm-wait" onClick={leave(() => onOpenCaptain(job))}><CircleAlert size={16} aria-hidden="true" /><span>Captain: {jobName(job)}</span><ChevronRight size={16} aria-hidden="true" /></button>)}
     </div> : <p className="pm-title">{row.working ? `${row.working} working. Nothing needs you.` : 'Nothing needs you.'}</p>}
     <hr />
     <Switch label="Pin to top" checked={pinned} onChange={onPin} />

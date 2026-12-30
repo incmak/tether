@@ -26,7 +26,7 @@ import time
 
 import paths
 
-KINDS = ('autonomy', 'codex-level')
+KINDS = ('autonomy', 'codex-level', 'captain')
 LISTS = ('lessons',)  # a block that grows: listed() and mark(). See autonomy.lesson_lines.
 FULL_EVERY = 25
 KEEP_DAYS = 14

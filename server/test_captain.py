@@ -24,7 +24,7 @@ import json, pathlib, sys
 argv, text = sys.argv, sys.stdin.read()
 box = pathlib.Path(__file__).parent
 schema = json.loads(argv[argv.index('--json-schema') + 1])['properties']
-role = 'captain' if 'reply' in schema else 'builder' if 'status' in schema else 'checker'
+role = 'builder' if 'status' in schema else 'checker'
 with open(box / 'calls', 'a') as out: out.write(json.dumps([role, argv, text]) + '\n')
 replies = box / role
 rows = json.loads(replies.read_text())
@@ -65,8 +65,8 @@ class CaptainBase(unittest.TestCase):
         self.git('add', '.')
         self.git('commit', '-qm', 'first')
         self.replies(builder=[{'status': 'done', 'summary': 'fixed it', 'files': {'a.py': 'new\n'}}],
-                     checker=[{'ok': True, 'summary': 'fine', 'problems': []}],
-                     captain=[{'reply': 'Started.', 'jobs': [{'title': 'Fix a', 'ref': 'B1', 'task': 'Fix a.py', **FIX}]}])
+                     checker=[{'ok': True, 'summary': 'fine', 'problems': []}])
+        self.wanted = {'title': 'Fix a', 'ref': 'B1', 'task': 'Fix a.py', **FIX}
         for patch in (mock.patch.dict(os.environ, {'PATH': f'{self.bin}:{os.environ["PATH"]}'}),
                       mock.patch.object(captain_box, 'missing', return_value=None),
                       mock.patch.object(captain_box, 'token', return_value='token'),
@@ -108,7 +108,7 @@ class CaptainBase(unittest.TestCase):
         return next(job for job in self.captain.state()['jobs'] if job['id'] == ident)
 
     def begin(self, state='you'):
-        self.captain.send(PROJECT, 'Fix a')
+        self.captain.begin(PROJECT, self.wanted)
         # The job shows its new state a moment before its thread leaves `running`.
         until(lambda: self.captain.data['jobs'] and self.job()['state'] == state and (state == 'working' or not self.captain.running))
         return self.job()
@@ -121,11 +121,11 @@ class CaptainTests(CaptainBase):
         for ready in (lambda: None, lambda: fresh.switch(True)):
             ready()
             with self.assertRaises(captain.CaptainError):
-                fresh.send(PROJECT, 'hello')
+                fresh.begin(PROJECT, self.wanted)
 
     def test_a_job_runs_to_the_question_and_never_ships_alone(self):
         job = self.begin()
-        self.assertEqual([row['who'] for row in job['events']], ['Builder', 'Tests', 'Checker'])
+        self.assertEqual([row['who'] for row in job['events']], ['Captain', 'Builder', 'Tests', 'Checker'])
         self.assertEqual((job['step'], job['question']['kind'], job['proof']), ('ship', 'ship', {'tests': True, 'checked': True}))
         self.assertEqual(job['files'], [['a.py', 1, 1]])
         self.assertEqual((self.repo / 'a.py').read_text(), 'old\n')  # the person's own checkout is untouched
@@ -134,8 +134,7 @@ class CaptainTests(CaptainBase):
     def test_only_the_builder_and_tests_may_write(self):
         self.begin()
         write = [(name, ok) for name, _, ok, _ in self.boxes]
-        self.assertEqual(write, [('claude', False), ('claude', True), ('bash', True), ('claude', False)])
-        self.assertEqual(self.calls('captain')[0][1][self.calls('captain')[0][1].index('--tools') + 1], '')
+        self.assertEqual(write, [('claude', True), ('bash', True), ('claude', False)])
         self.assertNotIn('Agent', ' '.join(self.calls('builder')[0][1]))
 
     def test_failed_tests_and_findings_go_back_to_the_same_builder(self):
@@ -188,20 +187,21 @@ class CaptainTests(CaptainBase):
         (self.bin / 'gh').chmod(0o755)
         job = self.begin()
         self.captain.answer(1, 'Open pull request', job['question']['id'])
-        until(lambda: self.job()['state'] == 'done')
-        self.assertEqual(self.job()['result'], 'https://example.com/pull/7')
+        until(lambda: self.job()['state'] == 'github')
+        self.assertEqual(self.job()['pr'], {'number': 7, 'url': 'https://example.com/pull/7', 'checks': [0, 0]})
         self.assertIn(job['branch'], captain.git(remote, 'branch', '--list'))
         # A restart after GitHub opened it: the job finds that pull request and opens no second one.
         (self.bin / 'open').write_text('https://example.com/pull/7')
-        self.captain.data['jobs'][0]['state'] = 'queued'
+        until(lambda: not self.captain.running)
+        self.captain.data['jobs'][0].update(state='queued', step='ship')
         self.captain.pump()
-        until(lambda: self.job()['state'] == 'done')
+        until(lambda: self.job()['state'] == 'github')
         self.assertEqual((self.bin / 'gh-calls').read_text().split(), ['list', 'create', 'list'])
 
     def test_limit_queues_the_rest_and_pause_frees_the_place(self):
-        self.replies(builder=[{'hang': True}],
-                     captain=[{'reply': 'Started.', 'jobs': [{'title': f'Job {n}', 'task': 'x', **FIX} for n in range(3)]}])
-        self.captain.send(PROJECT, 'three')
+        self.replies(builder=[{'hang': True}])
+        for n in range(3):
+            self.captain.begin(PROJECT, {'title': f'Job {n}', 'task': 'x', **FIX})
         states = lambda: [job['state'] for job in self.captain.state()['jobs']]  # noqa: E731
         until(lambda: states() == ['working', 'working', 'queued'] and self.job()['live'])
         self.assertEqual((self.job()['live'][0]['text'], self.job()['helper']), ('Running sleep 9', 'Builder'))
@@ -220,7 +220,7 @@ class CaptainTests(CaptainBase):
 
     def test_a_restart_while_the_builder_runs_keeps_the_folder_and_installs_nothing(self):
         self.replies(builder=[{'hang': True}])
-        self.captain.send(PROJECT, 'Fix a')
+        self.captain.begin(PROJECT, self.wanted)
         until(lambda: self.captain.data['jobs'] and self.job()['live'])
         saved = self.captain.file.read_text()  # what a restart at this moment finds
         self.captain.pause(1)
@@ -266,7 +266,7 @@ class CaptainTests(CaptainBase):
     def test_switching_off_stops_after_the_running_step(self):
         gate = self.root / 'gate'
         self.captain.add_project(PROJECT, 'Test', str(self.repo), f'touch {gate}; sleep 1')
-        self.captain.send(PROJECT, 'Fix a')
+        self.captain.begin(PROJECT, self.wanted)
         until(gate.exists)
         self.captain.switch(False)
         until(lambda: self.job()['state'] == 'queued')
@@ -322,34 +322,17 @@ class CaptainTests(CaptainBase):
         (work / '.git').write_text(link)
         captain.job_git(self.repo, work, 'add', '-A')
 
-    def test_a_failure_is_said_in_the_chat(self):
-        self.replies(builder=[{'status': 'done'}])
+    def test_a_failure_is_said_in_the_job(self):
         (self.bin / 'claude').write_text(FAKE.replace("'is_error': False", "'is_error': role == 'builder'"))
-        self.begin('failed')
-        self.assertIn('stopped', self.captain.state()['chats'][PROJECT][-1]['text'])
-
-    def test_a_tab_outside_the_project_repository_sends_nothing(self):
-        work = self.root / 'side'
-        self.git('worktree', 'add', '-q', '-b', 'side', str(work))
-        (work / 'deep').mkdir()
-        for project, folder in ((PROJECT, str(self.root)), (PROJECT, 'repo'), (PROJECT, ''), (PROJECT, 7),
-                                (None, str(work)), ('f' * 12, str(work))):
-            with self.assertRaisesRegex(captain.CaptainError, 'Nothing was sent'):
-                self.captain.send(project, 'Fix a', folder)
-        self.assertFalse(self.captain.state()['chats'].get(PROJECT))
-        self.captain.switch(False, PROJECT)
-        with self.assertRaises(captain.CaptainError):
-            self.captain.send(PROJECT, 'Fix a', str(work / 'deep'))
-        self.captain.switch(True, PROJECT)
-        self.captain.send(PROJECT, 'Fix a', str(work / 'deep'))
-        self.assertEqual(self.captain.state()['chats'][PROJECT][0]['text'], 'Fix a')
+        self.assertIn('stopped', self.begin('failed')['events'][-1]['text'])
+        self.assertEqual(self.told[-1][1:], (1, 'Fix a: stopped'))
 
 
 class FlowTests(CaptainBase):
     PLAN = {'status': 'done', 'summary': 'cut long names', 'report': 'Change a.py.'}
 
     def want(self, **job):
-        self.replies(captain=[{'reply': 'Started.', 'jobs': [{'title': 'Fix a', 'ref': 'B1', 'task': 'Fix a.py', **FIX, **job}]}])
+        self.wanted = {'title': 'Fix a', 'ref': 'B1', 'task': 'Fix a.py', **FIX, **job}
 
     def remote(self):
         """A remote whose main branch is ahead of the project's own checkout, which is on another branch."""
@@ -601,23 +584,13 @@ class FlowTests(CaptainBase):
 
     def test_what_is_missing_is_said_and_no_job_starts(self):
         self.captain.add_project(PROJECT, 'Test', str(self.repo), 'true', '', False, True)
-        for job, said in (({'ref': ''}, 'ticket number'), ({'workflow': 'review'}, 'number of the pull request'), ({'workflow': 'x'}, 'workflow is off'), ({'repo': 'other'}, 'which repository')):
+        for job, said in (({'ref': ''}, 'ticket number'), ({'workflow': 'review'}, 'number of the pull request'),
+                          ({'workflow': 'x'}, 'workflow is off'), ({'repo': 'other'}, 'Name the repository'), ({'task': ' '}, 'what the helper must do')):
             with self.subTest(said=said):
                 self.want(**job)
-                self.captain.send(PROJECT, 'go')
-                until(lambda: PROJECT not in self.captain.state()['talking'])
-                self.assertIn(said, self.captain.state()['chats'][PROJECT][-1]['text'])
+                with self.assertRaisesRegex(captain.CaptainError, said):
+                    self.captain.begin(PROJECT, self.wanted)
         self.assertEqual(self.captain.state()['jobs'], [])
-
-    def test_the_choice_of_the_person_wins_over_captain(self):
-        self.want(workflow='fix')
-        self.replies(builder=[self.PLAN])
-        self.captain.send(PROJECT, 'go', flow='cause')
-        until(lambda: self.captain.data['jobs'] and self.job()['state'] == 'you')
-        self.assertEqual(self.job()['flow'], 'cause')
-        self.captain.set_flow(PROJECT, 'cause', False)
-        with self.assertRaises(captain.CaptainError):
-            self.captain.send(PROJECT, 'go', flow='cause')
 
     def test_a_tab_takes_a_waiting_job_and_captain_lets_go(self):
         job = self.begin()
@@ -667,13 +640,12 @@ class FlowTests(CaptainBase):
         with self.assertRaises(captain.CaptainError):
             self.captain.set_flow(PROJECT, 'fix', False)
 
-    def test_a_tab_sends_to_the_repository_it_works_in(self):
+    def test_a_job_works_in_the_repository_that_it_names(self):
         other = self.root / 'other'
         shutil.copytree(self.repo, other)
         self.captain.add_project(PROJECT, 'Test', str(other), 'true')
-        self.captain.send(PROJECT, 'Fix a', str(other))  # Captain's sample answer names the first repository
-        until(lambda: self.captain.data['jobs'] and self.job()['state'] == 'you')
-        self.assertEqual(self.job()['repo'], str(other))
+        self.want(repo='other')
+        self.assertEqual(self.begin()['repo'], str(other))
         with self.assertRaises(captain.CaptainError):
             self.captain.remove_repo(PROJECT, str(other))  # its job waits
 
@@ -684,6 +656,272 @@ class FlowTests(CaptainBase):
         state = captain.Captain(file).state()
         self.assertEqual(state['projects'][PROJECT]['repos'][0]['path'], '/srv/a')
         self.assertEqual((state['jobs'][0]['flow'], state['jobs'][0]['repo']), ('fix', '/srv/a'))
+
+
+class ControlTests(CaptainBase):
+    """What the person does with one helper, and what GitHub says about its pull request."""
+
+    def shipped(self, **view):
+        """A job whose pull request 7 is open; GitHub's answer is self.github."""
+        self.github = {'state': 'OPEN', 'conflict': False, 'known': True, 'checks': [('ci', 'pass', '')], **view}
+        self.asked = []
+        for name, call in {'view': lambda *_: {'head': self.captain.data['jobs'][0]['head'], **self.github},
+                           'merge': lambda *more: (self.asked.append(('merge', *more[2:])), self.github.update(state='MERGED')),
+                           'run_again': lambda *more: self.asked.append(('again', more[2])),
+                           'failures': lambda *_: 'ci\nAssertionError: 3'}.items():
+            patch = mock.patch.object(captain.captain_github, name, side_effect=call)
+            patch.start()
+            self.addCleanup(patch.stop)
+        patch = mock.patch.object(captain, 'origin_of', return_value='o/r')
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.begin()
+        until(lambda: not self.captain.running)
+        job = self.captain.data['jobs'][0]
+        job['pr'] = self.captain._pull(7, 'https://example.com/pull/7')
+        self.captain._to_github(job)
+        job['pr']['at'] -= captain.GITHUB_GRACE + 1  # GitHub had time to list its checks
+        return job
+
+    def look(self, later=0):
+        self.captain.data['jobs'][0]['pr']['next'] = 0
+        self.captain.look_at_github(time.time() + later)
+        return self.job()
+
+    def test_the_person_merges_the_checked_commit_after_github(self):
+        job = self.shipped(checks=[('ci', 'wait', '')])
+        self.assertEqual(self.look()['state'], 'github')
+        self.github['checks'] = [('ci', 'pass', '')]
+        asked = self.look()['question']
+        self.assertEqual((asked['kind'], asked['text'], self.job()['pr']['checks']), ('merge', 'Merge pull request 7?', [1, 1]))
+        folder = job['folder']
+        self.captain.answer(1, 'Merge', asked['id'])
+        self.assertEqual(self.asked, [('merge', 7, job['head'])])
+        self.assertEqual((self.job()['state'], self.job()['result']), ('done', 'Merged'))
+        self.assertFalse(Path(folder).exists())
+
+    def test_the_first_passed_check_is_not_all_checks(self):
+        job = self.shipped()
+        job['pr']['at'] = time.time()
+        self.assertEqual((self.look()['state'], self.look(200)['question']['kind']), ('github', 'merge'))
+
+    def test_merge_looks_at_github_again(self):
+        for change, state in (({'checks': [('ci', 'fail', '')]}, 'you'), ({'checks': [('ci', 'wait', '')]}, 'github'),
+                              ({'head': 'f' * 40}, 'done'), ({'state': 'CLOSED'}, 'done'), ({'state': 'MERGED'}, 'done')):
+            with self.subTest(change=change):
+                self.captain.data['jobs'].clear()
+                self.captain.data['next'] = 1
+                folder = self.shipped()['folder']
+                asked = self.look()['question']
+                self.github.update(change)
+                with self.assertRaisesRegex(captain.CaptainError, 'This job ended' if state == 'done' else 'nothing was merged'):
+                    self.captain.answer(1, 'Merge', asked['id'])
+                self.assertEqual((self.asked, self.job()['state']), ([], state))
+                self.assertEqual(Path(folder).exists(), state != 'done')
+                self.assertNotEqual((self.job()['question'] or {}).get('kind'), 'merge')
+
+    def test_a_pause_takes_the_approval_back(self):
+        self.begin()
+        until(lambda: self.job()['state'] == 'you' and not self.captain.running)
+        with mock.patch.object(captain, 'LIMIT', 0):  # both places are busy
+            self.captain.answer(1, 'Open pull request', self.job()['question']['id'])
+            self.captain.pause(1)
+        self.captain.resume(1)
+        self.assertEqual((self.job()['state'], self.job()['question']['kind']), ('you', 'ship'))
+
+    def test_a_pause_during_the_push_does_not_change_what_goes_out(self):
+        self.begin()
+        until(lambda: self.job()['state'] == 'you' and not self.captain.running)
+        job, sent, real, run = self.captain.data['jobs'][0], [], self.captain._next, captain.git
+        job.update(state='working', approved=job['head'])
+
+        def late(row, step, **fields):
+            real(row, step, **fields)
+            job['approved'] = ''
+
+        def git(repo, *more, **options):
+            if more[0] != 'push':
+                return run(repo, *more, **options)
+            sent.append(more[-1])
+            raise RuntimeError('stop')
+        with mock.patch.object(self.captain, '_next', side_effect=late), mock.patch.object(captain, 'git', side_effect=git), \
+                self.assertRaisesRegex(RuntimeError, 'stop'):
+            self.captain._ship(job)
+        self.assertEqual(sent, [f'{job["head"]}:refs/heads/{job["branch"]}'])
+
+    def test_a_merge_that_github_refuses_keeps_the_card(self):
+        self.shipped()
+        asked = self.look()['question']
+        with mock.patch.object(captain.captain_github, 'merge', side_effect=RuntimeError('review required')), \
+                self.assertRaisesRegex(captain.CaptainError, 'review required'):
+            self.captain.answer(1, 'Merge', asked['id'])
+        self.assertEqual(self.job()['question']['id'], asked['id'])
+        self.captain.answer(1, 'Merge', asked['id'])
+        self.assertEqual(self.job()['result'], 'Merged')
+
+    def test_not_yet_waits_until_the_person_wants_it_back(self):
+        self.shipped()
+        self.captain.answer(1, 'Not yet', self.look()['question']['id'])
+        self.assertEqual((self.look()['state'], self.asked), ('paused', []))
+        told = len(self.told)
+        self.captain.resume(1)
+        self.assertEqual((self.job()['question']['kind'], len(self.told)), ('merge', told))
+
+    def test_a_merge_or_a_push_from_elsewhere_ends_the_job(self):
+        for change, result in (({'state': 'MERGED'}, 'Merged'), ({'state': 'CLOSED'}, 'Closed without a merge'),
+                               ({'head': 'f' * 40}, 'Pull request 7 changed on GitHub')):
+            with self.subTest(result=result):
+                self.captain.data['jobs'].clear()
+                self.captain.data['next'] = 1
+                self.shipped(**change)
+                self.assertEqual(self.look(200)['result'], result)
+
+    def test_failed_checks_go_back_to_the_builder_with_their_log(self):
+        self.shipped(checks=[('ci', 'fail', 'https://github.com/o/r/actions/runs/5/job/6')])
+        asked = self.look()['question']
+        self.assertEqual((asked['kind'], [row['label'] for row in asked['options']]), ('checks', ['Fix it', 'Run them again', 'Not yet']))
+        self.captain.answer(1, 'Run them again', asked['id'])
+        self.assertEqual((self.asked[0][0], self.look()['state']), ('again', 'github'))  # the first seconds can show the old run
+        self.replies(builder=[{'status': 'done', 'summary': 'fixed', 'files': {'a.py': 'newer\n'}}])
+        self.captain.answer(1, 'Fix it', self.look(200)['question']['id'])
+        until(lambda: self.job()['state'] == 'you')
+        self.assertIn('AssertionError: 3', self.calls('builder')[-1][2])
+        self.assertEqual(self.job()['question']['options'][0]['label'], 'Update pull request')
+
+    def test_a_conflict_is_said(self):
+        self.shipped(conflict=True)
+        self.assertEqual(self.look()['question']['kind'], 'conflict')
+
+    def test_words_for_a_working_helper_go_into_the_same_step(self):
+        gate = self.root / 'gate'
+        self.captain.add_project(PROJECT, 'Test', str(self.repo), f'touch {gate}; sleep .5')
+        self.captain.begin(PROJECT, self.wanted)
+        until(gate.exists)
+        self.captain.tell(1, 'Also b.py')
+        until(lambda: self.job()['state'] == 'you' and not self.captain.running)
+        self.assertEqual(len(self.calls('builder')), 2)
+        self.assertIn('Also b.py', self.calls('builder')[1][2])
+        self.assertEqual(self.captain.data['jobs'][0]['notes'], [])
+
+    def test_words_answer_an_open_question_but_captain_may_not(self):
+        self.begin()
+        with self.assertRaises(captain.CaptainError):
+            self.captain.tell(1, 'Open pull request', 'Captain')
+        self.assertEqual(self.job()['state'], 'you')
+        self.captain.tell(1, 'Use a longer name')
+        until(lambda: len(self.calls('builder')) == 2)
+        until(lambda: self.job()['state'] == 'you')
+        self.assertIn('Use a longer name', self.calls('builder')[1][2])
+
+    def test_a_step_starts_again_without_its_changes(self):
+        self.replies(builder=[{'hang': True}])
+        self.captain.begin(PROJECT, self.wanted)
+        until(lambda: self.captain.data['jobs'] and self.job()['live'])
+        folder = Path(self.captain.data['jobs'][0]['folder'])
+        (folder / 'a.py').write_text('half\n')
+        (folder / 'left.py').write_text('half\n')
+        self.replies(builder=[{'status': 'done', 'summary': 'fixed', 'files': {'b.py': 'new\n'}}])
+        self.captain.redo(1)
+        until(lambda: self.job()['state'] == 'you')
+        self.assertEqual(self.job()['files'], [['b.py', 1, 0]])
+
+    def test_stop_for_good_removes_the_folder_and_the_branch(self):
+        self.replies(builder=[{'hang': True}])
+        self.captain.begin(PROJECT, self.wanted)
+        until(lambda: self.captain.data['jobs'] and self.job()['live'])
+        folder = Path(self.captain.data['jobs'][0]['folder'])
+        (folder / 'left.py').write_text('half\n')
+        self.captain.drop(1)
+        until(lambda: not self.captain.data['jobs'][0]['folder'])
+        until(lambda: not self.captain.running)
+        self.assertFalse(folder.exists())
+        self.assertNotIn('captain/', self.git('branch', '--list'))
+        self.assertEqual((self.job()['state'], self.job()['result']), ('done', 'Stopped for good'))
+        with self.assertRaises(captain.CaptainError):
+            self.captain.resume(1)
+
+    def test_pause_all_also_holds_the_queue(self):
+        self.replies(builder=[{'hang': True}])
+        for _ in range(3):
+            self.captain.begin(PROJECT, self.wanted)
+        states = lambda: [job['state'] for job in self.captain.state()['jobs']]  # noqa: E731
+        until(lambda: states() == ['working', 'working', 'queued'] and self.job(2)['live'])
+        self.captain.pause_all(PROJECT)
+        until(lambda: not self.captain.running)
+        self.assertEqual(states(), ['paused'] * 3)
+        self.captain.resume(1)
+        self.captain.resume(2)
+        until(lambda: self.job(2)['live'] and self.job(1)['live'])
+        self.captain.resume(3)
+        self.captain.begin(PROJECT, self.wanted)
+        self.captain.first(4)
+        self.captain.pause(1)
+        until(lambda: states() == ['paused', 'working', 'queued', 'working'])
+
+    def test_a_tab_stops_a_working_helper_first(self):
+        self.replies(builder=[{'hang': True}])
+        self.captain.begin(PROJECT, self.wanted)
+        until(lambda: self.captain.data['jobs'] and self.job()['live'])
+        self.captain.handoff(1)
+        self.assertEqual((self.job()['state'], self.captain.running), ('paused', {}))
+
+    def test_the_page_of_a_helper_shows_its_change_and_actions(self):
+        self.replies(builder=[{'status': 'done', 'summary': 'fixed', 'files': {'a.py': 'new\n', 'é b.py': 'one\n'}}])
+        self.begin()
+        folder = Path(self.captain.data['jobs'][0]['folder'])
+        (folder / 'later.py').write_text('x\ny\n')
+        (folder / 'link.py').symlink_to('/etc/hostname')
+        self.captain._keep(1, [{'text': 'Reading a.py', 'at': 1}])
+        shown = self.captain.detail(1)
+        self.assertEqual([(row['name'], row['plus'], row['minus']) for row in shown['files']],
+                         [('a.py', 1, 1), ('é b.py', 1, 0), ('later.py', 2, 0)])
+        self.assertEqual(shown['files'][0]['lines'], [['@', ''], ['-', 'old'], ['+', 'new']])
+        self.assertEqual(shown['log'][-1]['text'], 'Reading a.py')
+
+    def test_a_ticket_number_shows_once(self):
+        self.assertEqual([captain.named({'ref': ref, 'title': title}) for ref, title in (('B1', 'B1 Fix a'), ('B1', 'Fix a'), ('', 'Fix a'))],
+                         ['B1 Fix a', 'B1 Fix a', 'Fix a'])
+
+    def test_a_pull_request_from_before_goes_on(self):
+        self.begin()
+        job = self.captain.data['jobs'][0]
+        job.update(state='done', result='https://example.com/pull/7')
+        del job['pr']
+        self.captain._save()
+        again = captain.Captain(self.captain.file).data['jobs'][0]
+        self.assertEqual((again['state'], again['step'], again['pr']['number']), ('github', 'merge', 7))
+
+
+class GitHubTests(unittest.TestCase):
+    def test_every_check_and_every_run_counts(self):
+        def run(name, number, conclusion, status='COMPLETED'):
+            return {'workflowName': 'tests', 'name': name, 'status': status, 'conclusion': conclusion, 'detailsUrl': f'https://x/runs/{number}/job/1'}
+        rows = [run('ui', 1, 'FAILURE'), run('ui', 2, 'SUCCESS'), run('mac', 1, 'SKIPPED'), run('slow', 3, '', 'IN_PROGRESS'),
+                {'context': 'other', 'state': 'ERROR', 'targetUrl': 'x'}]
+        answer = {'state': 'OPEN', 'headRefOid': 'a', 'mergeable': 'MERGEABLE', 'statusCheckRollup': rows}
+        runs = [{'status': status, 'conclusion': conclusion, 'workflowName': name, 'url': f'https://x/runs/{number}'} for number, name, status, conclusion in (
+            (1, 'tests', 'completed', 'failure'), (2, 'tests', 'completed', 'success'), (3, 'tests', 'in_progress', ''),
+            (4, 'next job not listed yet', 'in_progress', ''), (5, 'broken file', 'completed', 'startup_failure'),
+            *((6 + index, end, 'completed', end) for index, end in enumerate(('cancelled', 'action_required', 'timed_out', 'stale', ''))),
+            (20, 'nothing to do', 'completed', 'skipped'))]
+        with mock.patch.object(captain.captain_github, 'gh', side_effect=[json.dumps(answer), json.dumps(runs)]):
+            seen = captain.captain_github.view('/srv/a', 'o/r', 7)
+        self.assertEqual([row[:2] for row in seen['checks']],
+                         [('tests / ui', 'fail'), ('tests / ui', 'pass'), ('tests / mac', 'pass'), ('tests / slow', 'wait'), ('other', 'fail'),
+                          ('next job not listed yet', 'wait'), ('broken file', 'fail'),
+                          *((end, 'fail') for end in ('cancelled', 'action_required', 'timed_out', 'stale', ''))])
+
+    def test_the_builder_gets_the_lines_before_the_error(self):
+        rows = ['starts', 'FAIL entry-css', '##[error]Process completed with exit code 1.', 'Post job cleanup.', 'Cleaning up']
+        log = '\n'.join(f'ui\tUNKNOWN STEP\t2026-12-30T02:32:51.4594020Z {row}' for row in rows)
+        with mock.patch.object(captain.captain_github, 'gh', return_value=log):
+            text = captain.captain_github.failures('/srv/a', 'o/r', [('ui', 'fail', 'https://github.com/o/r/actions/runs/1/job/2'), ('mac', 'pass', '')])
+        self.assertEqual(text, 'ui\nstarts\nFAIL entry-css\n##[error]Process completed with exit code 1.')
+
+    def test_the_merge_names_the_commit_and_the_method_of_the_repository(self):
+        with mock.patch.object(captain.captain_github, 'gh', return_value='{"viewerDefaultMergeMethod": "SQUASH"}') as gh:
+            captain.captain_github.merge('/srv/a', 'o/r', 7, 'abc')
+        self.assertEqual(gh.call_args[0][1:], ('pr', 'merge', '7', '-R', 'o/r', '--squash', '--match-head-commit', 'abc'))
 
 
 class DoorTests(unittest.TestCase):

@@ -14,6 +14,7 @@ from antigravity import held_chat as antigravity_held_chat, live_entry as antigr
 from quota_notices import error_message, merge as merge_quota_notices
 import antigravity_provider
 import agy_acp
+import captain_rules
 import claude_acp
 import codex_provider
 import tool_details
@@ -1025,6 +1026,8 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 entry['friday_ask'] = True
             elif role == 'canary':
                 entry['canary'] = True
+            elif captain_rules.project_of(role):
+                entry['captain'] = captain_rules.project_of(role)  # the project whose Captain this tab is (captain_tab.py)
             elif role in ('coordinator', 'coordinator-needs', 'coordinator-off'):
                 entry['coordinator'] = role.partition('-')[2] or 'all'  # the session's coordinator tab and what it gets (coordinator.py)
             live = registered.get(owner) if agent == 'claude' else None

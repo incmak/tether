@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { Suspense, useState } from 'react'
 import { ChevronDown } from 'lucide-react'
 import type { Anchor } from './hooks'
 import { ProjectIcon } from './projectIcon'
-import { ProjectMenu, type ProjectMenuActions } from './ProjectMenu'
+import { ProjectMenu } from './lazyPanels'
+import type { ProjectMenuActions } from './ProjectMenu'
 import type { useProjectScope } from './projectScope'
 import './ProjectSwitch.css'
 
@@ -26,7 +27,7 @@ export function ProjectSwitch({ scope, ...actions }: { scope: Scope } & ProjectM
     </button>
     {elsewhere > 0 ? <button type="button" className="project-elsewhere" onClick={() => scope.pick('')} title="Show all projects" aria-label={`${elsewhere} need you in other projects. Show all projects`}>{elsewhere} elsewhere</button>
       : !scope.id && scope.total > 0 && <span className="project-total">{needText(scope.total)}</span>}
-    {at && <ProjectMenu scope={scope} at={at === 'sheet' ? undefined : at} {...actions} onClose={() => setAt(null)} />}
+    {at && <Suspense fallback={null}><ProjectMenu scope={scope} at={at === 'sheet' ? undefined : at} {...actions} onClose={() => setAt(null)} /></Suspense>}
   </div>
 }
 const needText = (count: number) => `${count} ${count === 1 ? 'needs' : 'need'} you`

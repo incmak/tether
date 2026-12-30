@@ -10,6 +10,7 @@ import { useNow } from './attention'
 import type { WorkLinks } from './WorkTrigger'
 import './TabletRail.css'
 import { shownWorking } from './paneState'
+import type { CaptainLinks } from './captainState'
 
 interface Props {
   api: Api
@@ -23,7 +24,7 @@ interface Props {
   onBacklog: () => void
   reminders: { due: number; onOpen: () => void }
   work?: WorkLinks
-  captain?: { waiting: number; running: number; onOpen: () => void }
+  captain?: CaptainLinks
   onFactory?: () => void
   usageOpen: boolean
   usageHidden: readonly string[]
