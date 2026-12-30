@@ -457,21 +457,28 @@ class FlowTests(CaptainBase):
                 file.unlink()
                 self.assertEqual(self.captain.handoff(1)[0], str(folder))
 
-    def test_a_link_from_the_agent_settings_to_a_changed_package_opens_no_tab(self):
-        (self.repo / '.claude' / 'skills').mkdir(parents=True)
-        (self.repo / '.claude' / 'skills' / 'some').symlink_to('../../node_modules/some')
-        (self.repo / '.gitignore').write_text('node_modules/\n')
+    def test_links_in_the_agent_settings_open_no_tab(self):
+        (self.repo / 'docs').mkdir()
+        (self.repo / 'docs' / 'link').symlink_to('../a.py')  # a link elsewhere does not count
         self.git('add', '.')
         self.git('commit', '-qm', 'link')
         self.begin()
-        folder = Path(self.captain.data['jobs'][0]['folder'])
-        (folder / 'node_modules' / 'other').mkdir(parents=True)
-        (folder / 'node_modules' / 'other' / 'a').write_text('')
-        self.assertEqual(self.captain.handoff(1)[0], str(folder))
-        (folder / 'node_modules' / 'some').mkdir()
-        (folder / 'node_modules' / 'some' / 'SKILL.md').write_text('x')
-        with self.assertRaisesRegex(captain.CaptainError, 'agent settings'):
-            self.captain.handoff(1)
+        job = self.captain.data['jobs'][0]
+        self.assertEqual(self.captain.handoff(1)[0], job['folder'])
+        for name, target in (('.claude/skills', '../.agents/skills'), ('.claude/skills/self', '../..'), ('.claude', 'shared'),
+                             ('sub/.claude/skills/some', '../../../node_modules/some'), ('.claude/CLAUDE.md', '../AGENTS.md')):
+            with self.subTest(name=name):
+                link = Path(job['folder']) / name
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target)
+                captain.git(job['folder'], 'add', name)
+                captain.git(job['folder'], 'commit', '-qm', 'link')
+                job['base'] = captain.git(job['folder'], 'rev-parse', 'HEAD').strip()  # there before the helper
+                with self.assertRaisesRegex(captain.CaptainError, 'contain links'):
+                    self.captain.handoff(1)
+                captain.git(job['folder'], 'rm', '-q', name)
+                captain.git(job['folder'], 'commit', '-qm', 'no link')
+                job['base'] = captain.git(job['folder'], 'rev-parse', 'HEAD').strip()
 
     def test_no_tab_opens_when_a_helper_changed_a_script_that_a_setting_runs(self):
         (self.repo / '.claude').mkdir()
