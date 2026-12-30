@@ -22,8 +22,10 @@ GROUP_PATH = '/mobile/api/host-stats/group'
 GIB = 1024**3
 CACHE_SECONDS = 5
 IDLE_SECONDS = 120  # stop sampling this long after the last request
+BASELINE_SECONDS = 1  # between the two CPU readings of the first sample
+KILLS_HOURS, KILLS_CACHE_SECONDS = 24, 60
 DETAIL_FIELDS = ('id', 'category', 'mem_bytes', 'mem_current', 'mem_limit', 'cache_bytes', 'reclaimable',
-                 'oom_kills', 'mem_max_events', 'pressure', 'duplicates', 'actions')
+                 'oom_kills', 'oom_recent', 'mem_max_events', 'pressure', 'duplicates', 'actions')
 
 # A NUL ends each record so a cwd with tabs or newlines cannot change which PID owns a record. A PID that ended, or
 # a zombie whose cwd cannot be read, must not drop the records of the others: the list is up to 5 s old.
@@ -165,6 +167,21 @@ def _sum_known(rows, field):
     return sum(values) if values else None
 
 
+def recent_kills():
+    """(time, cgroup) of each kill for lack of memory in the last day, from the kernel log. None: the log cannot be
+    read. The cgroup counter has no times: it keeps every kill since the group started."""
+    try:
+        result = subprocess.run(['journalctl', '-k', '-o', 'short-unix', '-g', 'oom-kill:', '--no-pager',
+                                 f'--since=-{KILLS_HOURS}h'], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # 1: no match. Without access to the log, journalctl also ends with 1 and says so on stderr.
+    if result.returncode not in (0, 1) or result.stderr.strip():
+        return None
+    return [(float(match[1]), match[2]) for line in result.stdout.splitlines()
+            if (match := re.match(r'(\d+\.\d+) .*\boom-kill:.*\btask_memcg=([^,]+)', line))]
+
+
 def _system_sample(parts, docker):
     system = {key: _sum_known(parts, key) for key in
               ('cpu_pct', 'mem_bytes', 'mem_current', 'cache_bytes', 'reclaimable', 'io_read', 'io_write',
@@ -212,6 +229,8 @@ class Sampler:
         self.cached_at = 0
         self.lock = threading.Lock()
         self.process_sampler = host_procs.Sampler(self.proc)
+        self.kills = None
+        self.kills_at = None
         self.guest_details = {}
         self.guest_lock = threading.Lock()
 
@@ -244,7 +263,9 @@ class Sampler:
                         if host_procs.inside(process.cgroup, prefix):
                             processes[group_id].append(process)
                             break
+            kills = self._kills_by_group(prefixes)
             for group, row in rows:
+                row['oom_recent'] = None if kills is None else kills[group.id]
                 row['duplicates'] = host_procs.duplicates(processes.get(group.id, ()))
             payload = dict(host=host, groups=[row for _, row in rows], actions=actions,
                            btop=bool(shutil.which('btop')), **glances())
@@ -252,6 +273,19 @@ class Sampler:
                                    self.process_sampler.boot_time, time.time())
             self.cached_at = self.clock()  # the age starts when the work ends
             return self.cached
+
+    def _kills_by_group(self, prefixes):
+        """Recent kills for each group, or None when the kernel log cannot be read."""
+        if self.kills_at is None or self.clock() - self.kills_at >= KILLS_CACHE_SECONDS:
+            self.kills, self.kills_at = recent_kills(), self.clock()
+        if self.kills is None:
+            return None
+        groups = {group_id: dict(count=0, last_at=None) for _, group_id in prefixes}
+        for at, cgroup in self.kills:
+            group_id = next((group_id for prefix, group_id in prefixes if host_procs.inside(cgroup, prefix)), None)
+            if group_id is not None:
+                groups[group_id] = dict(count=groups[group_id]['count'] + 1, last_at=at)
+        return groups
 
     def invalidate(self):
         with self.lock:
@@ -456,6 +490,16 @@ class BackgroundSampler(Sampler):
         self.running = False
         self.wake = threading.Condition()
 
+    def _baseline(self):
+        """CPU use is the difference between two readings. Without a recent one, the first sample would have no CPU
+        figure, or an average over the hours since someone last looked."""
+        with self.lock:
+            if procinfo.DARWIN or self.host_previous and self.clock() - self.host_previous[0] <= IDLE_SECONDS:
+                return
+            self.host()
+            self._groups(False)
+        time.sleep(BASELINE_SECONDS)
+
     def _ask(self, again=False):
         with self.wake:
             self.asked_at = self.clock()
@@ -470,6 +514,7 @@ class BackgroundSampler(Sampler):
         while True:
             started = self.clock()
             try:
+                self._baseline()
                 super().invalidate()
                 self.last = super().snapshot()
                 self.failed = False

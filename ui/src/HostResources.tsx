@@ -7,7 +7,7 @@ import { errorText, SLOW_ANSWER } from './api'
 import { usePolling } from './hooks'
 import { LiveTerminal } from './Terminal'
 import { ChevronRight, TriangleAlert } from 'lucide-react'
-import type { Actions, Duplicate, Pressure } from './ResourceDetail'
+import type { Actions, Duplicate, Kills, Pressure } from './ResourceDetail'
 import { ResourceDetail } from './ResourceDetail'
 import { age, bytes } from './resourceFormat'
 import { useNow } from './attention'
@@ -19,7 +19,7 @@ const COMPACT_BELOW = 480
 interface Group {
   kind: string; name: string; cpu_pct: number | null; cpu_limit: number | null
   mem_bytes: number | null; mem_limit: number | null; io_read: number; io_write: number; pids: number | null
-  id?: string; category?: Category; oom_kills?: number | null; pressure?: Pressure | null; duplicates?: Duplicate[]; actions?: Actions
+  id?: string; category?: Category; oom_kills?: number | null; oom_recent?: Kills | null; pressure?: Pressure | null; duplicates?: Duplicate[]; actions?: Actions
 }
 type Category = 'guests' | 'me' | 'users' | 'docker' | 'system'
 const CATEGORIES: [Category, string][] = [['guests', 'Guests'], ['me', 'You'], ['users', 'Other users'], ['docker', 'Docker'], ['system', 'System']]
@@ -31,10 +31,19 @@ function warnings(groups: Group[]) {
   return groups.flatMap(group => {
     const parts: string[] = []
     if (group.mem_limit && group.mem_bytes != null && group.mem_bytes / group.mem_limit > 0.9) parts.push(`uses ${Math.round(group.mem_bytes / group.mem_limit * 100)}% of its ${bytes(group.mem_limit)} memory limit`)
-    if (group.oom_kills) parts.push(`${group.oom_kills === 1 ? 'one process was' : `${group.oom_kills} processes were`} killed for lack of memory since ${group.kind === 'lxc' ? 'the guest started' : 'it started'}`)
+    // Without the kernel log there are no times, only the count since the group started.
+    const kills = group.oom_recent ? group.oom_recent.count : group.oom_kills
+    const when = group.oom_recent ? `in the last 24 hours, ${kills === 1 ? '' : 'the last '}${age(group.oom_recent.last_at)} ago` : `since ${group.kind === 'lxc' ? 'the guest started' : 'it started'}`
+    if (kills) parts.push(`${kills === 1 ? 'one process was' : `${kills} processes were`} killed for lack of memory ${when}`)
     for (const item of group.duplicates ?? []) parts.push(`${item.count} copies of one command use ${bytes(item.rss_bytes)}`)
     return parts.length ? [{ id: idOf(group), name: group.name, parts }] : []
   })
+}
+const TOP_ROWS = 3
+/** The largest groups, plus each one that has a warning or is open. The rest stay behind "Show all". */
+function shortList(rows: Group[], keep: Set<string>) {
+  const short = rows.filter((group, index) => index < TOP_ROWS || keep.has(idOf(group)))
+  return rows.length - short.length > 1 ? short : rows
 }
 interface Stats {
   host: { cpu_pct: number | null; cpus: number; mem_bytes: number | null; mem_total: number | null; disk_bytes: number | null; disk_total: number | null; load: number[]; uptime: number | null }
@@ -58,6 +67,9 @@ export function HostResources({ api, terminal }: { api: Api; terminal: boolean }
   const old = (data?.age_seconds ?? 0) > 60
   const trouble = error || (data?.state === 'failed' ? 'The server could not measure again.' : '')
   const [openId, setOpenId] = useState<string | null>(null)
+  const [full, setFull] = useState<Category[]>([])
+  const alerts = data ? warnings(data.groups) : []
+  const keep = new Set([...alerts.map(item => item.id), ...(openId ? [openId] : [])])
   const reveal = (id: string) => { setOpenId(id); requestAnimationFrame(() => document.getElementById(`resource-row-${id}`)?.focus()) }
   const groups = rememberedCount('resources.groups', 4, 12)
   useEffect(() => { if (data) rememberCount('resources.groups', data.groups.length) }, [data])
@@ -95,18 +107,19 @@ export function HostResources({ api, terminal }: { api: Api; terminal: boolean }
       : error && <p className={error === SLOW_ANSWER ? 'setting-note' : 'error'} role={error === SLOW_ANSWER ? 'status' : 'alert'}>{error} Tether keeps trying.</p>}{shellError && <p className="error" role="alert">{shellError}</p>}
     {showTerminal && shell ? <div className="resources-terminal"><LiveTerminal paneId={shell} onChat={() => setShowTerminal(false)} shell fixed /></div> : data ? <>
       <dl className="resource-summary"><div><dt>CPU</dt><dd>{data.host.cpu_pct == null ? '—' : `${Math.round(data.host.cpu_pct)}% of ${data.host.cpus} cores`}</dd></div><div><dt>Memory</dt><dd>{bytes(data.host.mem_bytes)}<small> / {bytes(data.host.mem_total)}</small></dd></div><div><dt>Disk</dt><dd>{bytes(data.host.disk_bytes)}<small> / {bytes(data.host.disk_total)}</small></dd></div></dl>
-      <p className="setting-note">Load {data.host.load.map(n => n.toFixed(2)).join(' · ') || '—'} · Uptime {data.host.uptime == null ? '—' : `${Math.floor(data.host.uptime / 3600)}h`}</p>
-      {(() => { const list = warnings(data.groups); return list.length > 0 && <ul className="resource-warnings" aria-label="Warnings">{list.map(item => <li key={item.id}>
+      <p className="setting-note">Load {data.host.load.map(n => n.toFixed(2)).join(' · ') || '—'} · Uptime {data.host.uptime == null ? '—' : age(now() / 1000 - data.host.uptime)}</p>
+      {alerts.length > 0 && <ul className="resource-warnings" aria-label="Warnings">{alerts.map(item => <li key={item.id}>
         <button type="button" className="resource-warning" onClick={() => reveal(item.id)}><TriangleAlert size={14} aria-hidden="true" />
-          <span><strong>{item.name}</strong> {item.parts.join('; ')}.</span><ChevronRight size={14} aria-hidden="true" /></button></li>)}</ul> })()}
+          <span><strong>{item.name}</strong> {item.parts.join('; ')}.</span><ChevronRight size={14} aria-hidden="true" /></button></li>)}</ul>}
       <table className="resource-table"><caption className="sr-only">Host groups by kind, largest memory first. Open a group to see its processes. CPU shows cores used and the share of the CPU limit or host cores. Memory excludes file cache the kernel can free.</caption><thead><tr><th scope="col">Group</th><th scope="col">CPU</th><th scope="col" title="Excludes file cache the kernel can free">Memory</th></tr></thead>
         {CATEGORIES.map(([category, title]) => {
           const rows = data.groups.filter(group => categoryOf(group) === category).sort((a, b) => (b.mem_bytes ?? -1) - (a.mem_bytes ?? -1) || a.name.localeCompare(b.name))
           if (!rows.length) return null
+          const short = shortList(rows, keep), all = full.includes(category), shown = all ? rows : short
           const cpu = sum(rows.map(group => group.cpu_pct)), memory = sum(rows.map(group => group.mem_bytes))
           return <tbody key={category}>
             <tr className="resource-category"><th scope="rowgroup" colSpan={3}><div><span>{title}</span><small>{rows.length > 1 && `${rows.length} · `}{cpu == null ? '—' : `${(cpu / 100).toFixed(1)} cores`} · {bytes(memory)}</small></div></th></tr>
-            {rows.flatMap(group => { const id = idOf(group), expanded = openId === id, detail = `resource-detail-${id.replace(/[^\w-]/g, '_')}`
+            {shown.flatMap(group => { const id = idOf(group), expanded = openId === id, detail = `resource-detail-${id.replace(/[^\w-]/g, '_')}`
               return [<tr key={id} className={expanded ? 'open' : undefined}>
                 <th scope="row"><button type="button" id={`resource-row-${id}`} className="resource-open" aria-expanded={expanded} aria-controls={expanded ? detail : undefined} onClick={() => setOpenId(expanded ? null : id)}>
                   <ChevronRight size={14} aria-hidden="true" className="resource-chevron" /><span className="resource-name" title={group.name}>{group.name}</span></button></th>
@@ -114,6 +127,7 @@ export function HostResources({ api, terminal }: { api: Api; terminal: boolean }
                 <td className="resource-memory"><Memory used={group.mem_bytes} total={group.mem_limit} hostTotal={data.host.mem_total} /></td>
               </tr>, expanded && <tr key={`${id}:detail`} className="resource-detail"><td colSpan={3} id={detail}>
                 <ResourceDetail api={api} id={id} name={group.name} actionsOn={!!data.actions} onChanged={() => void refresh()} /></td></tr>] })}
+            {short.length < rows.length && <tr className="resource-more"><td colSpan={3}><button type="button" className="list-more" aria-expanded={all} onClick={() => setFull(old => all ? old.filter(item => item !== category) : [...old, category])}>{all ? 'Show fewer' : `Show all ${rows.length}`}<span className="sr-only"> in {title}</span></button></td></tr>}
           </tbody>
         })}
       </table>

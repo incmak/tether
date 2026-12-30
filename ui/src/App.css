@@ -1528,6 +1528,9 @@ button.resource-warning > svg:last-child { margin-left: auto; color: var(--muted
 .resource-chevron { flex: none; color: var(--muted); transition: transform .15s ease; }
 .resource-open[aria-expanded="true"] .resource-chevron { transform: rotate(90deg); }
 @media (prefers-reduced-motion: reduce) { .resource-chevron { transition: none; } }
+.resource-more td { padding: 0 4px; border-top: 1px solid var(--line); }
+.list-more { min-height: var(--control); padding: 0 6px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--muted); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; }
+@media (hover: hover) { .list-more:hover { color: var(--text); text-decoration: underline; text-underline-offset: 2px; } }
 .resource-detail > td { padding: 4px 0 14px; border-top: 0; }
 .resource-detail-loading { padding: 8px 0; color: var(--muted); }
 .resource-detail-body { display: grid; gap: 10px; padding: 10px; border-radius: var(--radius); background: var(--hover); }

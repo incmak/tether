@@ -1,11 +1,19 @@
 .watch-list { display: grid; gap: 8px; }
-.watch-list ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.watch-list > h3 { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.4; letter-spacing: 0; }
+.watch-list ul { list-style: none; margin: 0; padding: 0; }
+.watch-list .list-more { justify-self: start; }
 .watch-intro, .watch-message { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
 .watch-message { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.watch-row { display: flex; align-items: center; gap: 8px; }
-.watch-row > .switch-row { flex: 1 1 auto; min-width: 0; }
-.watch-row > .switch-row > span { min-width: 0; overflow-wrap: anywhere; }
-.watch-row > .icon-button { flex: none; }
-.watch-id { color: var(--muted); font-weight: 400; }
+.watch-list li.watch-row { display: block; padding: 4px 0; border-top: 1px solid var(--line); }
+.watch-head { display: flex; align-items: center; gap: 8px; }
+.watch-head > .switch-row { flex: 1 1 auto; min-width: 0; border: 0; }
+.watch-head > .switch-row > span { min-width: 0; overflow-wrap: anywhere; }
+.watch-head > .icon-button { flex: none; }
 .watch-row[data-state="failed"] .switch-row small.watch-state, .watch-row .switch-row small.watch-error { color: var(--error); }
-.watch-cmd { display: block; margin-top: 4px; padding: 4px 6px; border-radius: 4px; background: var(--hover); font-size: 12px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 4.2em; overflow: auto; }
+.watch-more { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.watch-more summary { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; list-style: none; cursor: pointer; }
+.watch-more summary::-webkit-details-marker { display: none; }
+.watch-more[open] summary svg { transform: rotate(90deg); }
+.watch-more p { margin: 0 0 4px; overflow-wrap: anywhere; }
+.watch-cmd { display: block; margin: 4px 0 8px; padding: 6px 8px; border-radius: 4px; background: var(--hover); line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (pointer: coarse) { .watch-more summary, .list-more { min-height: 40px; } }

@@ -579,8 +579,9 @@ Enable `--resources` in the installer, or set `TETHER_RESOURCES=1` for manual st
 When the Tether user can run `incus`, opening a guest in Resources runs one read-only `incus exec` in that guest, as root, to show each process's owner and folder.
 On Linux with cgroup v2, also set `TETHER_RESOURCE_ACTIONS=1` to stop processes, change guest memory limits, and reclaim file cache from groups near their limits. The UI asks for confirmation before each action. Guest actions require the Tether user to belong to `incus-admin`.
 
-Settings → System shows host CPU, memory, disk, and cgroup v2 groups. It refreshes every five seconds while visible.
-CPU starts with the second sample; group CPU shows cores used and the share of its limit or host cores.
+Settings → About & updates shows host CPU, memory, disk, and cgroup v2 groups. It refreshes every five seconds while visible.
+The warnings count processes killed for lack of memory in the last 24 hours, from the kernel log. If the Tether user cannot read that log (group `adm` or `systemd-journal`), they count all kills since the group started.
+Group CPU shows cores used and the share of its limit or host cores.
 Missing cgroup files do not stop the host summary.
 If btop and the terminal feature are available, “Open btop” opens it in a separate side shell.
 Glances process details appear when its local API answers at `http://127.0.0.1:61208`; other URLs are ignored.

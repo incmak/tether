@@ -20,6 +20,7 @@ class HostStatsTests(unittest.TestCase):
         self.sampler = host_stats.Sampler(self.root, self.proc, clock=lambda: self.now)
         self.enterContext(patch.dict(host_stats.os.environ, TETHER_RESOURCES='1'))
         self.glances = self.enterContext(patch.object(host_stats, 'glances', return_value={}))
+        self.enterContext(patch.object(host_stats, 'recent_kills', return_value=None))
         self.write(self.root / 'cgroup.controllers', 'cpu memory io pids')
         self.write(self.proc / 'stat', 'cpu 10 0 10 80 0 0 0 0 0 0')
         self.write(self.proc / 'meminfo', 'MemTotal: 1000 kB\nMemAvailable: 300 kB')

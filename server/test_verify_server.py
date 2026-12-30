@@ -392,6 +392,7 @@ COMPUTED_ROUTES = {
     # These calls use another origin, a static asset, or the unrelated RegExp helper.
     ('BrowserPanel.tsx', 'GET', 'fetch', 'liveSrc'): (),
     ('HostMenu.tsx', 'GET', 'fetch', "origin + '/chat/icon.svg'"): (),
+    ('releaseNotes.ts', 'GET', 'fetch', 'url'): (),  # static files of the build: release-notes.json and updates.json
     ('HostMenu.tsx', 'GET', 'reach', 'url'): (),
     ('lazyPanels.ts', 'GET', 'fetch', 'href'): (),
     ('reviewText.ts', 'POST', 'request', '`${NAME}?`'): (),

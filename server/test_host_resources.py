@@ -15,6 +15,7 @@ import server
 
 GIB = 1024**3
 MIB = 1024**2
+READ_KILLS = host_stats.recent_kills
 
 
 class ResourceTree(unittest.TestCase):
@@ -27,6 +28,7 @@ class ResourceTree(unittest.TestCase):
         self.env = self.enterContext(patch.dict(host_stats.os.environ, TETHER_RESOURCES='1',
                                                TETHER_RESOURCE_ACTIONS='1'))
         self.enterContext(patch.object(host_stats, 'glances', return_value={'glances': True}))
+        self.kills = self.enterContext(patch.object(host_stats, 'recent_kills', return_value=None))
         self.enterContext(patch.object(host_stats.os, 'getuid', return_value=1234))
         self.enterContext(patch.object(host_stats.os, 'getpid', return_value=8000))
         self.enterContext(patch.object(host_stats.os, 'sysconf',
@@ -118,6 +120,48 @@ class ResourceDetailTests(ResourceTree):
         self.assertEqual(self.group_map()['system:system']['cpu_pct'], 50)
         self.assertTrue(self.sampler.payload()['btop'])
         self.assertTrue(self.sampler.payload()['glances'])
+
+    def test_recent_kills_come_from_the_kernel_log(self):
+        guest = self.group('lxc.payload.worker')
+        self.write(guest / 'memory.events', 'oom_kill 9')
+        self.group('system.slice')
+        self.group('system.slice/docker-abcdef0123456789.scope')
+        line = '{} host kernel: oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/x,task_memcg={},task=tool,pid=4,uid=0'
+        log = '\n'.join(line.format(*item) for item in [
+            ('100.5', '/lxc.payload.worker/system.slice'), ('200.5', '/lxc.payload.worker'),
+            ('300.5', '/system.slice/docker-abcdef0123456789.scope'), ('400.5', '/lxc.payload.worker-2')])
+        self.kills.side_effect = READ_KILLS
+        self.run.return_value = Mock(returncode=0, stdout=log, stderr='')
+        groups = self.group_map()
+        self.assertEqual(groups['lxc:worker']['oom_recent'], {'count': 2, 'last_at': 200.5})
+        self.assertEqual(groups['lxc:worker']['oom_kills'], 9)
+        self.assertEqual(groups['docker:abcdef012345']['oom_recent']['count'], 1)
+        self.assertEqual(groups['system:system']['oom_recent'], {'count': 0, 'last_at': None})
+        # No match and no access both end with 1. Only the second leaves the count unknown.
+        for stderr, expected in [('', {'count': 0, 'last_at': None}), ('Hint: You are currently not seeing …', None)]:
+            self.now += host_stats.KILLS_CACHE_SECONDS
+            self.run.return_value = Mock(returncode=1, stdout='', stderr=stderr)
+            self.assertEqual(self.group_map()['lxc:worker']['oom_recent'], expected)
+
+    def test_first_sample_after_a_break_measures_cpu_now(self):
+        guest = self.group('lxc.payload.worker', usage=0)
+        sampler = host_stats.BackgroundSampler(self.root, self.proc, clock=lambda: self.now)
+
+        def busy_second(seconds):
+            self.now += seconds
+            used = int(host_stats.read(guest / 'cpu.stat').split()[1])
+            self.write(guest / 'cpu.stat', f'usage_usec {used + 500000}')
+            total = [int(value) for value in host_stats.read(self.proc / 'stat').split()[1:5]]
+            self.write(self.proc / 'stat', f'cpu {total[0] + 50} 0 {total[2]} {total[3] + 50} 0 0 0 0\nbtime 1700000000')
+
+        with patch.object(host_stats.time, 'sleep', side_effect=busy_second) as sleep:
+            for calls in (1, 2):  # the first sample ever, then one after hours without a reader
+                sampler._baseline()
+                sample = host_stats.Sampler.snapshot(sampler).payload
+                self.assertEqual((sample['host']['cpu_pct'], sample['groups'][0]['cpu_pct']), (50, 50))
+                sampler._baseline()
+                self.assertEqual(sleep.call_count, calls)
+                self.now += 3 * 3600
 
     def test_process_snapshot_cache_pid_reuse_duplicates_and_guest_details(self):
         self.group('lxc.payload.worker', current=3 * GIB, inactive=GIB)

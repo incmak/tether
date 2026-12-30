@@ -9,6 +9,7 @@ import { age, bytes, program } from './resourceFormat'
 
 export interface Pressure { some10: number | null; some60: number | null; full10: number | null }
 export interface Actions { stop: boolean; limit: boolean; reclaim: boolean }
+export interface Kills { count: number; last_at: number | null }
 export interface Duplicate { cmd: string; count: number; rss_bytes: number }
 export interface Process {
   pid: number; guest_pid: number | null; start: number; user: string | null; cmd: string; comm: string; cwd: string | null
@@ -16,7 +17,7 @@ export interface Process {
 }
 interface Detail {
   id: string; category: string; mem_bytes: number | null; mem_current: number | null; mem_limit: number | null
-  cache_bytes: number | null; reclaimable: number | null; oom_kills: number | null; mem_max_events: number | null
+  cache_bytes: number | null; reclaimable: number | null; oom_kills: number | null; oom_recent?: Kills | null; mem_max_events: number | null
   pressure: Pressure | null; processes: Process[]; cpu_top: Process[]; duplicates: Duplicate[]; actions: Actions
   limit_bounds: { min: number; max: number; step: number } | null
 }
@@ -103,7 +104,7 @@ export function ResourceDetail({ api, id, name, actionsOn, onChanged }: { api: A
       <div><dt>Memory</dt><dd>{bytes(data.mem_bytes)} of {data.mem_limit == null ? 'no limit' : bytes(data.mem_limit)}{limitPct != null && ` (${limitPct}%)`}</dd></div>
       <div><dt>File cache</dt><dd>{bytes(data.cache_bytes)}</dd></div>
       <div><dt title="Share of the last minute in which programs waited for memory">Waiting for memory</dt><dd>{pressure == null ? '—' : `${pressure.toFixed(pressure < 10 ? 1 : 0)}% of the last minute`}</dd></div>
-      <div><dt>Out-of-memory kills</dt><dd>{data.oom_kills == null ? '—' : `${data.oom_kills} since ${guest ? 'the guest started' : 'the group started'}`}</dd></div>
+      <div><dt>Out-of-memory kills</dt><dd>{data.oom_kills == null ? '—' : `${data.oom_kills} since ${guest ? 'the guest started' : 'the group started'}${data.oom_recent ? `, ${data.oom_recent.count} in the last 24 hours` : ''}`}</dd></div>
     </dl>
     {data.duplicates.map(item => <p key={item.cmd} className="resource-warning resource-duplicate"><strong>{item.count} copies use {bytes(item.rss_bytes)}:</strong> <code title={item.cmd}>{item.cmd}</code> Several agents may run the same check at once.</p>)}
     {actionsOn && anyAction && <div className="resource-actions">
