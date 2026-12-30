@@ -246,6 +246,14 @@ class DarwinInstallTests(unittest.TestCase):
         env = self.plist(self.plan())['EnvironmentVariables']
         self.assertEqual(env['MOBILE_TMUX_ALLOWED_HOSTS'], 'tether.example.com')
 
+    def test_hand_added_chat_setting_stays_out_of_the_update_job(self):
+        self.apply(self.plan('--updates', 'auto'))
+        before = self.plist(self.plan('--updates', 'auto'), 'tether-update.service')
+        self.edit_chat_env(MOBILE_TMUX_ALLOWED_HOSTS='tether.example.com')
+        plan = self.plan('--updates', 'auto')
+        self.assertEqual(self.plist(plan)['EnvironmentVariables']['MOBILE_TMUX_ALLOWED_HOSTS'], 'tether.example.com')
+        self.assertEqual(self.plist(plan, 'tether-update.service'), before)
+
     def test_installer_values_replace_hand_edits_and_conditional_keys_drop(self):
         self.apply(self.plan())
         self.edit_chat_env(TMUX_CHAT_DIST='/stale/dist', TETHER_REPO='/stale/repo', TETHER_INSTALL_STATE='/stale/state')

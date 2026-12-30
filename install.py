@@ -603,6 +603,7 @@ def make_plan(args, repo=ROOT, home=None):
         for key in CONDITIONAL_CHAT_ENV:
             if os.environ.get(key):
                 env[key] = os.environ[key]
+        update_env = dict(env)  # The update job must not get the hand-added chat settings below.
         # Keep settings added by hand to the installed chat unit, such as MOBILE_TMUX_ALLOWED_HOSTS. Installer values win.
         for key, value in installed_environment(units_dir, UNIT_NAMES[0]).items():
             if key not in env and key not in CONDITIONAL_CHAT_ENV:
@@ -650,7 +651,7 @@ def make_plan(args, repo=ROOT, home=None):
                 {'PATH': env['PATH']} if DARWIN or TERMUX else {})
         if options['updates'] == 'auto' and not TERMUX:
             files[UPDATE_UNITS[0]] = service_file(UPDATE_UNITS[0], 'Tether automatic update',
-                [python, service_repo / 'tether', 'update', '--auto'], env, oneshot=True)
+                [python, service_repo / 'tether', 'update', '--auto'], update_env, oneshot=True)
             if not DARWIN:
                 files[UPDATE_UNITS[1]] = ('[Unit]\nDescription=Check Tether releases daily\n\n[Timer]\n'
                                          'OnCalendar=daily\nRandomizedDelaySec=1h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n')
