@@ -1,166 +1,284 @@
-// Captain: one chat per project. Its helpers have no tab; each job is a row here, and a job opens to show what happened.
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+// The parts of a Captain tab around its normal chat: live rows in a reply, the card above the message box, the page of all
+// helpers and the page of one helper. The approved prototype is the spec (2026-12-30).
+import { useContext, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { ArrowUp, Check, Hand, Menu, MessageSquare, X } from 'lucide-react'
-import { errorText } from './api'
-import { jobLine, jobName, type CaptainJob, type CaptainState, type useCaptain } from './captainState'
-import { useModal } from './hooks'
-import { SelectMenu } from './SelectMenu'
-import { Loading } from './Skeleton'
+import { ArrowLeft, ArrowUp, ArrowUpToLine, Check, CircleAlert, Clock, Ellipsis, ExternalLink, Eye, GitMerge, GitPullRequest, LoaderCircle, MessageSquare, Pause, Play, RotateCw, Search, Square, SquareArrowOutUpRight, Users, X } from 'lucide-react'
+import { errorText, type Pane } from './api'
+import { age, CaptainContext, CaptainSay, jobAge, jobGroup, jobLine, jobName, jobPercent, jobSteps, onHold, type CaptainDetail, type CaptainJob, type CaptainView, type JobGroup } from './captainState'
+import { chatTitle } from './Sidebar'
 import './Captain.css'
 
-const minutes = (from: number, now: number) => `${Math.max(0, Math.round((now - from) / 60))}m`
+const part = (job: CaptainJob) => ({ '--cap-p': `${jobPercent(job)}%` }) as CSSProperties
+const useNowSeconds = () => {
+  const [now, setNow] = useState(() => Date.now() / 1000)
+  useEffect(() => { const timer = setInterval(() => setNow(Date.now() / 1000), 15000); return () => clearInterval(timer) }, [])
+  return now
+}
+const waitsFirst = (jobs: CaptainJob[]) => jobs.filter(job => jobGroup(job) === 'you')
+const inLine = (jobs: CaptainJob[]) => jobs.filter(job => job.state === 'queued').sort((a, b) => b.front - a.front || a.id - b.id)
 
-function Ring({ job }: { job: CaptainJob }) {
-  if (job.state === 'done') return <span className="cap-ring done" role="img" aria-label="Finished"><Check size={13} strokeWidth={3} /></span>
-  const { steps } = job, at = steps.indexOf(job.step)
-  return <svg className={`cap-ring ${job.state}`} viewBox="0 0 24 24" role="img" aria-label={`${at} of ${steps.length} steps done`}>
-    <circle cx="12" cy="12" r="9" opacity=".4" /><circle className="cap-part" cx="12" cy="12" r="4.5" pathLength={100} strokeDasharray={`${at / steps.length * 100} 100`} transform="rotate(-90 12 12)" />
-  </svg>
+/** Runs one action and says when it failed. `busy` names the button that waits. */
+function useRun(captain: CaptainView | null) {
+  const [busy, setBusy] = useState('')
+  const [problem, setProblem] = useState('')
+  const run = async (name: string, body: Record<string, unknown> | (() => Promise<void>), said?: string) => {
+    if (!captain || busy) return false
+    setBusy(name); setProblem('')
+    try {
+      await (typeof body === 'function' ? body() : captain.act(body))
+      if (said) captain.notice(said)
+      return true
+    } catch (failure) { setProblem(errorText(failure)); return false } finally { setBusy('') }
+  }
+  return { busy, problem, run }
+}
+const later = (job: CaptainJob) => job.pr ? `OK. Say “merge ${job.pr.number}” when you are ready.` : 'OK. Say “show it again” when you are ready.'
+const answerBody = (job: CaptainJob, text: string) => ({ action: 'answer', job: job.id, question: job.question?.id, text })
+
+function Mark({ job }: { job: CaptainJob }) {
+  if (job.state === 'working' || job.state === 'github') return <span className="cap-st live" aria-hidden="true" />
+  const Icon = job.state === 'done' ? Check : job.state === 'you' || job.state === 'failed' ? CircleAlert : job.state === 'queued' || onHold(job) ? Clock : Pause
+  return <span className={`cap-st ${job.state}`} aria-hidden="true"><Icon /></span>
+}
+function Row({ job, now }: { job: CaptainJob; now: number }) {
+  const captain = useContext(CaptainContext)
+  return <button type="button" className="cap-jb" onClick={() => captain?.showJob(job.id)}><Mark job={job} />
+    <span><span className="cap-el">{jobName(job)}</span><small className={`cap-el${['you', 'failed', 'paused'].includes(job.state) ? ' y' : ''}`}>{jobLine(job)}</small></span><time>{jobAge(job, now)}</time></button>
+}
+function PaneRow({ pane }: { pane: Pane }) {
+  const captain = useContext(CaptainContext)
+  const said = pane.needs ? `Asks you: ${pane.needs.text}` : pane.state === 'Working' ? 'Working' : pane.state === 'Idle' ? 'Done' : pane.state
+  return <button type="button" className="cap-jb" onClick={() => captain?.openPane(pane)}><MessageSquare aria-hidden="true" />
+    <span><span className="cap-el">{chatTitle(pane)}</span><small className={`cap-el${pane.needs ? ' y' : ''}`}>{said}</small></span><time>Open</time></button>
 }
 
-const LAST = 'tether-captain-project'
-const lastProject = () => { try { return localStorage.getItem(LAST) ?? undefined } catch { return undefined } }
+/** A ```captain block of a reply: live rows, so an old answer never shows an old state. */
+export function CaptainRows({ code }: { code: string }) {
+  const captain = useContext(CaptainContext), say = useContext(CaptainSay), now = useNowSeconds()
+  if (!captain) return <pre><code>{code}</code></pre>
+  const open = captain.jobs.filter(job => jobGroup(job)).length
+  const rows: ReactNode[] = []
+  let heading: ReactNode = null
+  code.split('\n').forEach((text, index) => {
+    const line = text.trim(), found = /^(#|job|tab|backlog|all)\b\s*(.*)$/.exec(line) ?? /^(#)\s*(.*)$/.exec(line)
+    if (!found) return
+    const [, kind, rest] = found
+    if (kind === '#') { const [title, count] = rest.split('|'); heading = <h3 key={`h${index}`}>{title.trim()}{count && <span>{count.trim()}</span>}</h3>; return }
+    const job = kind === 'job' && captain.jobs.find(item => item.id === Number(rest))
+    const pane = kind === 'tab' && captain.panes.find(item => item.id === rest)
+    const item = kind === 'backlog' && /^(B\d+)\s*(.*)$/.exec(rest)
+    const row = job ? <Row key={index} job={job} now={now} /> : pane ? <PaneRow key={index} pane={pane} />
+      : item ? <button type="button" key={index} className="cap-jb" onClick={() => say(`Start ${item[1]} ${item[2]}`.trim())}><span className="cap-ring" aria-hidden="true" />
+        <span><span className="cap-el">{item[1]} {item[2]}</span><small>Backlog, not started</small></span><time>Start</time></button>
+        : kind === 'all' ? <button type="button" key={index} className="cap-more" onClick={() => captain.showAll(true)}>See all {open} {open === 1 ? 'helper' : 'helpers'}</button>
+          : kind === 'job' || kind === 'tab' ? <p key={index} className="cap-none">{kind === 'job' ? 'This helper is no longer in the list.' : 'This tab is closed.'}</p> : null
+    if (!row) return
+    if (heading) { rows.push(heading); heading = null }
+    rows.push(row)
+  })
+  return rows.length ? <div className="cap-box">{rows}</div> : null
+}
 
-/** from: the project of the window or its open tab; the page starts there. */
-export function CaptainPage({ captain, project: from, onOpenTab, onClose }: { onOpenTab: (job: CaptainJob) => Promise<void>; captain: ReturnType<typeof useCaptain>; project?: string; onClose: () => void }) {
-  const modal = useModal(true, onClose, undefined, { view: 'captain' })
-  const { state, error, act } = captain
-  const [picked, setPicked] = useState(from)
-  const [last] = useState(lastProject)
-  const pick = (id: string) => { setPicked(id); try { localStorage.setItem(LAST, id) } catch { /* private mode */ } }
-  const [jobId, setJobId] = useState<number | null>(null)
-  const [list, setList] = useState(false)
-  const [front, setFront] = useState<number>()  // the job whose question shows; it stays until that question closes
-  const [text, setText] = useState('')
-  const [target, setTarget] = useState('')  // the question that the typed text answers, '' for a message to Captain
-  const [flow, setFlow] = useState('')  // the workflow for the next message, '' when Captain chooses
-  const [busy, setBusy] = useState(false)
-  const [problem, setProblem] = useState('')
-  const [now, setNow] = useState(() => Date.now() / 1000)
-  const log = useRef<HTMLDivElement>(null)
-  const projects = Object.entries(state?.projects ?? {}).filter(([, row]) => row.on)
-  const project = projects.some(([id]) => id === picked) ? picked : projects.some(([id]) => id === last) ? last : projects[0]?.[0]
-  const lines = (project && state?.chats[project]) || []
-  const jobs = state?.jobs ?? []
-  const waiting = jobs.filter(job => job.state === 'you' && projects.some(([id]) => id === job.project))
-  const here = waiting.filter(job => job.project === project)
-  const asked = here.find(item => item.id === front) ?? here[0]
-  if (asked && asked.id !== front) setFront(asked.id)
-  const question = asked?.question?.id
-  const flows = project && state ? state.flows.filter(item => !state.projects[project].off.includes(item.id)) : []
-  const chosen = flows.some(item => item.id === flow) ? flow : ''
-  const settled = useRef<string>(undefined)
-  const job = jobs.find(item => item.id === jobId)
-  const talking = !!project && !!state?.talking.includes(project)
+export function CaptainHeadButton() {
+  const captain = useContext(CaptainContext)
+  if (!captain) return null
+  const open = captain.jobs.filter(job => jobGroup(job)).length
+  return captain.all
+    ? <button type="button" className="cap-bt sq back" aria-label="Back to Captain" onClick={() => captain.showAll(false)}><ArrowLeft aria-hidden="true" /><span className="cap-wide">Captain</span></button>
+    : <button type="button" className="cap-bt sq" aria-label={`All ${open} helpers`} onClick={() => captain.showAll(true)}><Users aria-hidden="true" />{open}<span className="cap-wide">{open === 1 ? 'helper' : 'helpers'}</span></button>
+}
 
-  useEffect(() => { const timer = setInterval(() => setNow(Date.now() / 1000), 15000); return () => clearInterval(timer) }, [])
-  useEffect(() => { const box = log.current; if (box) box.scrollTop = box.scrollHeight }, [lines.length, project, talking])
+function Proof({ job }: { job: CaptainJob }) {
+  const [passed, total] = job.pr?.checks ?? [0, 0]
+  return <p className="cap-ev">{job.proof.tests && <span><Check aria-hidden="true" />Tests passed</span>}
+    {job.proof.checked ? <span><Check aria-hidden="true" />Checked</span> : <span>Text only, not checked</span>}
+    {job.step === 'merge' && (total ? <span>{passed === total && <Check aria-hidden="true" />}GitHub: {passed} of {total}</span> : <span>GitHub runs no checks</span>)}</p>
+}
 
-  // A new card can arrive under a finger that aims at the old one, so it takes taps only after a moment.
-  useEffect(() => { const timer = setTimeout(() => { settled.current = question }, 500); return () => clearTimeout(timer) }, [question])
+/** Above the message box: suggestions, and the first thing that needs the person. */
+export function CaptainDock({ quiet }: { quiet: boolean }) {
+  const captain = useContext(CaptainContext), say = useContext(CaptainSay)
+  const { busy, problem, run } = useRun(captain)
+  const [front, setFront] = useState<number>()
+  const settled = useRef('')
+  const waits = captain ? waitsFirst(captain.jobs) : []
+  const job = waits.find(item => item.id === front) ?? waits[0]
+  // The card stays until it is answered: a question that arrives later waits behind it.
+  if (job && job.id !== front) setFront(job.id)
+  const card = job ? `${job.id} ${job.question?.id ?? job.state}` : ''
+  // The next card arrives under the finger that answered the last one, so it takes taps only after a moment.
+  useEffect(() => { const timer = setTimeout(() => { settled.current = card }, 500); return () => clearTimeout(timer) }, [card])
+  if (!captain || captain.all) return null
+  const tap = (body: Record<string, unknown>, name: string, said?: string) => { if (settled.current === card) void run(name, body, said) }
+  const first = captain.jobs.find(item => item.state === 'working')
+  const question = job?.question, at = waits.indexOf(job)
+  const options = question?.options.filter(option => option.label !== 'Not yet') ?? []
+  return <div className="cap-dock">
+    {!(job && quiet) && <div className="cap-try">{['What’s running?', ...(first ? [`What is “${jobName(first)}” doing?`] : []), 'What’s left to do?', ...(waits.length ? ['What needs me?'] : [])]
+      .map(text => <button type="button" key={text} onClick={() => say(text)}>{text}</button>)}</div>}
+    {job && <section className="cap-ask" aria-label="Needs you">
+      {waits.length > 1 ? <button type="button" className="cap-ask-of" title="Show the next one" onClick={() => setFront(waits[(at + 1) % waits.length].id)}>{at + 1} of {waits.length} · {jobName(job)}</button> : <small>{jobName(job)}</small>}
+      <h2>{question?.text ?? 'This helper stopped by a problem'}</h2>
+      {question?.kind === 'merge' || question?.kind === 'ship' ? <Proof job={job} /> : <p className="cap-ev">{!question && <span>{job.events[job.events.length - 1]?.text}</span>}</p>}
+      {problem && <p className="cap-problem" role="alert">{problem}</p>}
+      <div className="cap-do">
+        {!question && <button type="button" className="cap-bt p" disabled={!!busy} onClick={() => tap({ action: 'resume', job: job.id }, 'resume')}><Play className="fill" aria-hidden="true" />Continue</button>}
+        {options.map((option, index) => <button type="button" key={option.label} title={option.detail || undefined} className={`cap-bt${index ? '' : ' p'}${busy === option.label ? ' spin' : ''}`} disabled={!!busy}
+          onClick={() => tap(answerBody(job, option.label), option.label, question?.kind === 'merge' ? `Merged pull request ${job.pr?.number}: ${jobName(job)}.` : undefined)}>
+          <MainIcon job={job} label={option.label} busy={busy === option.label} />{busy === option.label && question?.kind === 'merge' ? 'Merging' : option.label}</button>)}
+        <button type="button" className={`cap-bt${question && !options.length ? ' p' : ''}`} onClick={() => captain.showJob(job.id)}><Eye aria-hidden="true" />{question && !options.length ? 'Answer' : 'Details'}</button>
+        {question?.options.some(option => option.label === 'Not yet') && <button type="button" className="cap-bt" disabled={!!busy} onClick={() => tap(answerBody(job, 'Not yet'), 'later', later(job))}><Clock aria-hidden="true" />Not yet</button>}
+      </div></section>}
+  </div>
+}
+function MainIcon({ job, label, busy }: { job: CaptainJob; label: string; busy: boolean }) {
+  if (busy) return <LoaderCircle aria-hidden="true" />
+  const kind = job.question?.kind
+  return kind === 'merge' ? <GitMerge aria-hidden="true" /> : kind === 'ship' ? <GitPullRequest aria-hidden="true" /> : label === 'Run them again' || kind === 'conflict' ? <RotateCw aria-hidden="true" /> : <Check aria-hidden="true" />
+}
 
-  const run = async (body: Record<string, unknown>) => {
-    setBusy(true); setProblem('')
-    try { await act(body); return true } catch (failure) { setProblem(errorText(failure)); return false } finally { setBusy(false) }
-  }
-  const openTab = async (item: CaptainJob) => {
-    setBusy(true); setProblem('')
-    try { await onOpenTab(item) } catch (failure) { setProblem(errorText(failure)); setBusy(false) }
-  }
-  const answer = async (item: CaptainJob, reply: string) => settled.current === item.question?.id && await run({ action: 'answer', job: item.id, question: item.question?.id, text: reply })
-  const current = asked && asked.question?.kind !== 'ship' ? asked.question?.id ?? '' : ''
-  const typedAnswer = !!current
-  const send = async (event: FormEvent) => {
-    event.preventDefault()
-    if (!text.trim() || busy) return
-    if (target !== current) {
-      setTarget(current)
-      setProblem(target ? 'The question you typed this for is closed. Nothing was sent. Send again to use it here.' : 'A question came while you typed. Nothing was sent. Send again to use this as its answer.')
-      return
+const GROUPS: [JobGroup, string][] = [['you', 'Needs you'], ['run', 'Working'], ['line', 'Queue'], ['off', 'Paused']]
+/** Every helper of the project, also when there are more than fifty: counts that filter, a search, and folded groups. */
+export function CaptainAll() {
+  const captain = useContext(CaptainContext), now = useNowSeconds()
+  const { busy, problem, run } = useRun(captain)
+  const [view, setView] = useState<JobGroup | 'all'>('all')
+  const [find, setFind] = useState('')
+  const [open, setOpen] = useState<string[]>([])
+  if (!captain) return null
+  const of = (id: JobGroup) => id === 'line' ? inLine(captain.jobs) : captain.jobs.filter(job => jobGroup(job) === id)
+  const q = find.trim().toLowerCase(), hit = (job: CaptainJob) => `${jobName(job)} ${jobLine(job)}`.toLowerCase().includes(q)
+  const running = captain.jobs.filter(job => job.state === 'working' || job.state === 'queued').length
+  const paused = captain.jobs.some(job => job.state === 'paused' && !onHold(job))
+  const project = captain.jobs[0]?.project
+  const shown = GROUPS.filter(([id]) => view === 'all' || view === id).map(([id, name]) => ({ id, name, rows: of(id).filter(hit) })).filter(group => group.rows.length)
+  return <div className="cap-log"><div className="cap-all">
+    <div className="cap-box cap-count" role="group" aria-label="Show">{GROUPS.map(([id, name]) => <button type="button" key={id} className={id} aria-pressed={view === id} onClick={() => setView(view === id ? 'all' : id)}><b>{of(id).length}</b>{name}</button>)}</div>
+    <div className="cap-tools"><label className="cap-find"><Search aria-hidden="true" /><input type="search" placeholder="Find a helper" aria-label="Find a helper" value={find} onChange={event => setFind(event.target.value)} /></label>
+      {running ? <button type="button" className="cap-bt pause" disabled={!!busy} onClick={() => void run('all', { action: 'pause-all', project })}><Pause className="fill" aria-hidden="true" />Pause all {running}</button>
+        : paused && <button type="button" className="cap-bt go2" disabled={!!busy} onClick={() => void run('all', { action: 'resume-all', project })}><Play className="fill" aria-hidden="true" />Continue all</button>}</div>
+    {problem && <p className="cap-problem" role="alert">{problem}</p>}
+    {shown.map(({ id, name, rows }) => { const most = view === id || open.includes(id) || q ? rows.length : id === 'line' ? 3 : 6
+      return <div key={id} className="cap-box"><h3>{name}<span>{rows.length}</span></h3>
+        {rows.slice(0, most).map(job => <ListRow key={job.id} job={job} now={now} busy={busy} run={run} />)}
+        {rows.length > most && <button type="button" className="cap-more" onClick={() => setOpen([...open, id])}>Show {rows.length - most} more</button>}</div> })}
+    {!shown.length && <div className="cap-box"><p className="cap-none">{q ? `No helper matches “${find}”.` : 'Nothing here now.'}</p></div>}
+  </div></div>
+}
+type Run = ReturnType<typeof useRun>['run']
+function ListRow({ job, now, busy, run }: { job: CaptainJob; now: number; busy: string; run: Run }) {
+  const captain = useContext(CaptainContext)
+  const runs = job.state === 'working' || job.state === 'github', off = job.state === 'paused' && !onHold(job)
+  return <div className={`cap-hr${runs || off ? ' ringed' : ''}`} style={part(job)}><Row job={job} now={now} />
+    {runs ? <button type="button" className="cap-bt sq pause" aria-label={`Pause ${jobName(job)}`} title="Pause" disabled={!!busy} onClick={() => void run(`${job.id}`, { action: 'pause', job: job.id })}><Pause key="pause" className="fill pop" aria-hidden="true" /></button>
+      : off ? <button type="button" className="cap-bt sq go2" aria-label={`Continue ${jobName(job)}`} title="Continue" disabled={!!busy} onClick={() => void run(`${job.id}`, { action: 'resume', job: job.id })}><Play key="play" className="fill pop" aria-hidden="true" /></button>
+        : job.state === 'queued' ? <button type="button" className="cap-bt sq rowtop" aria-label={`Start ${jobName(job)} next`} disabled={!!busy} onClick={() => void run(`${job.id}`, { action: 'first', job: job.id })}><ArrowUpToLine aria-hidden="true" /><span className="cap-lb">Start next</span></button>
+          : jobGroup(job) === 'you' ? <button type="button" className="cap-bt sq p" onClick={() => captain?.showJob(job.id)}><Eye aria-hidden="true" />Review</button> : null}
+  </div>
+}
+
+/** One helper: what it does now, what it changed, and every control for it in one place at the bottom. */
+export function CaptainPanel() {
+  const captain = useContext(CaptainContext)
+  const job = captain?.jobs.find(item => item.id === captain.job)
+  return captain && job ? <Panel key={job.id} captain={captain} job={job} /> : null
+}
+function Panel({ captain, job }: { captain: CaptainView; job: CaptainJob }) {
+  const { api, showJob } = captain
+  const now = useNowSeconds(), { busy, problem, run } = useRun(captain)
+  const [tab, setTab] = useState<'now' | 'diff' | 'log'>('now')
+  const [menu, setMenu] = useState(false)
+  const [sure, setSure] = useState(false)
+  const [note, setNote] = useState('')
+  const [detail, setDetail] = useState<CaptainDetail>()
+  const [first] = useState(job.state)
+  const box = useRef<HTMLElement>(null)
+  const live = job.state === 'working' || job.state === 'github', off = job.state === 'paused' || job.state === 'failed', you = job.state === 'you', done = job.state === 'done', hold = onHold(job)
+  const { names, at } = jobSteps(job), kind = job.question?.kind
+
+  useEffect(() => {
+    const controller = new AbortController()
+    let timer: number | undefined
+    const load = async () => {
+      try { setDetail(await api<CaptainDetail>(`captain?job=${job.id}`, undefined, controller.signal)) } catch { /* the page still shows the state; the next look tries again */ }
+      if (job.state === 'working' && !controller.signal.aborted) timer = window.setTimeout(load, tab === 'now' ? 15000 : 5000)
     }
-    if (typedAnswer && asked ? await answer(asked, text) : await run({ action: 'send', project, text, ...chosen && { flow: chosen } })) { setText(''); if (!typedAnswer) setFlow('') }
-  }
-  const row = (item: CaptainJob, state: CaptainState) => <button type="button" key={item.id} className="cap-job" onClick={() => setJobId(item.id)}>
-    <Ring job={item} /><span><b>{jobName(item)}</b><small className={item.state === 'you' ? 'you' : ''}>{jobLine(item, state.limit)}</small></span><small>{minutes(item.created, now)}</small></button>
+    void load()
+    return () => { controller.abort(); window.clearTimeout(timer) }
+  }, [api, job.id, job.state, job.step, tab])
+  useEffect(() => { box.current?.focus({ preventScroll: true }) }, [])
+  useEffect(() => {
+    const press = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || !box.current?.contains(document.activeElement)) return
+      event.preventDefault(); event.stopPropagation()
+      if (menu || sure) { setMenu(false); setSure(false) } else showJob(null)
+    }
+    const away = (event: PointerEvent) => { if (!(event.target as Element).closest('.cap-pm, [aria-haspopup=menu]')) setMenu(false) }
+    document.addEventListener('keydown', press, true); document.addEventListener('pointerdown', away)
+    return () => { document.removeEventListener('keydown', press, true); document.removeEventListener('pointerdown', away) }
+  }, [menu, sure, showJob])
 
-  return <dialog {...modal} className={`captain-page${list ? ' list-open' : ''}`} aria-labelledby="captain-title">
-    <aside className="cap-side" aria-label="Projects and jobs">
-      <div className="cap-count"><b className={waiting.length ? 'you' : ''}>{waiting.length} {waiting.length === 1 ? 'needs' : 'need'} you</b><span>{jobs.filter(item => item.state === 'working').length} running</span></div>
-      {projects.map(([id, item]) => <section key={id}><h3>{item.name}</h3>
-        <button type="button" className="cap-row" aria-current={id === project && !job} onClick={() => { pick(id); setJobId(null); setList(false) }}><MessageSquare size={18} aria-hidden="true" /><span>Captain</span></button>
-        {state && jobs.filter(other => other.project === id && other.state !== 'done').map(other => <button type="button" key={other.id} className="cap-row kid" aria-current={other.id === jobId}
-          onClick={() => { pick(id); setJobId(other.id); setList(false) }}><Ring job={other} /><span>{jobName(other)}</span><small>{minutes(other.created, now)}</small></button>)}
-      </section>)}
-      <button type="button" className="cap-row cap-back" onClick={onClose}><X size={18} aria-hidden="true" /><span>Back to your tabs</span></button>
-    </aside>
-    {list && <button type="button" className="cap-shade" aria-label="Close list" onClick={() => setList(false)} />}
-    <section className="cap-main">
-      <header>
-        <button type="button" className="icon-button cap-menu" aria-label="Projects and jobs" onClick={() => setList(true)}><Menu size={20} /></button>
-        <div><h2 id="captain-title">Captain</h2><p>{project ? state?.projects[project].name : 'No project is on'}</p></div>
-        {waiting.length > 0 && <button type="button" className="cap-hand" aria-label={`${waiting.length} need you. Show the next one`} onClick={() => {
-          const next = waiting[(waiting.findIndex(item => item.id === asked?.id) + 1) % waiting.length]
-          pick(next.project); setJobId(null); setFront(next.id)
-        }}><Hand size={18} aria-hidden="true" />{waiting.length}</button>}
-        <button type="button" className="icon-button" aria-label="Close Captain" onClick={onClose}><X size={20} /></button>
-      </header>
-      <div className="cap-log" ref={log}>
-        {!state && !error && <Loading label="Loading Captain…" />}
-        {state && !project && <p className="cap-note">Turn on a project in Settings, under Autonomy.</p>}
-        {state && project && !lines.length && <p className="cap-note">Tell Captain what you want done. It starts helpers without opening tabs, and asks you before a pull request.</p>}
-        {state && lines.map((line, index) => <div key={index} className="cap-turn"><p className={line.who === 'you' ? 'cap-me' : 'cap-it'}>{line.text}</p>
-          {line.jobs.length > 0 && <div className="cap-jobs">{line.jobs.flatMap(id => jobs.filter(item => item.id === id)).map(item => row(item, state))}</div>}</div>)}
-        {talking && <p className="cap-note" role="status">Captain is thinking…</p>}
-      </div>
-      <div className="cap-dock">
-        {(problem && !job || error) && <p className="cap-problem" role="alert">{job ? error : problem || error}</p>}
-        {asked?.question && state && <section className="cap-ask" aria-label="Needs you">
-          <div className="cap-ask-head"><Ring job={asked} /><span>{jobName(asked)}</span>{here.length > 1 && <button type="button" onClick={() => setFront(here[(here.indexOf(asked) + 1) % here.length].id)}>{here.indexOf(asked) + 1} of {here.length}</button>}</div>
-          <h3>{asked.question.text}</h3>
-          {(asked.question.kind === 'plan' || asked.question.kind === 'report') && <Report text={asked.report} />}
-          {asked.question.kind === 'ship' ? <><Proof job={asked} /><div className="cap-buttons">
-            <button type="button" className="primary" disabled={busy} onClick={() => void answer(asked, asked.question!.options[0].label)}>Open pull request</button>
-            <button type="button" onClick={() => setJobId(asked.id)}>Details</button>
-            <button type="button" className="plain" disabled={busy} onClick={() => void answer(asked, 'Not yet')}>Not yet</button></div></>
-            : asked.question.options.map((option, index) => <button type="button" key={option.label} className="cap-option" disabled={busy} onClick={() => void answer(asked, option.label)}>
-              <i>{'ABCD'[index]}</i><span>{option.label}{option.detail && <small>{option.detail}</small>}</span></button>)}
-        </section>}
-        <form className={`cap-composer${!typedAnswer && flows.length > 1 ? ' two' : ''}`} onSubmit={send}><input aria-label="Message" value={text} disabled={!project} onChange={event => { if (!text) setTarget(current); setText(event.target.value) }} placeholder={typedAnswer ? 'Or type your own answer' : 'Message Captain'} autoComplete="off" />
-          {!typedAnswer && flows.length > 1 && <SelectMenu label="Workflow" className="cap-flow" minWidth={300} value={chosen} onChange={setFlow} triggerLabel={flows.find(item => item.id === chosen)?.name ?? 'Captain picks the workflow'}
-          options={[{ value: '', label: 'Captain picks the workflow' }, ...flows.map(item => ({ value: item.id, label: item.name, detail: item.about }))]} />}
-          <button type="submit" aria-label="Send" disabled={!text.trim() || busy || talking && !typedAnswer}><ArrowUp size={20} /></button></form>
-      </div>
-    </section>
-    {job && state && <aside className="cap-panel" aria-label="Job">
-      <header><p>{state.flows.find(item => item.id === job.flow)?.name}{(state.projects[job.project]?.repos.length ?? 0) > 1 && ` · ${job.repo.split('/').pop()}`}</p><button type="button" className="icon-button" aria-label="Close job" onClick={() => setJobId(null)}><X size={20} /></button></header>
-      <div className="cap-panel-body"><h2>{jobName(job)}</h2><p>{jobLine(job, state.limit)}</p>
-        {job.result.startsWith('https://') && <a href={job.result} target="_blank" rel="noopener noreferrer">Open the pull request</a>}
-        <div className="cap-buttons">
-          {(job.state === 'working' || job.state === 'queued') && <button type="button" disabled={busy} onClick={() => void run({ action: 'pause', job: job.id })}>Pause</button>}
-          {(job.state === 'paused' || job.state === 'failed') && <button type="button" className="primary" disabled={busy} onClick={() => void run({ action: 'resume', job: job.id })}>Continue</button>}
-          {job.state === 'you' && <button type="button" className="primary" onClick={() => { pick(job.project); setFront(job.id); setJobId(null) }}>Answer</button>}
-          {(job.state === 'you' || job.state === 'paused' || job.state === 'failed') && job.folder && job.flow !== 'review' && <button type="button" disabled={busy} onClick={() => void openTab(job)}>Open as a tab</button>}
-        </div>
-        {problem && <p className="cap-problem" role="alert">{problem}</p>}
-        {job.report && <><h3>{job.flow === 'plan' || job.step === 'plan' ? 'Plan' : 'Report'}</h3><Report text={job.report} /></>}
-        {job.live.length > 0 && <><h3>{job.helper} now</h3><ol className="cap-live">{job.live.slice(-8).map((step, index) => <li key={`${step.at}-${index}`}>{step.text}</li>)}</ol></>}
-        <h3>What happened</h3>
-        {job.events.length ? <ol className="cap-events">{job.events.map((step, index) => <li key={index}><Check size={16} aria-hidden="true" /><span><b>{step.who}</b> {step.text}</span><time>{minutes(step.at, now)}</time></li>)}</ol> : <p>Nothing yet.</p>}
-        {job.files.length > 0 && <><h3>Changed files</h3><ul className="cap-files">{job.files.map(([name, plus, minus]) => <li key={name}><span title={name}>{name}</span><span className="plus">+{plus}</span><span className="minus">−{minus}</span></li>)}</ul></>}
-      </div></aside>}
-  </dialog>
+  const act = (action: string, said?: string) => { setMenu(false); return run(action, { action, job: job.id }, said) }
+  const reply = (text: string, said?: string) => { setMenu(false); return run(text, answerBody(job, text), said) }
+  const tell = async (event?: FormEvent) => {
+    event?.preventDefault()
+    if (note.trim() && await run('tell', { action: 'tell', job: job.id, text: note })) { setNote(''); setTab('now') }
+  }
+  const options = job.question?.options.filter(option => option.label !== 'Not yet') ?? []
+  const pop = first !== job.state ? ' pop' : ''
+  const ring = (icon: ReactNode) => <span className="cap-ringi">{icon}</span>
+  const big = (look: string, icon: ReactNode, text: string, press: () => void, disabled = false) => <button type="button" className={`cap-bt big ${look}`} disabled={!!busy || disabled} onClick={press}>{icon}<span className="cap-el">{text}</span></button>
+  const main = you ? options.length
+    ? big(`p${busy === options[0].label ? ' spin' : ''}`, <MainIcon job={job} label={options[0].label} busy={busy === options[0].label} />, busy === options[0].label && kind === 'merge' ? 'Merging' : kind === 'merge' ? `Merge pull request ${job.pr?.number}` : options[0].label,
+      () => void reply(options[0].label, kind === 'merge' ? `Merged pull request ${job.pr?.number}: ${jobName(job)}.` : undefined))
+    : big('p', <ArrowUp aria-hidden="true" />, 'Send answer', () => void tell(), !note.trim())
+    : hold ? big('', job.pr ? <GitMerge aria-hidden="true" /> : <GitPullRequest aria-hidden="true" />, job.pr ? 'Ready to merge' : 'Ready to open', () => void act('resume'))
+      : live ? big(`pause${pop}`, ring(<Pause className="fill" aria-hidden="true" />), 'Pause', () => void act('pause'))
+        : off ? big(`go2${pop}`, ring(<Play className="fill" aria-hidden="true" />), 'Continue', () => void act('resume'))
+          : job.state === 'queued' ? big('p', <ArrowUpToLine aria-hidden="true" />, 'Start next', () => void act('first'))
+            : big('p won pop', <Check aria-hidden="true" />, job.result.startsWith('https://') ? 'Pull request opened' : job.result === 'Merged' ? 'Merged' : 'Close', () => showJob(null))
+  const item = (Icon: typeof Clock, title: string, about: string, press: () => void, look = '') => <button type="button" role="menuitem" className={look} disabled={!!busy} onClick={press}><Icon aria-hidden="true" /><span>{title}<small>{about}</small></span></button>
+  const again = !['ship', 'merge'].includes(job.step) && (live || off)
+  const more = menu && <div className="cap-pm" role="menu">
+    {job.question?.options.some(option => option.label === 'Not yet') && item(Clock, 'Not yet', 'Keep it and decide later', () => void reply('Not yet', later(job)))}
+    {job.state === 'queued' && item(Pause, 'Hold it', 'It stays out of the queue', () => void act('pause'))}
+    {again && item(RotateCw, 'Start this step again', 'Drops what this step did', () => void act('redo'))}
+    {job.folder && job.flow !== 'review' && item(SquareArrowOutUpRight, 'Open as a tab', 'You take over from the helper', () => { setMenu(false); void run('tab', () => captain.openTab(job)) })}
+    {job.pr && item(ExternalLink, `See pull request ${job.pr.number}`, 'On GitHub', () => { setMenu(false); window.open(job.pr!.url, '_blank', 'noopener') })}
+    {item(Square, 'Stop for good', 'Asks first', () => { setMenu(false); setSure(true) }, 'bad')}</div>
+  const count = detail?.files.length ?? job.files.length
+  const hint = live ? 'Pause stops it at once and keeps its work.' : hold ? 'Only you can merge.' : off ? 'Continue repeats the step it was on.' : !you ? 'It starts when a helper is free.'
+    : kind === 'merge' ? 'Only you can merge.' : kind === 'ship' ? 'Only you can send it to GitHub.' : 'Or type your own answer above.'
+  const last = job.events[job.events.length - 1], doing = job.live[job.live.length - 1]?.text
+  const passed = job.pr && job.step === 'merge' ? `Tests${job.proof.checked ? ', the Checker' : ''} and GitHub all passed.` : job.proof.tests ? `Tests${job.proof.checked ? ' and the Checker' : ''} passed.` : ''
+  const line = live ? doing ?? jobLine(job) : hold || kind === 'merge' || kind === 'ship' ? `The fix is ready. ${passed}`.trim() : job.state === 'paused' ? 'Paused. Its work so far is saved.'
+    : job.state === 'failed' ? last?.text ?? 'It stopped by a problem.' : you ? job.question?.text : done ? job.result === 'Merged' ? 'Finished and merged.' : `Finished. ${job.result.startsWith('https://') ? 'Its pull request is open.' : job.result}` : 'Waits for a free helper.'
+  const told = last?.text.startsWith('“') && !you && !done
+  const events = <ul>{job.events.length ? job.events.slice(tab === 'log' ? 0 : -5).map((step, index) => <li key={index}><span>{step.who}{step.text.startsWith('“') ? ': ' : ' '}{step.text}</span><time>{age(step.at, now)}</time></li>) : <li><span>Nothing yet.</span></li>}
+    {told && <li><span>{live ? 'It reads this at its next step' : 'It reads this when it goes on'}</span></li>}</ul>
+  return <aside ref={box} tabIndex={-1} className="cap-panel" aria-label="Helper">
+    <header><div><h2>{jobName(job)}</h2><p className={off || you ? 'y' : ''}>{jobLine(job)}{live && ` · ${jobAge(job, now)}`}</p></div><button type="button" className="icon-button" aria-label="Close helper" onClick={() => showJob(null)}><X size={20} /></button></header>
+    <ol className="cap-trk" aria-label="Steps" style={{ gridTemplateColumns: `repeat(${names.length}, 1fr)` }}>{names.map((name, index) => <li key={name} className={index < at ? 'd' : index === at ? `n ${off ? 'off' : you ? 'you' : ''}` : ''} aria-current={index === at ? 'step' : undefined}><i />{name}</li>)}</ol>
+    <div className="cap-pbody"><div className="cap-seg" role="group" aria-label="Show">{([['now', live ? 'Now' : 'Summary'], ['diff', count ? `Changes ${count}` : 'Changes'], ['log', 'Log']] as const).map(([id, name]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => setTab(id)}>{name}</button>)}</div>
+      {tab === 'now' ? <><p key={line} className={`cap-nowl${live ? ' in' : ''}`} aria-live="polite">{line}</p>
+        {you && options.length > 1 && <div className="cap-box cap-options">{options.map(option => <button type="button" key={option.label} className="cap-jb" disabled={!!busy} onClick={() => void reply(option.label)}><span><span>{option.label}</span>{option.detail && <small>{option.detail}</small>}</span></button>)}</div>}
+        {job.report && <Report text={job.report} />}<h3>What happened</h3>{events}</>
+        : tab === 'log' ? <>{events}{!!detail?.log.length && <><h3>Every action</h3><ul>{[...detail.log].reverse().map((step, index) => <li key={`${step.at}-${index}`}><span>{step.text}</span><time>{age(step.at, now)}</time></li>)}</ul></>}</>
+          : detail?.files.length ? detail.files.map(file => <div key={file.name} className="cap-df"><p><span className="cap-el" title={file.name}>{file.name}</span><span>{file.plus > 0 && `+${file.plus}`}{file.minus > 0 && ` −${file.minus}`}</span></p>
+            <pre tabIndex={0} aria-label={`Changes in ${file.name}`}><code>{file.lines.map(([kind, text], index) => kind === '@' ? (index > 0 || text) && <span key={index} className="l g">{text || '⋯'}</span> : <span key={index} className={`l${kind === '+' ? ' a' : kind === '-' ? ' r' : ''}`}>{kind === '-' ? '−' : kind}{text || ' '}</span>)}{file.more > 0 && <span className="l g">{file.more} more lines</span>}</code></pre></div>)
+            : <p className="cap-none">{detail ? 'No changed files yet.' : 'Reading the changes…'}</p>}</div>
+    {/* A phone's page moves when the input loses focus, and the tap would miss its button. So a press here keeps the focus. */}
+    <div className="cap-pd" style={part(job)} onMouseDown={event => { if (!(event.target as Element).closest('input')) event.preventDefault() }}>{more}{problem && <p className="cap-problem" role="alert">{problem}</p>}
+      {sure ? <div className="cap-sure"><p>Stop this helper for good?</p><small>{count ? 'Its changed files are deleted.' : 'It has no changed files.'}{job.pr ? ` Pull request ${job.pr.number} stays on GitHub.` : ''} You can’t undo this.</small><div className="cap-ctl">
+        <button type="button" className="cap-bt kill" disabled={!!busy} onClick={() => void act('drop', `Stopped for good: ${jobName(job)}.`).then(ok => { if (ok) showJob(null) })}>Stop for good</button><button type="button" className="cap-bt" autoFocus onClick={() => setSure(false)}>Keep it</button></div></div>
+        : <>{!done && <form className="cap-tell" onSubmit={event => void tell(event)}><input autoComplete="off" aria-label="Tell this helper something" placeholder={you && !['merge', 'ship'].includes(kind ?? '') ? 'Type your answer' : 'Tell this helper something'} value={note} onChange={event => setNote(event.target.value)} />{note && <button aria-label="Send" disabled={!!busy}><ArrowUp size={18} /></button>}</form>}
+          <div className="cap-ctl">{main}{!done && <button type="button" className="cap-bt rnd" aria-label="More for this helper" aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><Ellipsis aria-hidden="true" /></button>}</div>
+          {!done && <p className="cap-hint">{hint}</p>}</>}</div>
+  </aside>
 }
 
 /** Text that a helper wrote from code it read: no images, so opening it calls no address. */
 function Report({ text }: { text: string }) {
   return <div className="cap-report"><ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={['img']} components={{ a: ({ href, children }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> }}>{text}</ReactMarkdown></div>
-}
-
-function Proof({ job }: { job: CaptainJob }) {
-  const plus = job.files.reduce((sum, file) => sum + file[1], 0), minus = job.files.reduce((sum, file) => sum + file[2], 0)
-  return <p className="cap-proof">{job.proof.tests && <span><Check size={16} aria-hidden="true" />Tests passed</span>}
-    {job.proof.checked ? <span><Check size={16} aria-hidden="true" />Checked</span> : <span>Text only, not checked</span>}
-    <span><span className="plus">+{plus}</span> <span className="minus">−{minus}</span></span></p>
 }

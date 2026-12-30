@@ -302,6 +302,9 @@ def start(entry, body, folder, messages, context, run):
     # A fresh window buffers startup input. The source pane never receives a key.
     run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
     run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'], check=True, capture_output=True, timeout=5)
+    if entry.get('captain'):
+        import captain_tab
+        captain_tab.follow(entry, pane, run)
     return pane
 
 

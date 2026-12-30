@@ -1,6 +1,7 @@
 import { moveIntoTask, taskOf } from './taskTree'
-import { asShown } from './sleep'
-import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { asShown, wakeTab } from './sleep'
+import { postMessage } from './delivery'
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, useEffectEvent } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { Check, Plus, Terminal } from 'lucide-react'
@@ -29,7 +30,7 @@ import { CLASSIC, DEFAULT_LOOK, HEADER_CLEARANCE, PHOTO_URL, type Look, type Pan
 import { StatusColumn, WaitingPanel } from './LayoutPanels'
 import './layouts.css'
 import './glass.css'
-import { PlanUsage, Sidebar, groupSessions, isArchived, isDone, needsYou, paneTitle, runningPanes, shownIndex, sortByPrefs, toggleArchive } from './Sidebar'
+import { PlanUsage, Sidebar, chatTitle, groupSessions, isArchived, isDone, needsYou, paneTitle, runningPanes, shownIndex, sortByPrefs, toggleArchive } from './Sidebar'
 import type { Session } from './Sidebar'
 import { hasTabRows, quietTabVisibility } from './sidebarModel'
 import { withColor, withGroup } from './Organize'
@@ -96,9 +97,9 @@ import { useKeyboardState } from './keyboardState'
 import { requestUndo, useUndoNext } from './undoState'
 import { ASSISTANT } from './assistant'
 import { Loading } from './Skeleton'
-import { CaptainSender, useCaptain, type CaptainJob } from './captainState'
+import { CaptainContext, CaptainSender, useCaptain, type CaptainJob, type CaptainView } from './captainState'
 import { TAB_START_TIMEOUT } from './backlogSend'
-import { BacklogAddSheet, BacklogSheet, CaptainPage, CleanUp, Explorer, ExplorerPhone, Factory, FridayPage, LessonsReview, Live, prefetchPanels, SavedLayoutsSheet, Settings, Share, WorkSheet } from './lazyPanels'
+import { BacklogAddSheet, BacklogSheet, CleanUp, Explorer, ExplorerPhone, Factory, FridayPage, LessonsReview, Live, prefetchPanels, SavedLayoutsSheet, Settings, Share, WorkSheet } from './lazyPanels'
 import { BrowserFloat, focusBrowserWindow, forwardBrowserWatch, useBrowserWindow, type BrowserWatch } from './BrowserWindow'
 import { BrowserSheet, WATCH_EVENT, browserAsks, setPaneLabels, useAgentBrowser, watchTab } from './AgentBrowser'
 import { AgentBubble } from './AgentBubble'
@@ -289,16 +290,7 @@ function App() {
   const [project, setProject] = useState<{ session: string; pin?: string; group?: string } | null>(null)
   const [planSheet, setPlanSheet] = useState(false)
   const [liveMode, setLive] = useState(false)
-  const [captainPage, setCaptainPage] = useState(false)
-  const captain = useCaptain(api, captainPage)
   const marksRef = useRef<ProjectMarks>({})
-  /** The Captain project for a project: its own when it has one, else the one of the project that it is part of. */
-  const captainProject = useRef((id: string) => id)
-  const captainOn = !!captain.state?.on, captainAct = captain.act
-  const toCaptain = useMemo(() => captainOn ? async (from: Pane, text: string) => {
-    await captainAct({ action: 'send', project: captainProject.current(marksRef.current[from.tmux_session]?.project ?? '') || null, folder: from.dir, text })
-    setNotice('Sent to Captain. It works in the background.')
-  } : null, [captainOn, captainAct])
   const [fridayPage, setFridayPage] = useState(false)  // More › Friday: the thinking chat in full (B347)
   const [liveReveal, setLiveReveal] = useState(0)  // a new ask while Friday runs as a bubble opens its window again
   const [liveFrom, setLiveFrom] = useState<DOMRect | null>(null)  // the button that opened Friday: the window grows out of it
@@ -742,9 +734,40 @@ function App() {
   // Ages belong to their views. Only snoozed asks can change shell decisions on a clock.
   const trackSnoozes = prefs.attention && panes.some(item => !!item.ask?.snoozed_until)
   const now = useNow(trackSnoozes)
+  // Captain: one marked chat tab for each project (captain_tab.py), with the page of its helpers over the chat.
+  const [captainAt, setCaptainAt] = useState<{ project: string; all: boolean; job: number | null }>({ project: '', all: false, job: null })
+  const captain = useCaptain(api, !!pane?.captain && documentVisible)
+  const [captainGo, setCaptainGo] = useState(false)
+  const captainOpening = useRef('')
+  const captainProject = useRef((id: string) => id)
+  /** Opens the project's Captain, or only sends it a text. Tether starts the tab when the project has none. */
+  const askCaptain = async (project: string, text?: string) => {
+    if (captainOpening.current) throw new Error('Captain is starting. Try again in a moment.')
+    captainOpening.current = project
+    try {
+      const open = panes.find(item => item.captain === project && item.agent !== 'shell')
+      const near = panes.find(item => marksRef.current[item.tmux_session]?.project === project) ?? pane
+      const made = open ? { pane: open.id, thread: open.thread, new: false }
+        : await api<{ pane: string; thread: string | null; new: boolean }>('captain-tab', { project, ...(text ? { text } : {}), ...(near ? { near: near.id } : {}) }, undefined, undefined, TAB_START_TIMEOUT)
+      if (text && !made.new) {
+        if (open?.sleeping && (await wakeTab(api, open)).state !== 'awake') throw new Error('Captain is still waking up. Send it again in a moment.')
+        await postMessage(api, { session: made.pane, thread: made.thread, message: text })
+      }
+      return made
+    } finally { captainOpening.current = '' }
+  }
+  const captainOn = !!captain.state?.on
+  const sendCaptain = useRef<(from: Pane, text: string) => Promise<void>>(async () => {})
+  useEffect(() => { sendCaptain.current = async (from, text) => {
+    const project = captainProject.current(marksRef.current[from.tmux_session]?.project ?? '')
+    if (!captain.state?.projects[project]?.on) throw new Error('Captain is off for this project. Switch it on in Settings › Captain.')
+    await askCaptain(project, `${text}\n\n(Sent from the tab “${chatTitle(from)}”, which works in ${from.dir}.)`)
+    setNotice('Sent to Captain. It works in the background.')
+  } })
+  const toCaptain = useMemo(() => captainOn ? (from: Pane, text: string) => sendCaptain.current(from, text) : null, [captainOn])
   // The project switcher: every list below shows the chosen project only. Writes and lookups keep the full lists.
   const work = useWork(api)
-  // The jobs that the Captain page shows: its projects that are on.
+  // The jobs of the projects whose Captain is on.
   const captainRows = useMemo(() => captain.state?.on ? captain.state.jobs.filter(job => captain.state?.projects[job.project]?.on) : [], [captain.state])
   const projectAsks = useMemo(() => ({
     panes: [...asks.map(ask => ask.pane), ...workDecisions(work.data).map(item => item.ask?.pane)].filter(id => id != null),
@@ -758,6 +781,12 @@ function App() {
     return has(id) ? id : has(root) ? root : projectScope.all.find(row => row.id === id)?.parts.find(part => has(part.id))?.id ?? root
   }
   useEffect(() => { captainProject.current = captainOf })
+  /** The project whose Captain the sidebar shows: of the chosen project, else of the open tab, else the first that is on. */
+  const captainHere = (() => {
+    const on = (id?: string) => id && captain.state?.projects[id]?.on ? id : undefined
+    if (projectScope.id) return on(captainOf(projectScope.id))
+    return pane?.captain ?? on(captainOf(marks[pane?.tmux_session ?? '']?.project ?? '')) ?? Object.keys(captain.state?.projects ?? {}).find(on)
+  })()
   const scopedPanes = useMemo(() => scopeId ? panes.filter(item => scopeId.has(item.tmux_session)) : panes, [scopeId, panes])
   const scopedAsks = useMemo(() => scopeId ? asks.filter(ask => scopedPanes.some(item => item.id === ask.pane)) : asks, [scopeId, asks, scopedPanes])
   const inbox = useMemo(() => desktop ? inboxItems(scopedPanes, prefs.seen, readingId, scopedAsks) : [], [desktop, scopedPanes, prefs.seen, readingId, scopedAsks])
@@ -1026,7 +1055,7 @@ function App() {
     else if (go === 'work') { setDrawer(false); setScreen('home') }
     else if (go === 'board') { setDrawer(false); setWorkSheet('board') }
     else if (go === 'factory') { setDrawer(false); setFactory(true) }
-    else if (go === 'captain') { setDrawer(false); setCaptainPage(true) }
+    else if (go === 'captain') setCaptainGo(true)
     else if (go === 'cleanup') { setDrawer(false); setCleanup(true) }
     else if (go === 'backlog') { setDrawer(false); setBacklog({ mode: 'page' }) }
     else if (go === 'reminders') { setDrawer(false); if (reminder) focusReminder(reminder); setRemindersOpen(true) }
@@ -1333,6 +1362,26 @@ function App() {
     setScreen(screenDestination('chats', id))
     void refresh()
   }
+  const showCaptain = async (project: string | undefined, { all = false, job = null }: { all?: boolean; job?: number | null } = {}) => {
+    setDrawer(false)
+    if (!project) { setSettings('captain'); return }
+    try {
+      const { pane: id } = await askCaptain(project)
+      setCaptainAt({ project, all, job })
+      const open = panes.find(item => item.id === id)
+      if (open) openPane(open, 'chats')
+      else openById(id)
+    } catch (failure) { setNotice(errorText(failure)) }
+  }
+  // A notification opens the Captain whose helper asks, once the page knows the helpers.
+  const captainState = captain.state
+  const openAsked = useEffectEvent(() => void showCaptain(captainState?.jobs.find(job => job.state === 'you')?.project ?? captainHere))
+  useEffect(() => {
+    if (!captainGo || !captainState) return
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- Consume the external navigation request once.
+    setCaptainGo(false)
+    openAsked()
+  }, [captainGo, captainState])
   // A new tmux pane. On the desktop workspace it opens in a new slot beside the focused one, on the same side as the tmux split.
   // The list is fetched first so the slot keeps it.
   const openNewPane = async (id: string, direction: 'right' | 'down' = 'right') => {
@@ -1404,15 +1453,32 @@ function App() {
     const from = home?.panes[0]
     if (!from) throw new Error('Open a tab of this project first. Nothing changed.')
     const made = await api<{ pane: string; warning?: string }>('delegate', { session: from.id, thread: from.thread, agent: 'claude', context: false, review: false, captain_job: job.id }, undefined, undefined, TAB_START_TIMEOUT)
-    setCaptainPage(false)
     if (made.warning) setNotice(made.warning)
     await openNewPane(made.pane)
   }
-  const captainJobs = captainRows.filter(job => !projectScope.id || projectScope.root(job.project) === projectScope.id)
+  const captainJobs = captainRows.filter(job => job.project === captainHere)
+  // The Captain row stands for its tab. The tab itself shows in the list only when it waits on an answer there.
+  const sidebarSessions = !captainOn ? scopedSessions : scopedSessions.map(item => {
+    const rest = item.panes.filter(entry => !entry.captain || entry.captain !== captainHere || !!entry.needs || !!entry.ask)
+    return rest.length && rest.length < item.panes.length ? { ...item, panes: rest } : item
+  })
+  const countJobs = (...states: CaptainJob['state'][]) => captainJobs.filter(job => states.includes(job.state)).length
+  const captainShown = workspaceRoute && !home && pane?.captain && pane.captain === captainHere ? captainAt.all && captainAt.project === captainHere ? 'all' as const : 'chat' as const : undefined
+  const captainLinks = captainOn ? { waiting: countJobs('you', 'failed'), running: countJobs('working', 'github'), queued: countJobs('queued'), shown: captainShown,
+    onOpen: () => void showCaptain(captainHere), onAll: () => void showCaptain(captainHere, { all: true }) } : undefined
+  /** What the parts of a Captain tab need. Null in every other tab. */
+  const captainView = (target: Pane): CaptainView | null => {
+    const id = target.captain
+    if (!id || !captainOn || !captain.state?.projects[id]) return null
+    const at = captainAt.project === id ? captainAt : { project: id, all: false, job: null }
+    return { name: captain.state.projects[id].name, jobs: captainRows.filter(job => job.project === id), panes, api, act: captain.act,
+      all: at.all, showAll: all => setCaptainAt({ project: id, all, job: null }), job: at.job, showJob: job => setCaptainAt({ ...at, job }),
+      openTab: openCaptainJob, openPane: item => openPane(item), notice: setNotice }
+  }
   const projectSwitch = hasProjectSwitch(projectScope) ? <ProjectSwitch scope={projectScope} api={api} prefs={prefs} update={update} captain={captain} jobs={captainRows}
-    onOpenPane={target => { setDrawer(false); openPane(target) }} onOpenCaptain={() => { setDrawer(false); setCaptainPage(true) }} onCaptainSettings={() => { setDrawer(false); setSettings('captain') }}
+    onOpenPane={target => { setDrawer(false); openPane(target) }} onOpenCaptain={job => { setDrawer(false); void showCaptain(job.project, { job: job.id }) }} onCaptainSettings={() => { setDrawer(false); setSettings('captain') }}
     onInstructions={session => { setDrawer(false); setProject({ session }) }} onNew={() => { setDrawer(false); setNewSession({}) }} onRenamed={() => void refresh()} /> : undefined
-  const sidebarProps = { captain: captain.state?.on ? { waiting: captainJobs.filter(job => job.state === 'you').length, running: captainJobs.filter(job => job.state === 'working').length, onOpen: () => { setDrawer(false); setCaptainPage(true) } } : undefined, waitsOn, quietTabs, onToggleQuietTabs, brokenOutcomes: data?.broken_outcomes, collisions: data?.collisions, onStackActions: (item: Session, stack: string, at?: Anchor) => { setDrawer(false); setStackMenu({ session: item.id, stack, at: view ? at : undefined }) }, onTaskMove: (source: Pane, target: Pane) => { void moveIntoTask(api, source, target).then(() => refresh(), error => setNotice(errorText(error))) }, now: trackSnoozes ? now : undefined, onDeck: () => setDeck(true), review, archivedTabs: scopeId ? archivedTabs.filter(item => scopeId.has(item.tmux_session)) : archivedTabs, stacks: data?.groups, onRestoreTab: restoreTab, api, projectSwitch, sessions: scopedSessions, marks, onMarks: loadMarks, selected: openId, slots: multi && !home ? view?.slots : undefined, drag: !!view && !home, onDropPane: view && !home ? dropPane : undefined, onDropSession: view && !home ? dropSession : undefined, onDropChat: view && !home ? dropChat : undefined, prefs, update, loading, loaded: !!data, error, onRetry: () => refresh(), onReload: reload, onOpen: openPane, onNew: (at?: Anchor) => { setDrawer(false); setNewSession({ at: view ? at : undefined }) }, onActions: (item: Session, remove?: boolean, at?: Anchor) => { if (remove) setDrawer(false); setMenuAt(view ? at : undefined); setActionsDelete(!!remove); setActions(item.id) }, onPaneActions: (item: Pane, at?: Anchor) => { setDrawer(false); setMenuAt(view ? at : undefined); setPaneClose(false); setPaneActions(item.id) }, tabPick: tabPickControls, onPastChat: pickPastChat, onSettings: () => { setDrawer(false); setSettings(true) }, onUndoHistory: () => { setDrawer(false); setUndoHistory(true) }, onBacklog: () => { setDrawer(false); setBacklog({ mode: 'sheet' }) }, reminders: { due: dueReminders.length, onOpen: () => { setDrawer(false); setRemindersOpen(true) } }, reminder: reminderEntry, work: workLinks, onCommandMenu: view && !home ? () => setMenu('commands') : undefined, onFactory: () => { setDrawer(false); setFactory(true) }, onMessageAll: canMessage ? () => { setDrawer(false); setAgentsPage('message') } : undefined, onOpenShell: view ? openShell : undefined, onShellsEnded: shellsEnded, onAddPane: addSessionTab }
+  const sidebarProps = { captain: captainLinks, waitsOn, quietTabs, onToggleQuietTabs, brokenOutcomes: data?.broken_outcomes, collisions: data?.collisions, onStackActions: (item: Session, stack: string, at?: Anchor) => { setDrawer(false); setStackMenu({ session: item.id, stack, at: view ? at : undefined }) }, onTaskMove: (source: Pane, target: Pane) => { void moveIntoTask(api, source, target).then(() => refresh(), error => setNotice(errorText(error))) }, now: trackSnoozes ? now : undefined, onDeck: () => setDeck(true), review, archivedTabs: scopeId ? archivedTabs.filter(item => scopeId.has(item.tmux_session)) : archivedTabs, stacks: data?.groups, onRestoreTab: restoreTab, api, projectSwitch, sessions: sidebarSessions, marks, onMarks: loadMarks, selected: openId, slots: multi && !home ? view?.slots : undefined, drag: !!view && !home, onDropPane: view && !home ? dropPane : undefined, onDropSession: view && !home ? dropSession : undefined, onDropChat: view && !home ? dropChat : undefined, prefs, update, loading, loaded: !!data, error, onRetry: () => refresh(), onReload: reload, onOpen: openPane, onNew: (at?: Anchor) => { setDrawer(false); setNewSession({ at: view ? at : undefined }) }, onActions: (item: Session, remove?: boolean, at?: Anchor) => { if (remove) setDrawer(false); setMenuAt(view ? at : undefined); setActionsDelete(!!remove); setActions(item.id) }, onPaneActions: (item: Pane, at?: Anchor) => { setDrawer(false); setMenuAt(view ? at : undefined); setPaneClose(false); setPaneActions(item.id) }, tabPick: tabPickControls, onPastChat: pickPastChat, onSettings: () => { setDrawer(false); setSettings(true) }, onUndoHistory: () => { setDrawer(false); setUndoHistory(true) }, onBacklog: () => { setDrawer(false); setBacklog({ mode: 'sheet' }) }, reminders: { due: dueReminders.length, onOpen: () => { setDrawer(false); setRemindersOpen(true) } }, reminder: reminderEntry, work: workLinks, onCommandMenu: view && !home ? () => setMenu('commands') : undefined, onFactory: () => { setDrawer(false); setFactory(true) }, onMessageAll: canMessage ? () => { setDrawer(false); setAgentsPage('message') } : undefined, onOpenShell: view ? openShell : undefined, onShellsEnded: shellsEnded, onAddPane: addSessionTab }
   // The command menu runs the same actions as the keys. A command shows only when it would do something now.
   const desktopKeys = wide && !files && !share
   const slotCommands: Command[] = view ? [
@@ -1608,11 +1674,11 @@ function App() {
     const ask = prefs.attention ? visibleAsk(target, now) ?? (target.ask?.later ? target.ask : null) : null
     const groupHooks = groupHooksFor(owner)
     const onDropGroup = owner ? (id: string, group: string) => moveTabToStack(owner.id, id, group) : undefined
-    return <Chat tagColors={prefs.colors} inWorkspace={desked} compactChrome={compactChrome} tablet={tablet} showTabs={showChatTabs} workspaceTools={sharedTabs && !sidePanel} sidePanel={sidePanel} statusChips={chips && <>{agentControl(true)}{pinsControl(true)}</>}
+    return <CaptainContext.Provider key={target.id} value={captainView(target)}><Chat tagColors={prefs.colors} inWorkspace={desked} compactChrome={compactChrome} tablet={tablet} showTabs={showChatTabs} workspaceTools={sharedTabs && !sidePanel} sidePanel={sidePanel} statusChips={chips && <>{agentControl(true)}{pinsControl(true)}</>}
       slotPanels={wide && view && !sidePanel ? { desk, setPanels } : undefined}
       onBacklogAdd={(text, from) => setBacklogAdd({ text, pane: from })} headerExtra={wide ? undefined : <OldestButton compact sort={waitSort} onDeck={() => setDeck(true)} items={waiting} sessions={sessions} selected={openId} onOpen={openPane} />}
       drafts={prefs.drafts} editDraft={setDraft} recoverDraft={recoverDraft}
-      groupHooks={groupHooks} onDropGroup={onDropGroup} askBar={ask && target.writable ? <AskChips api={api} pane={target} ask={ask} onDone={setNotice} onUpdate={() => void refresh()} /> : undefined} allPanes={panes} sidePin={sidePin} liveReplyPreview={prefs.liveReplyPreview} headerSwipe={prefs.headerSwipe} key={target.id} pane={target} session={owner} api={api} onMenu={showSessions} onUpdate={refresh} onOpenPane={slot ? (next: Pane) => openInSlot(next, slot.index) : openPane} onSessionActions={at => { if (owner) { setMenuAt(view ? at : undefined); setActionsDelete(false); setActions(owner.id) } }} onPaneActions={showPaneActions} tabPick={tabPickControls} onNewTab={wide ? undefined : (from, at) => setTabTask({ pane: from, at })} onSplit={direction => void split(direction, target)} onFork={() => void fork(target)} onContinued={id => void openNewPane(id).catch(error => setNotice(errorText(error)))} onReorder={ids => { if (owner) reorderTabs(owner, ids) }} micOk={!prefs.voiceOff} chime={prefs.voiceSound} readAloud={prefs.readAloud} handsFree={prefs.handsFree} slot={slot} running={running} />
+      groupHooks={groupHooks} onDropGroup={onDropGroup} askBar={ask && target.writable ? <AskChips api={api} pane={target} ask={ask} onDone={setNotice} onUpdate={() => void refresh()} /> : undefined} allPanes={panes} sidePin={sidePin} liveReplyPreview={prefs.liveReplyPreview} headerSwipe={prefs.headerSwipe} key={target.id} pane={target} session={owner} api={api} onMenu={showSessions} onUpdate={refresh} onOpenPane={slot ? (next: Pane) => openInSlot(next, slot.index) : openPane} onSessionActions={at => { if (owner) { setMenuAt(view ? at : undefined); setActionsDelete(false); setActions(owner.id) } }} onPaneActions={showPaneActions} tabPick={tabPickControls} onNewTab={wide ? undefined : (from, at) => setTabTask({ pane: from, at })} onSplit={direction => void split(direction, target)} onFork={() => void fork(target)} onContinued={id => void openNewPane(id).catch(error => setNotice(errorText(error)))} onReorder={ids => { if (owner) reorderTabs(owner, ids) }} micOk={!prefs.voiceOff} chime={prefs.voiceSound} readAloud={prefs.readAloud} handsFree={prefs.handsFree} slot={slot} running={running} /></CaptainContext.Provider>
   }
   // Panel sizes and closed panels (PanelHandles.tsx), per layout on this device. Only the wide workspace uses them.
   const panelsOn = wide && !!view && !home && !files && !share
@@ -1794,7 +1860,6 @@ function App() {
     {cleanup && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening clean-up…" />}><CleanUp api={api} onClose={() => setCleanup(false)} /></Suspense>}
     {deck && <ActionDeck api={api} items={deckCards} sessions={sessions} review={review} onOpen={openPane} onClose={() => setDeck(false)} onUpdate={() => void refresh()} />}
     {liveMode && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening ${ASSISTANT}…`} />}><Live api={api} panes={panes} sessions={sessions} visibleSidebarTab={visibleSidebarTab} home={groups} chatsLoading={loading} attention={{ asks: waiting, count: waitingCount }} selected={pane} acts={prefs.fridayActs} onShowPane={onShowPane} onShowSession={onShowSession} commands={view ? commands.filter(item => !item.label.includes('Live mode')) : []} onClose={() => setLive(false)} onBacklog={() => setBacklog({ mode: 'sheet' })} onPage={() => setFridayPage(true)} reveal={liveReveal} from={liveFrom} /></Suspense>}
-    {captainPage && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening Captain…" />}><CaptainPage captain={captain} project={projectScope.id || (owner && marks[owner.id]?.project) ? captainOf(projectScope.id ?? marks[owner!.id].project) : undefined} onOpenTab={openCaptainJob} onClose={() => setCaptainPage(false)} /></Suspense>}
     {fridayPage && <Suspense fallback={<Loading as="div" className="lazy-float" label={`Opening the ${ASSISTANT} page…`} />}><FridayPage api={api} calling={liveMode} onCall={() => { setFridayPage(false); openLive() }} onClose={() => setFridayPage(false)} /></Suspense>}
     {view && <Inbox api={api} items={inbox} sessions={scopedSessions} selected={openId} open={desk.inbox} decisions={decisionsGroup(true)} decisionCount={decisionCount} onToggle={() => { if (!home) setDesk({ inbox: !desk.inbox }) }} onOpen={openPane} onUpdate={() => void refresh()} />}
     {panelsOn && <PanelHandles grid={fitLayout.grid} closed={panelsClosed}

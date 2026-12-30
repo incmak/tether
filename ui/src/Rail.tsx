@@ -24,6 +24,7 @@ import type { WorkLinks } from './WorkTrigger'
 import { hasPanel, panelCols } from './workspace'
 import { useTetherZone } from './zone'
 import { shownWorking } from './paneState'
+import type { CaptainLinks } from './captainState'
 
 export type Screen = 'home' | 'chats' | 'files' | 'terminals' | 'share'
 
@@ -75,7 +76,7 @@ interface RailProps {
   onBacklog: () => void
   reminders: { due: number; onOpen: () => void }
   work?: WorkLinks
-  captain?: { waiting: number; running: number; onOpen: () => void }
+  captain?: CaptainLinks
   onFactory?: () => void
   factoryCount?: number
   usageOpen: boolean
@@ -323,7 +324,7 @@ export function Rail({ api, screen, desk, workspace, waiting, inboxCount, oldest
           title="Work board" onClick={work.onOpen}>
           <Figure count={work.asking}><SquareKanban /></Figure><span className="desktop-rail-label">Board</span>
         </button>}
-        {captain && <button type="button" className="app-rail-button" aria-label={captain.waiting ? `Captain, ${captain.waiting} need you` : 'Captain'} title="Captain" aria-haspopup="dialog" onClick={captain.onOpen}>
+        {captain && <button type="button" className="app-rail-button" aria-label={captain.waiting ? `Captain, ${captain.waiting} need you` : 'Captain'} title="Captain" aria-current={captain.shown ? 'page' : undefined} onClick={captain.onOpen}>
           <Figure count={captain.waiting}><Compass /></Figure><span className="desktop-rail-label">Captain</span>
         </button>}
         {onFactory && <button type="button" className="app-rail-button" aria-label={factoryCount ? `Factory view, ${factoryCount} need you` : 'Factory view'}

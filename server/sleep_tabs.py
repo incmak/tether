@@ -18,6 +18,7 @@ import ask_bridge
 import attention
 import audit
 import auto_resume
+import captain_rules
 import continuations
 import delegate
 import helper_close
@@ -400,7 +401,7 @@ def _role_blockers(entry, run):
         yield 'friday_ask'
     elif row.role.startswith('coordinator'):
         yield 'coordinator'
-    elif row.raw or row.role:
+    elif row.raw or row.role and not captain_rules.project_of(row.role):  # a Captain tab may sleep
         yield 'helper'
     if any(other.record and pane in (other.record.get('owner_pane'), helper_tabs.placement_owner(other.record)[0])
            for key, other in options.items() if key != pane):

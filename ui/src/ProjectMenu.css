@@ -1,0 +1,68 @@
+/* The project list, and beside it the project under the pointer. On a phone it is a sheet with two steps. */
+.sheet.project-menu { max-height: 86dvh; padding: 0 0 env(safe-area-inset-bottom); overflow: hidden; }
+.sheet.project-menu[open] { display: flex; flex-direction: column; }
+.sheet.project-menu.wide { width: 624px; max-height: min(640px, calc(100dvh - 16px)); padding: 0; }
+.sheet.project-menu.wide[open] { display: grid; grid-template-columns: 304px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.pm-side { display: flex; flex-direction: column; min-height: 0; }
+.pm-detail { min-height: 0; overflow-y: auto; border-inline-start: 1px solid var(--line); scrollbar-width: thin; }
+.pm-search { display: flex; flex: none; align-items: center; gap: 9px; padding: 0 14px; border-bottom: 1px solid var(--line); color: var(--muted); }
+.pm-search input { flex: 1; min-width: 0; min-height: 44px; padding: 0; border: 0; outline: 0; background: none; color: var(--text); font: inherit; font-size: 14px; }
+.pm-search input::-webkit-search-cancel-button { display: none; }
+.pm-list { flex: 1; min-height: 0; padding: 6px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.pm-title { margin: 0; padding: 10px 10px 4px; color: var(--muted); font-size: 12px; }
+.pm-row { position: relative; display: flex; align-items: center; border-radius: 9px; }
+.pm-row.on { background: var(--hover); }
+.pm-go { display: flex; flex: 1; align-items: center; gap: 11px; min-width: 0; min-height: 38px; padding: 5px 0 5px 10px; border-radius: 9px; color: var(--text); text-align: start; }
+.pm-go > svg, .pm-go > .drawn-icon { flex: none; color: var(--muted); }
+.pm-go[aria-current] > svg { color: var(--accent-ink); }
+.pm-go[aria-current] .pm-name { font-weight: 600; }
+.pm-text { flex: 1; min-width: 0; }
+.pm-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; line-height: 1.35; }
+.pm-text small { display: block; color: var(--muted); font-size: 12px; line-height: 1.35; }
+.pm-text small b { color: var(--attention-ink); font-weight: 500; }
+.pm-check { margin-inline-end: 10px; }
+.pm-actions { display: flex; flex: none; padding-inline-end: 3px; }
+.pm-actions button { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; color: var(--muted); }
+.pm-actions button[aria-pressed=true] { color: var(--accent-ink); }
+/* Touch never points at a row, so a screen that takes touch always shows the buttons, also beside a mouse. */
+@media not all and (any-pointer: coarse) {
+  .wide .pm-row:not(.on, :focus-within) .pm-actions { opacity: 0; }
+  .wide .pm-row:not([data-project=""]) .pm-check { position: absolute; right: 0; }
+  .wide .pm-row:is(.on, :focus-within):not([data-project=""]) .pm-check { visibility: hidden; }
+}
+.pm-more { display: flex; align-items: center; gap: 11px; width: 100%; min-height: 38px; padding: 0 10px; border-radius: 9px; color: var(--muted); font-size: 14px; text-align: start; }
+.pm-more > svg { flex: none; }
+.pm-foot { flex: none; padding: 6px; border-top: 1px solid var(--line); }
+.pm-wait { color: var(--text); }
+.pm-wait > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pm-wait > svg:first-child { color: var(--attention-ink); }
+.pm-wait > svg:last-child, .pm-set > svg { flex: none; color: var(--muted); }
+.pm-head { display: flex; flex: none; align-items: center; gap: 4px; padding: 6px 12px 6px 6px; border-bottom: 1px solid var(--line); }
+.sheet.project-menu h2, .pm-body h3 { min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: inherit; font-size: 16px; font-weight: 600; line-height: 1.35; }
+.pm-body { padding: 6px; overflow-y: auto; overscroll-behavior: contain; }
+.pm-body h3 { padding: 8px 10px 0; }
+.pm-body hr { height: 1px; margin: 6px 10px; border: 0; background: var(--line); }
+.pm-body .error { margin: 6px 10px; font-size: 13px; }
+.pm-set { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 42px; padding: 5px 10px; border-radius: 9px; color: var(--text); font-size: 14px; line-height: 1.35; text-align: start; }
+.pm-set > span { flex: 1; min-width: 0; }
+.pm-set small, .pm-form small { display: block; color: var(--muted); font-size: 12px; line-height: 1.35; }
+.pm-set .pm-field { flex: 0 1 172px; width: auto; min-height: 34px; padding: 0 10px; font-size: 13.5px; }
+label.pm-set, button.pm-set { cursor: pointer; }
+.pm-icons { display: grid; grid-template-columns: repeat(auto-fill, minmax(36px, 1fr)); gap: 2px; padding: 0 8px 6px; }
+.pm-icons button { display: grid; place-items: center; min-height: 36px; border-radius: 8px; color: var(--muted); }
+.pm-icons button[aria-pressed=true] { background: var(--hover); color: var(--accent-ink); }
+.sheet .pm-form { display: grid; gap: 8px; padding: 2px 10px 10px; }
+.sheet .pm-form label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; font-weight: 400; }
+.sheet .pm-form input { width: 100%; min-height: 38px; margin: 0; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg); color: var(--text); font: inherit; font-size: 14px; }
+.pm-parts { padding-left: 10px; }
+.pm-split { flex: none; min-height: 34px; padding: 0 8px; border-radius: 8px; color: var(--accent-ink); font-size: 13.5px; }
+@media (pointer: coarse) { .pm-split { min-height: 44px; } }
+.sheet .pm-form .pm-check { display: flex; align-items: center; gap: 9px; min-height: 34px; color: var(--text); font-size: 14px; }
+.sheet .pm-form .pm-check input { width: 18px; min-height: 18px; height: 18px; flex: none; padding: 0; accent-color: var(--accent); }
+.pm-form-end { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+.pm-remove { min-height: 38px; padding: 0 6px; color: var(--muted); font-size: 14px; }
+.pm-form .primary { justify-self: start; min-height: 38px; }
+.project-menu :is(button, .pm-search input):focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.project-menu .pm-search input:focus-visible { outline: 0; }
+@media (hover: hover) { :is(.pm-more, label.pm-set, button.pm-set, .pm-icons button):hover { background: var(--hover); } .pm-actions button:hover { background: var(--line); color: var(--text); } }
+@media (pointer: coarse) { .pm-go, .pm-more, .pm-set, .pm-form .primary { min-height: 46px; } .pm-actions button { width: 44px; height: 44px; } .pm-icons { grid-template-columns: repeat(auto-fill, minmax(44px, 1fr)); } .pm-icons button { min-height: 44px; } .pm-search input, .sheet .pm-form input, .pm-set .pm-field { min-height: 44px; font-size: 16px; } }

@@ -3,7 +3,7 @@ import { helperLabel, TaskDot, TaskFrom } from './TaskChips'
 import { needsMak } from './helperTabs'
 import { canMoveInto, doneByLabel, taskRole, taskState, taskStateLabel } from './taskTree'
 import { allTabsVisible, hasTabRows, quietTabVisibility, sidebarPlaces, splitTaskBranches, taskBranches } from './sidebarModel'
-import { AlertTriangle, GitMerge, Hourglass, Inbox, Moon, MoreHorizontal } from 'lucide-react'
+import { AlertTriangle, GitMerge, Hourglass, Inbox, Moon, MoreHorizontal, Users } from 'lucide-react'
 import { ASLEEP } from './sleep'
 import { BacklogButton } from './BacklogTrigger'
 import { RemindersButton } from './Reminders'
@@ -54,6 +54,7 @@ import type { SearchEntry, SessionMatch } from './search'
 import { fmtDateTime, useTetherZone } from './zone'
 import { loadLazyModule } from './staleChunk'
 import { type WaitingOn, waitStateLabel, waitingSummary } from './waitingOn'
+import type { CaptainLinks } from './captainState'
 import './SidebarCompact.css'
 
 // The avatars layout variant (layouts.css) shows a round avatar per session and tab: up to two initials, a colour from the name.
@@ -360,7 +361,7 @@ interface Props {
   /** Opens the "Message sessions" box. Absent when no agent pane takes input. */
   onMessageAll?: () => void
   projectSwitch?: ReactNode
-  captain?: { waiting: number; running: number; onOpen: () => void }  // shown only while Captain is on in Settings
+  captain?: CaptainLinks  // shown only while Captain is on in Settings
   onFactory?: () => void  // the Factory view: every agent's work by phase
   /** Sessions whose project gives agents context, and panes that started with an older version. */
   marks?: ProjectMarks
@@ -636,8 +637,11 @@ export function Sidebar({ projectSwitch, captain, waitsOn, onDeck, brokenOutcome
       : <kbd className="search-key" aria-hidden="true">{shortcutLabel}</kbd>}</label><button type="button" className="icon-button organize-button" aria-label="Organize sessions" title="Group and sort" aria-haspopup="dialog" onClick={event => setOrganizing({ at: matchMedia('(hover: hover)').matches ? anchorOf(event) : undefined })}><SlidersHorizontal size={17} /></button>{compact && newSession}</div>
     {!compact && <><BacklogButton api={api} onOpen={onBacklog} />
     {reminders && <RemindersButton due={reminders.due} onOpen={reminders.onOpen} />}
-    {work && <WorkButton links={work} />}
-    {captain && <button type="button" className="sidebar-backlog" aria-haspopup="dialog" onClick={captain.onOpen}><Compass size={16} aria-hidden="true" /><span>Captain</span><span className={captain.waiting ? 'sidebar-backlog-new' : 'captain-count'}>{captain.waiting ? `${captain.waiting} need${captain.waiting === 1 ? 's' : ''} you` : captain.running ? `${captain.running} running` : ''}</span></button>}</>}
+    {work && <WorkButton links={work} />}</>}
+    {captain && <div className="captain-tabs">
+      <button type="button" aria-current={captain.shown === 'chat' ? 'page' : undefined} onClick={captain.onOpen}><Compass size={20} aria-hidden="true" /><span>Captain<small>{captain.running} {captain.running === 1 ? 'helper' : 'helpers'} working</small></span>{captain.waiting > 0 && <em aria-label={`${captain.waiting} need you`}>{captain.waiting}</em>}</button>
+      <button type="button" aria-current={captain.shown === 'all' ? 'page' : undefined} onClick={captain.onAll}><Users size={20} aria-hidden="true" /><span>All helpers<small>{captain.running} working, {captain.queued} in the queue</small></span></button>
+    </div>}
     {!search && <div className="side-modes">
       <div className="side-mode-switch" role="group" aria-label="Sidebar view">
         <button type="button" aria-pressed={catchUp} onClick={() => update(() => ({ sideMode: 'catchup' }))}>

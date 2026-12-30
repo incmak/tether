@@ -11,6 +11,7 @@ export const loaders = {
   live: () => import('./Live'),
   fridayPage: () => import('./FridayPage'),
   captain: () => import('./Captain'),
+  projectMenu: () => import('./ProjectMenu'),
   settings: () => import('./Settings'),
   lessonsReview: () => import('./LessonsReview'),
   upkeep: () => import('./Upkeep'),
@@ -26,7 +27,12 @@ export const ExplorerPhone = lazy(() => loadLazyModule(loaders.explorerPhone()).
 export const Share = lazy(() => loadLazyModule(loaders.share()).then(module => ({ default: module.Share })))
 export const Live = lazy(() => loadLazyModule(loaders.live()).then(module => ({ default: module.Live })))
 export const FridayPage = lazy(() => loadLazyModule(loaders.fridayPage()).then(module => ({ default: module.FridayPage })))
-export const CaptainPage = lazy(() => loadLazyModule(loaders.captain()).then(module => ({ default: module.CaptainPage })))
+export const CaptainRows = lazy(() => loadLazyModule(loaders.captain()).then(module => ({ default: module.CaptainRows })))
+export const CaptainDock = lazy(() => loadLazyModule(loaders.captain()).then(module => ({ default: module.CaptainDock })))
+export const CaptainAll = lazy(() => loadLazyModule(loaders.captain()).then(module => ({ default: module.CaptainAll })))
+export const CaptainPanel = lazy(() => loadLazyModule(loaders.captain()).then(module => ({ default: module.CaptainPanel })))
+export const CaptainHeadButton = lazy(() => loadLazyModule(loaders.captain()).then(module => ({ default: module.CaptainHeadButton })))
+export const ProjectMenu = lazy(() => loadLazyModule(loaders.projectMenu()).then(module => ({ default: module.ProjectMenu })))
 export const Settings = lazy(() => loadLazyModule(loaders.settings()).then(module => ({ default: module.Settings })))
 export const LessonsReview = lazy(() => loadLazyModule(loaders.lessonsReview()).then(module => ({ default: module.LessonsReview })))
 export const CleanUp = lazy(() => loadLazyModule(loaders.upkeep()).then(module => ({ default: module.CleanUp })))

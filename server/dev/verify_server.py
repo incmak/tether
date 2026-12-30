@@ -152,8 +152,8 @@ REFUSED = {
     # WebRTC signaling connects to the live voice worker.
     'PATCH': {'live/offer'},
     'POST': {
-        # Captain starts agents.
-        'captain',
+        # Captain starts agents and opens their tab.
+        'captain', 'captain-tab',
         # Raising a spend limit needs the passkey; agent-catalog recheck probes live agent CLIs.
         'agent-catalog', 'roles',
         # These can type into, start, stop, or reconfigure a terminal or agent.

@@ -14,7 +14,7 @@ import { terminalText } from './terminalText'
 import { ShellOutput } from './ShellOutput'
 import { ContinueWith } from './ContinueWith'
 import { gitStatusStarter, hasShellMode, shellCommand } from './shellCommand'
-import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useEffectEvent } from 'react'
+import { Fragment, memo, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useEffectEvent } from 'react'
 import type { ReactNode } from 'react'
 import { useWords } from './words'
 import { ArrowDown, Ban, CalendarClock, Paperclip, ArrowLeftRight, Blocks, GitFork, Check, ChevronDown, ChevronRight, Clock3, Columns2, CornerDownRight, Gauge, Info, Layers, Maximize2, Menu, MessageSquare, Minimize2, Moon, MoreHorizontal, PanelTop, Pencil, Pin, PinOff, Redo2, RefreshCw, RotateCcw, Rows2, Search, Server, Settings2, Shield, ShieldAlert, SquareTerminal, Target, Terminal, TriangleAlert, Undo2, WifiOff, X, Zap, Plus } from 'lucide-react'
@@ -79,7 +79,7 @@ import { ReplyFeedbackProvider, useReplyFeedback } from './ReplyFeedback'
 import { dropRefusal, sendToComposer, useFileDrop } from './chatDrop'
 import { addedAbove, joinLive, joinPage, leftRows, LIVE_ROWS, rememberRows } from './olderMessages'
 import type { Joined } from './olderMessages'
-import { Bone, Skeleton } from './Skeleton'
+import { Bone, Skeleton, Loading } from './Skeleton'
 import { expandPlaceholders } from './pasteText'
 import { autoBlock } from './noticeText'
 import { ChoiceDock, HeadsUp, taskLabel, LiveSheet, SearchSheet } from './Dock'
@@ -101,6 +101,8 @@ import { codexRunItems, useCodexRuns } from './CodexRuns'
 import { CodexTrustCard } from './CodexTrust'
 import { useCodexTrust } from './codexTrustState'
 import { HOLD_MS } from './gesture'
+import { CaptainContext, CaptainSay } from './captainState'
+import { CaptainAll, CaptainDock, CaptainHeadButton, CaptainPanel } from './lazyPanels'
 import { keepTypingFocus } from './keyboardState'
 import { foreignQueued, matchQueued, matchQueuedById, sameCommand, type QueueEntry } from './queueMatch'
 import { arrivals, COPY_MARGIN, DELIVERY_CHECK, FOLDER_NOTE, HOOK_WAIT, inEntered, newSendId, replyLost, slashCommand, squash } from './delivery'
@@ -2047,7 +2049,14 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     || (typeof activePane.dir === 'string' && activePane.dir ? activePane.dir.split('/').filter(Boolean).pop() || '/' : '')
   const HeaderTools = compactChrome ? 'div' : Fragment
   const compactTitle = chatTitle(pane, session)
-  const compactDetails = [!workspaceTools && (!showTabs || !tabStrip) && compactTitle, agentNames[activePane.agent], shown, context && `${context}%`, location].filter(Boolean).join(' · ')
+  const sayRef = useRef(send)
+  useEffect(() => { sayRef.current = send })
+  const captain = useContext(CaptainContext)
+  const captainTitle = captain?.all ? 'All helpers' : ''
+  const helpers = captain?.jobs.filter(job => job.state === 'working' || job.state === 'github').length
+  const captainDetails = captain && (captain.all ? captain.name : `${captain.name} · ${agentNames[activePane.agent]} · ${helpers} ${helpers === 1 ? 'helper' : 'helpers'} working`)
+  const say = useCallback((text: string) => { void sayRef.current(text) }, [])
+  const compactDetails = captainDetails ? [!workspaceTools && (!showTabs || !tabStrip) && (captainTitle || compactTitle), captainDetails].filter(Boolean).join(' · ') : [!workspaceTools && (!showTabs || !tabStrip) && compactTitle, agentNames[activePane.agent], shown, context && `${context}%`, location].filter(Boolean).join(' · ')
   const foldTools = desktopCompact || !!data
   const slotBadge = slot && (!workspaceTools || !slot.zoomed) && <kbd className="slot-badge" draggable={!!slot.onDragStart}
     title={`Focus this slot: Alt+${slot.index + 1}`}>{workspaceTools ? slot.index + 1 : `⌥${slot.index + 1}`}</kbd>
@@ -2084,13 +2093,14 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         <h1 className="visually-hidden">{compactTitle}</h1>
         {workspaceTools && slotBadge}
         <button ref={headerTitle} type="button" className="chat-title" data-ui="Session details" aria-label={`Session details: ${workspaceTools ? `${compactTitle} · ` : ''}${compactDetails}`}
-          title={workspaceTools ? `${compactTitle} · ${compactDetails}` : compactDetails} onClick={() => setInfo(true)}>{desktopCompact && <Info className="chat-details-icon" size={16} aria-hidden="true" />}{workspaceTools && <strong>{compactTitle}</strong>}<span>{compactDetails}</span></button>
-      </> : <button ref={headerTitle} type="button" className="chat-title" aria-label="Session details" onClick={() => setInfo(true)}><span className="task-phone-stack">{groupName}</span><h1><span className="task-desktop-title">{chatTitle(pane, session)}</span><span className="task-phone-title">{chatTitle(task, session)}</span></h1><div>{grouped && session && <><bdi className="group-crumb" title={`${session.name} › ${groupName}`}>{session.name} › {groupName}</bdi><span className="header-separator">·</span></>}<AgentIcon agent={activePane.agent} icon={activePane.pane_icon} /><span className="agent-word">{agentNames[activePane.agent]}</span>{activePane.agent === 'codex' && pane.codex_profile && <span className="provider-badge" title={`Runs on codex -p ${pane.codex_profile}`}>{profileName(pane.codex_profile)}</span>}<span className="header-separator agent-word">·</span><State state={shown} />{context && <><span className="header-separator">·</span><span className={Number(context) >= 80 ? 'context-high' : ''}>{context}%<span className="context-word"> context</span></span></>}{activePane.worktree && <><span className="header-separator">·</span><WorktreeMark branch={activePane.worktree} /></>}{activePane.dir && !activePane.worktree && <><span className="header-separator">·</span><bdi className="header-folder" dir="ltr" title={activePane.dir} aria-label={`Directory: ${activePane.dir}`}>{activePane.dir.split('/').filter(Boolean).pop() || '/'}</bdi></>}{started && <span className="header-started" title={`Chat started ${started}`} aria-label={`Started ${started}`}><Clock3 size={12} aria-hidden="true" />{started}</span>}{sidePin?.pinned && <PinMark pin={sidePin} />}</div></button>}
+          title={workspaceTools ? `${compactTitle} · ${compactDetails}` : compactDetails} onClick={() => setInfo(true)}>{desktopCompact && <Info className="chat-details-icon" size={16} aria-hidden="true" />}{workspaceTools && <strong>{captainTitle || compactTitle}</strong>}<span>{compactDetails}</span></button>
+      </> : <button ref={headerTitle} type="button" className="chat-title" aria-label="Session details" onClick={() => setInfo(true)}><span className="task-phone-stack">{groupName}</span><h1><span className="task-desktop-title">{captainTitle || chatTitle(pane, session)}</span><span className="task-phone-title">{captainTitle || chatTitle(task, session)}</span></h1>{captainDetails ? <div><span className="cap-el">{captainDetails}</span></div> : <div>{grouped && session && <><bdi className="group-crumb" title={`${session.name} › ${groupName}`}>{session.name} › {groupName}</bdi><span className="header-separator">·</span></>}<AgentIcon agent={activePane.agent} icon={activePane.pane_icon} /><span className="agent-word">{agentNames[activePane.agent]}</span>{activePane.agent === 'codex' && pane.codex_profile && <span className="provider-badge" title={`Runs on codex -p ${pane.codex_profile}`}>{profileName(pane.codex_profile)}</span>}<span className="header-separator agent-word">·</span><State state={shown} />{context && <><span className="header-separator">·</span><span className={Number(context) >= 80 ? 'context-high' : ''}>{context}%<span className="context-word"> context</span></span></>}{activePane.worktree && <><span className="header-separator">·</span><WorktreeMark branch={activePane.worktree} /></>}{activePane.dir && !activePane.worktree && <><span className="header-separator">·</span><bdi className="header-folder" dir="ltr" title={activePane.dir} aria-label={`Directory: ${activePane.dir}`}>{activePane.dir.split('/').filter(Boolean).pop() || '/'}</bdi></>}{started && <span className="header-started" title={`Chat started ${started}`} aria-label={`Started ${started}`}><Clock3 size={12} aria-hidden="true" />{started}</span>}{sidePin?.pinned && <PinMark pin={sidePin} />}</div>}</button>}
       {headerExtra}
       <ReviewLinks api={api} pane={pane} panes={allPanes} onOpen={onOpenPane} onChanged={onUpdate} onToast={setToast} />
       {sidePin && activePane.agent !== 'shell' && <button type="button" className={foldTools ? 'icon-button side-pin-toggle foldable' : 'icon-button side-pin-toggle'}
         aria-pressed={sidePin.pinned} aria-label={sidePin.pinned ? 'Unpin from side tab' : 'Pin to side tab'}
         title={sidePin.pinned ? 'Unpin from side tab' : 'Pin to side tab'} onClick={sidePin.onToggle}>{sidePin.pinned ? <PinOff size={20} /> : <Pin size={20} />}</button>}
+      {captain && <Suspense fallback={null}><CaptainHeadButton /></Suspense>}
       {statusChips}
       <button type="button" className={foldTools ? 'icon-button search-toggle foldable' : 'icon-button search-toggle'}
         aria-label="Search this chat" title="Search this chat" disabled={!data} onClick={() => setSearching(true)}><Search size={20} /></button>
@@ -2152,7 +2162,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     {!pane.task && <OpenedBy pane={pane} panes={allPanes} onOpen={onOpenPane} />}
     {term && bridge && <AskBar key={`${bridge.id}:${bridge.nonce}`} ask={bridge} agent={agentNames[activePane.agent]} disabled={!writable || acting}
       onOpen={() => setTerm(false)} onTerminal={() => askAnswer(bridge, { choice: 'handoff' })} />}
-    {term ? <LiveTerminal paneId={activePane.id} onChat={() => setTerm(false)}
+    {captain?.all && !term ? <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening All helpers…" />}><CaptainAll /></Suspense> : term ? <LiveTerminal paneId={activePane.id} onChat={() => setTerm(false)}
       onImages={activePane.agent === 'codex' ? files => { terminalPaste.current = { files, key: draftKey }; setTerm(false) } : undefined} /> : <>
     {(offline || error) && (data || !error) && <div className="reconnect-banner" role="status"><WifiOff size={15} /><span>{offline ? 'You are offline. Tether reconnects when the network is back.' : error === SLOW_ANSWER ? `${host} is slow to answer. Tether keeps trying.` : `Cannot reach ${host}. Reconnecting…`}</span><RetryButton label="Retry now" className="" onRetry={refresh} /></div>}
     {activePane.agent === 'shell' && !sleeping && <ShellStartOptions api={api} ready={!!data} disabled={!writable || acting} onStart={agent => void start(agent)} />}
@@ -2337,6 +2347,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     {waitingFor && waitList && <WaitingList waiting={waitingFor} at={waitList === true ? undefined : waitList} onOpen={onOpenPane} onClose={() => setWaitList(null)} />}
     {activePane.agent === 'antigravity' && data?.usage?.billing === 'Gemini API key' && <p className="agy-billing">Gemini API key · usage in Google AI Studio</p>}
     {activePane.agent === 'antigravity' && data?.usage?.billing === 'Vertex AI · Friday Google Cloud project' && <p className="agy-billing">Vertex AI test tab · billed to the Friday Google Cloud project</p>}
+    {captain && <Suspense fallback={null}><CaptainSay.Provider value={say}><CaptainDock quiet={(data?.messages.length ?? 0) > 4 && !matchMedia('(min-width: 700px)').matches} /></CaptainSay.Provider></Suspense>}
     <Composer key={draftMount} keepInputFocus={keepComposerFocus} desktopCompact={desktopCompact} recoverable={recoverable} onRecover={previous => recoverDraft(draftKey, previous)}
       onTerminalEscape={allowsKey('Escape') ? () => void sendKey('Escape') : undefined} options={activePane.agent === 'shell' ? waitPill && <span className="composer-pills">{waitPill}</span> : <span className="composer-pills">
       <button type="button" className="pill" aria-label={`Model and effort${advisorAlert ? `. Advisor ${footer.advisor?.name} is not attached` : ''}${tierLabel}`} disabled={!modelMenu} aria-haspopup="dialog" aria-expanded={!!modelSheet} onClick={event => setModelSheet(modelSheet ? false : pillAnchor(event.currentTarget))}>
@@ -2361,6 +2372,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     <ImageViewer image={opened} close={() => setOpened(null)} onShow={showInFiles(opened && !opened.error ? opened.name : null, () => setOpened(null))} />
     <TextViewer file={textFile} close={() => setTextFile(null)} onShow={showInFiles(textFile?.path ?? null, () => setTextFile(null))} />
     <OfficeViewer file={officeFile} close={() => setOfficeFile(null)} onShow={showInFiles(officeFile?.path ?? null, () => setOfficeFile(null))} />
+    {captain && captain.job !== null && <Suspense fallback={null}><CaptainPanel /></Suspense>}
     <PreviewDrawer api={api} session={activePane.id} target={previewPage} close={() => setPreviewPage(null)} onSource={(path, url) => setTextFile({ path, url, readOnly: true })} />
   </section></ReplyFeedbackProvider></PreviewOpener.Provider></FilePane.Provider></TabOpener.Provider></MediaOpener.Provider></AssistantRuntimeProvider>
 }

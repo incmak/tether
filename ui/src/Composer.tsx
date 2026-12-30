@@ -284,7 +284,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
     } catch (failure) { if (!signal.aborted) setSpeechError(errorText(failure)) } finally { if (!signal.aborted) setSending(false) }
   }
   const attachMenu = useAttachMenu({ disabled: disabled || sending || !!uploading, attach, setError: text => setSpeechError(text), insertTrigger, onTools,
-    onCaptain: toCaptain && pane.agent !== 'shell' ? { ready: !!draft.trim(), send: () => void sendToCaptain() } : undefined })
+    onCaptain: toCaptain && !pane.captain && pane.agent !== 'shell' ? { ready: !!draft.trim(), send: () => void sendToCaptain() } : undefined })
   const menu = attachMenu.open
   const attachTools = canAttach && attachMenu.button
   // A removed element fires no blur. Check focus after the sheet closes and collapse the idle box if focus left it.

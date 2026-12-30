@@ -1,36 +1,68 @@
-// Captain at 320 and 1280 px, with the sample jobs of the approved prototype. Run: node ui/tools/verify.cjs --recipe ui/captain_surfaces.cjs --surface project-list,project-home,project-one,project-last,project-urgent,captain,captain-keep,captain-dark,captain-job,captain-list,captain-send,captain-settings
+// Captain at 320 and 1280 px, with the sample jobs of the approved prototype. Run: node ui/tools/verify.cjs --recipe ui/captain_surfaces.cjs --surface captain,captain-all,captain-job
 const P = 'aaaaaaaaaaaa', at = Math.floor(Date.now() / 1000)
 const step = (who, text, ago) => ({ who, text, at: at - ago * 60 })
-const base = { project: P, ref: '', question: null, flow: 'fix', steps: ['build', 'test', 'check', 'ship'], report: '', repo: '/srv/tether', folder: '/srv/job', live: [], proof: {}, result: '', branch: 'captain/1', files: [] }
+const base = { project: P, ref: '', question: null, flow: 'fix', steps: ['build', 'test', 'check', 'ship', 'merge'], report: '', repo: '/srv/garden', folder: '/srv/job', live: [], proof: {}, result: '', branch: 'captain/1', files: [], pr: null, front: 0, rounds: 0, changing: '' }
+const ready = (id, title, number) => ({ ...base, id, title, step: 'merge', state: 'you', helper: 'GitHub', created: at - 16 * 60, proof: { tests: true, checked: true },
+  pr: { number, url: `https://example.com/pull/${number}`, checks: [6, 6] }, files: [['install.py', 2, 1], ['server/test_install.py', 8, 0]],
+  question: { id: `q${id}`, kind: 'merge', text: `Merge pull request ${number}?`, options: [{ label: 'Merge', detail: '' }, { label: 'Not yet', detail: '' }] },
+  events: [step('Builder', 'found the cause and fixed it', 8), step('Tests', 'passed: full server suite', 7), step('Checker', 'found nothing to fix', 1), step('You', 'opened pull request ' + number, 0), step('GitHub', 'all 6 checks passed', 0)] })
 const state = {
   on: true, limit: 2, missing: null, flows: [['fix', 'Fix a ticket', 'Change, test and check. Then it asks you.'], ['plan', 'Plan first', 'A plan for your OK first, then the change.'],
-    ['cause', 'Find the cause', 'A report on the cause. Nothing changes.'], ['review', 'Review a pull request', 'A list of problems. Nothing goes to GitHub.']].map(([id, name, about]) => ({ id, name, about })), talking: [],
-  projects: { [P]: { name: 'Tether', on: true, off: [], repos: [{ name: 'tether', path: '/srv/tether', test: 'python3 scripts/run_tests.py server', base: '', draft: false, ticket: false }] } },
-  chats: { [P]: [{ who: 'you', text: 'Fix BS-1600 and BS-1601, and check why the export is slow.', jobs: [], at: at - 1100 },
-    { who: 'captain', text: 'Started all three. I’ll come back when something needs you.', jobs: [1, 2, 3], at: at - 1080 }] },
+    ['cause', 'Find the cause', 'A report on the cause. Nothing changes.'], ['review', 'Review a pull request', 'A list of problems. Nothing goes to GitHub.']].map(([id, name, about]) => ({ id, name, about })),
+  projects: { [P]: { name: 'Garden', on: true, off: [], repos: [{ name: 'garden', path: '/srv/garden', test: 'python3 scripts/run_tests.py server', base: '', draft: false, ticket: false }] } },
   jobs: [
-    { ...base, id: 1, title: 'Export fails on long names', ref: 'BS-1600', step: 'ship', state: 'you', helper: 'Tether', created: at - 1080, proof: { tests: true, checked: true },
-      files: [['server/export/names.py', 31, 6], ['server/export/test_names.py', 11, 1]],
-      question: { id: 'q1', kind: 'ship', text: 'Ready to open a pull request', options: [{ label: 'Open pull request', detail: '' }, { label: 'Not yet', detail: '' }] },
-      events: [step('Builder', 'found the cause: names over 120 characters, and cut them', 9), step('Tests', 'passed', 6), step('Checker', 'found nothing to fix', 1)] },
-    { ...base, id: 2, title: 'Dates are filed twice', ref: 'BS-1601', step: 'build', state: 'working', helper: 'Builder', created: at - 240, events: [],
-      live: [step('', 'Searching for parse_date', 1), step('', 'Reading server/filing/dates.py', 0), step('', 'Changing server/filing/dates.py', 0)] },
-    { ...base, id: 3, title: 'Export is slow', step: 'build', state: 'queued', helper: 'Builder', created: at - 120, events: [] }],
+    ready(1, 'B1975 Update job gets hand-added settings', 20),
+    { ...base, id: 2, title: 'Pin and Settings too small on touch laptops', step: 'build', state: 'working', helper: 'Builder', created: at - 240, changing: 'ui/src/ProjectMenu.css', files: [['ui/src/ProjectMenu.css', 3, 1]],
+      events: [step('Builder', 'found the cause: the buttons are 30 px', 2)], live: [step('', 'Reading the button sizes in base.css', 1), step('', 'Changing ui/src/ProjectMenu.css', 0)] },
+    { ...base, id: 3, title: 'Page folder keeps every old file', step: 'build', state: 'working', helper: 'Builder', created: at - 60, live: [step('', 'Reading scripts/deploy-ui.py', 0)], events: [] }],
 }
-const PLAN = { ...state.jobs[0], step: 'plan', flow: 'plan', steps: ['plan', 'build', 'test', 'check', 'ship'], helper: 'Builder', proof: {}, files: [], events: [step('Builder', 'wrote the plan', 2)],
+const PLAN = { ...state.jobs[0], step: 'plan', flow: 'plan', steps: ['plan', 'build', 'test', 'check', 'ship', 'merge'], helper: 'Builder', proof: {}, files: [], pr: null, title: 'Export fails on long names', events: [step('Builder', 'wrote the plan', 2)],
   report: '**Cause:** `names.py:41` writes the full name, and the file system stops at 255 bytes.\n\n1. Cut the name at 120 characters.\n2. Keep the file ending.\n3. Add a test with a long name.\n\n**Risk:** two long names can become equal, so a short number goes at the end.',
   question: { id: 'q1', kind: 'plan', text: 'Cut long names before the file is written', options: [{ label: 'Build it', detail: 'Or type what to change in the plan.' }] } }
-const prepare = page => page.route('**/mobile/api/captain', route => {
-  return route.fulfill({ json: state })
-})
-const open = async (page, ctx) => {
-  const button = page.getByRole('button', { name: /^Captain/ }).first()
-  if (ctx.phone) await page.getByRole('button', { name: /^(Open sessions(?:\.|$)|(?:Sessions|Menu|Open menu|Home)$)/ }).first().click()
-  await button.click()
-  await page.locator('.cap-ask').waitFor()
-  const wide = await page.evaluate(() => { const d = document.querySelector('.captain-page'); return d.scrollWidth - d.clientWidth })
-  if (wide > 0) throw new Error(`Captain overflows by ${wide} px`)
+const NAMES = 'Upload test fails now and then|A screen can stay empty after an update|Show the review limit in the chat|Search misses words with accents|Copy button hides behind the keyboard|Old reminders ring twice|Long file names push the menu away|Dark mode: links are hard to read|Tab icon goes missing after a rename'.split('|')
+const MANY = [...state.jobs, ready(4, NAMES[1], 21), ...Array.from({ length: 50 }, (_, index) => ({ ...base, id: 10 + index, title: NAMES[index % NAMES.length], step: 'build', helper: 'Builder', folder: '', created: at - index * 60, events: [],
+  ...(index < 20 ? { state: 'working', step: ['build', 'test', 'check'][index % 3], folder: '/srv/job' } : index < 23 ? { state: 'paused', folder: '/srv/job' } : { state: 'queued' }) }))]
+const DETAIL = { files: [{ name: 'ui/src/ProjectMenu.css', plus: 2, minus: 1, more: 0, lines: [['@', ''], [' ', '.menu-pin, .menu-settings {'], ['-', '  min-height: 30px;'], ['+', '  min-height: 44px;'], ['+', '  min-width: 44px;'], [' ', '}']] }],
+  log: [step('', 'Reading ui/src/ProjectMenu.tsx', 3), step('', 'Changing ui/src/ProjectMenu.css', 0)] }
+const REPLY = 'Two helpers are working. Two things need you, so I list them first.\n\n```captain\n# Needs you\njob 1\n# Working now | 2 of 2\njob 2\njob 3\ntab %992\nall\n```\n\nTwo small tasks can start now:\n\n```captain\nbacklog B865 Upload test fails now and then\nbacklog B672 Show the review limit in the chat\n```'
+/** The helpers from `jobs`, a Captain tab beside the fixture's own tab, and one ordinary tab. Writes land in `bodies`. */
+const captainOf = (jobs = state.jobs, bodies = []) => async page => {
+  const live = { ...state, jobs }
+  await page.route('**/mobile/api/captain?job=*', route => route.fulfill({ json: DETAIL }))
+  await page.route('**/mobile/api/captain', route => { if (route.request().method() === 'POST') bodies.push(route.request().postDataJSON()); return route.fulfill({ json: live }) })
 }
+/** Adds a Captain tab and one ordinary tab beside the fixture's own tab. */
+const arrange = async page => {
+  const get = path => page.evaluate(path => fetch('/mobile/api/' + path).then(answer => answer.json()), path)
+  const data = await get('sessions'), own = data.sessions[0], chat = await get(`chat?session=${encodeURIComponent(own.id)}`)
+  const twin = { ...own, thread: 'captain-thread', state: 'Idle', ask: null, needs: null, attention: null, task: undefined, approval: null }
+  const said = (id, role, text) => ({ id, role, text, time: new Date((at - 60) * 1000).toISOString() })
+  await page.route('**/mobile/api/sessions*', route => route.fulfill({ json: { ...data, sessions: [...data.sessions, { ...twin, id: '%991', pane_name: 'Captain', tmux_pane_name: 'Captain', captain: P },
+    { ...twin, id: '%992', thread: 'other', pane_name: 'Release notes', tmux_pane_name: 'Release notes', state: 'Working' }] } }))
+  // The test server knows only the fixture's own tab, so its answers stand in for the two added ones.
+  for (const name of ['footer', 'catalog', 'subagents']) {
+    const answer = await get(`${name}?session=${encodeURIComponent(own.id)}`)
+    await page.route(new RegExp(`/mobile/api/${name}\\?.*session=%2599[12]`), route => route.fulfill({ json: answer }))
+  }
+  await page.route('**/mobile/api/side-shells*', route => route.fulfill({ json: { shells: [] } }))
+  await page.route('**/mobile/api/projects/marks', route => route.fulfill({ json: { [own.tmux_session]: { project: P, revision: 1, context: false, stale: [] } } }))
+  await page.route(/\/mobile\/api\/chat\?.*session=%2599[12]/, route => route.fulfill({ json: { ...chat, session: '%991', thread: 'captain-thread', agent: 'claude', state: 'Idle', approval: null, attention: null, queued: [], messages: [said('m1', 'user', 'What’s running?'), said('m2', 'assistant', REPLY)] } }))
+  await page.reload()
+}
+const prepare = captainOf()
+const row = (page, ctx, name) => page.locator(ctx.phone ? 'dialog.drawer .captain-tabs' : '.captain-tabs').getByRole('button', { name }).filter({ visible: true }).first()
+const fits = async (page, where) => {
+  const wide = await page.locator(where).first().evaluate(node => node.scrollWidth - node.clientWidth)
+  if (wide > 0) throw new Error(`${where} overflows by ${wide} px`)
+}
+const openRow = async (page, ctx, name) => {
+  await arrange(page)
+  if (ctx.phone) await page.getByRole('button', { name: /^(Open sessions(?:\.|$)|(?:Sessions|Menu|Open menu|Home)$)/ }).first().click()
+  await row(page, ctx, name).click()
+}
+const open = async (page, ctx) => { await openRow(page, ctx, /^Captain/); await page.locator('.cap-dock').waitFor(); await page.locator('.assistant-message .cap-jb').first().waitFor(); await fits(page, '.chat-panel') }
+const openJob = async (page, ctx, name) => { await open(page, ctx); await page.locator('.assistant-message .cap-jb', { hasText: name }).first().click(); await page.locator('.cap-panel').waitFor(); await fits(page, '.cap-panel') }
+const tapped = async (page, bodies, want) => { for (let tries = 0; tries < (want.length ? 40 : 3) && !(want.length && bodies.length); tries++) await page.waitForTimeout(100); if (JSON.stringify(bodies) !== JSON.stringify(want)) throw new Error('Wrong requests: ' + JSON.stringify(bodies)) }
 // The Ink dark theme: runs after the page's own start script, which sets light.
 const dark = async page => {
   await prepare(page)
@@ -65,6 +97,7 @@ const openSwitch = async (page, ctx, more) => {
   return button
 }
 const pickRow = async page => {
+  await page.locator('.project-menu[open] .pm-list').waitFor() // the menu loads on its first use
   const fold = page.locator('.project-menu[open] .pm-more[aria-expanded=false]') // the sample's own project can be quiet
   if (await fold.count()) await fold.click()
   await page.locator('.project-menu[open] .pm-row:not([data-project=""])', { hasNotText: 'Garden' }).first().locator('.pm-go').click()
@@ -166,37 +199,64 @@ module.exports = {
       await pickOwn(page, ctx, more)
       more.ask = { pane: '%990', thread: 'other-thread', since: at - 60, next: 'Delete the old release?', kind: 'question', urgent: true, opened: false, snoozed_until: null }
     } },
-  'captain-keep': { about: 'A question that arrives later does not replace the card on the screen', landmark: '.captain-page[open] .cap-ask >> text=2 of 2',
-    prepare: async page => {
-      const later = { ...state.jobs[1], id: 2, state: 'you', live: [], question: { id: 'q2', kind: 'choice', text: 'Which date wins?', options: [{ label: 'The first', detail: '' }] } }
-      let reads = 0
-      await page.route('**/mobile/api/captain', route => route.fulfill({ json: { ...state, jobs: [reads++ < 3 ? { ...state.jobs[0], state: 'working', question: null } : state.jobs[0], later, state.jobs[2]] } }))
-    },
+  'captain-keep': { about: 'A question that arrives later waits behind the card on the screen', landmark: '.cap-ask >> text=Merge pull request 20?',
+    prepare: page => { page.capJobs = [ready(4, 'A screen can stay empty after an update', 21), ...state.jobs.slice(1)]; return captainOf(page.capJobs)(page) },
     open: async (page, ctx) => {
       await open(page, ctx)
       const card = page.locator('.cap-ask')
-      if (!(await card.textContent()).includes('Which date wins?')) throw new Error('The first card is not the waiting one')
-      await card.getByText('2 of 2').waitFor()
-      if (!(await card.textContent()).includes('Which date wins?')) throw new Error('The new question replaced the card')
+      await card.getByText('Merge pull request 21?').waitFor()
+      page.capJobs.unshift(state.jobs[0])
+      await card.getByRole('button', { name: /^2 of 2/ }).waitFor()
+      await card.getByText('Merge pull request 21?').waitFor()
+      await card.getByRole('button', { name: /^2 of 2/ }).click()
     } },
-  'captain-dark': { about: 'The Captain chat in the Ink dark theme', prepare: dark, open, landmark: 'html[data-theme=dark] .captain-page[open] .cap-ask' },
-  captain: { about: 'The Captain chat with a question', prepare, open, landmark: '.captain-page[open] .cap-ask' },
-  'captain-plan': { about: 'A plan that waits for approval, and the workflow choice for the next message', landmark: '.captain-page[open] .cap-report >> text=names.py >> nth=0',
-    prepare: page => page.route('**/mobile/api/captain', route => route.fulfill({ json: { ...state, jobs: [PLAN, ...state.jobs.slice(1)] } })), open },
-  'captain-flow': { about: 'The person chooses the workflow, and the message carries it', landmark: '[role=listbox] >> text=Find the cause',
-    prepare: page => page.route('**/mobile/api/captain', route => route.fulfill({ json: { ...state, jobs: state.jobs.slice(1) } })),
+  'captain-dark': { about: 'The Captain chat in the Ink dark theme', prepare: dark, open, landmark: 'html[data-theme=dark] .cap-ask' },
+  captain: { about: 'The Captain tab: a normal chat with live rows and the first thing that needs you', prepare, open, landmark: '.cap-ask >> text=Merge pull request 20?' },
+  'captain-merge': { about: 'Merge sends one answer that names the question', landmark: '.app-toast >> text=Merged pull request 20', prepare: page => captainOf(state.jobs, page.capBodies = [])(page),
     open: async (page, ctx) => {
-      if (ctx.phone) await page.getByRole('button', { name: /^(Open sessions(?:\.|$)|(?:Sessions|Menu|Open menu|Home)$)/ }).first().click()
-      await page.getByRole('button', { name: /^Captain/ }).first().click()
-      const pick = page.locator('.cap-flow'), bodies = []
-      page.on('request', request => { if (request.method() === 'POST' && request.url().endsWith('/mobile/api/captain')) bodies.push(request.postDataJSON()) })
-      await pick.click(); await page.getByRole('option', { name: /^Find the cause/ }).click()
-      await page.locator('.cap-composer input').fill('Why is the export slow?'); await page.locator('.cap-composer button[type=submit]').click()
-      await page.waitForFunction(() => !document.querySelector('.cap-composer input').value)
-      if (bodies[0]?.flow !== 'cause') throw new Error('Wrong request: ' + JSON.stringify(bodies))
-      if (!(await pick.textContent()).includes('Captain picks')) throw new Error('The choice stayed for the next message')
-      await pick.click()
+      await open(page, ctx); await page.waitForTimeout(700)
+      await page.locator('.cap-ask').getByRole('button', { name: 'Merge', exact: true }).click()
+      await tapped(page, page.capBodies, [{ action: 'answer', job: 1, question: 'q1', text: 'Merge' }])
     } },
+  'captain-all': { about: 'All helpers: 54 of them, with counts, a search and folded groups', landmark: '.cap-all .cap-hr >> nth=0', prepare: page => captainOf(MANY, page.capBodies = [])(page),
+    open: async (page, ctx) => {
+      await openRow(page, ctx, /^All helpers/)
+      const all = page.locator('.cap-all')
+      await all.getByRole('button', { name: 'Show 16 more' }).waitFor()
+      await all.getByRole('button', { name: /^27\s*Queue/ }).click()
+      if (await all.locator('.cap-hr').count() !== 27) throw new Error('The queue does not show all its helpers')
+      await all.getByRole('button', { name: /^27\s*Queue/ }).click()
+      await all.getByLabel('Find a helper').fill('accents')
+      if (!await all.locator('.cap-hr').count() || (await all.locator('.cap-hr').allTextContents()).some(text => !text.includes('accents'))) throw new Error('The search shows other helpers')
+      await all.getByLabel('Find a helper').fill('')
+      await all.getByRole('button', { name: /^Pause Pin and Settings/ }).click()
+      await tapped(page, page.capBodies, [{ action: 'pause', job: 2 }])
+      await fits(page, '.cap-log')
+      await page.locator('.cap-log').evaluate(node => node.scrollTo(0, 0))
+    } },
+  'captain-job': { about: 'One working helper: its steps, what it does now, and Pause', prepare, landmark: '.cap-panel >> text=Pause stops it at once',
+    open: async (page, ctx) => { await openJob(page, ctx, 'Pin and Settings'); await page.mouse.move(0, 0) } },
+  'captain-diff': { about: 'What the helper changed', prepare, landmark: '.cap-panel .cap-df .a >> nth=0',
+    open: async (page, ctx) => { await openJob(page, ctx, 'Pin and Settings'); await page.locator('.cap-panel').getByRole('button', { name: 'Changes 1' }).click(); await page.locator('.cap-df .a').first().waitFor(); await fits(page, '.cap-panel') } },
+  'captain-more': { about: 'The menu of a helper, and a message to it', landmark: '.cap-pm >> text=Stop for good', prepare: page => captainOf(state.jobs, page.capBodies = [])(page),
+    open: async (page, ctx) => {
+      await openJob(page, ctx, 'Pin and Settings')
+      const panel = page.locator('.cap-panel')
+      await panel.getByLabel('Tell this helper something').fill('Keep the old class name'); await panel.getByRole('button', { name: 'Send', exact: true }).click()
+      await tapped(page, page.capBodies, [{ action: 'tell', job: 2, text: 'Keep the old class name' }])
+      await panel.getByRole('button', { name: 'More for this helper' }).click()
+    } },
+  'captain-stop': { about: 'Stop for good asks first', landmark: '.cap-sure >> text=You can’t undo this.', prepare: page => captainOf(state.jobs, page.capBodies = [])(page),
+    open: async (page, ctx) => {
+      await openJob(page, ctx, 'B1975')
+      await page.getByRole('button', { name: 'More for this helper' }).click(); await page.getByRole('menuitem', { name: /^Stop for good/ }).click()
+      await page.locator('.cap-sure').getByText('Pull request 20 stays on GitHub.').waitFor()
+      await tapped(page, page.capBodies, [])
+    } },
+  'captain-ready': { about: 'A helper whose change is ready', prepare, landmark: '.cap-panel >> text=Merge pull request 20', open: (page, ctx) => openJob(page, ctx, 'B1975') },
+  'captain-paused': { about: 'A paused helper: Continue is the one filled button', landmark: '.cap-panel .cap-bt.go2', prepare: captainOf([{ ...state.jobs[1], state: 'paused', live: [] }, ...state.jobs.slice(2)]),
+    open: async (page, ctx) => { await open(page, ctx); await page.locator('.assistant-message .cap-jb', { hasText: 'Pin and Settings' }).click(); await page.locator('.cap-panel').waitFor() } },
+  'captain-plan': { about: 'A plan that waits for approval', landmark: '.cap-panel .cap-report >> text=names.py >> nth=0', prepare: captainOf([PLAN, ...state.jobs.slice(1)]), open: (page, ctx) => openJob(page, ctx, 'Export fails') },
   'project-group': { about: 'A project becomes part of another: one row, its tabs count there, and it can separate again', landmark: '.project-menu[open] .pm-body >> text=Part of this project',
     open: async (page, ctx) => {
       await (await openSwitch(page, ctx)).click()
@@ -217,18 +277,14 @@ module.exports = {
       await join()
       await menu.getByRole('button', { name: 'Separate Garden' }).scrollIntoViewIfNeeded()
     } },
-  'captain-tab': { about: 'A waiting job opens as a tab: the request names the job, and a refusal shows', landmark: '.captain-page[open] .cap-panel >> text=Open as a tab', prepare, expect: { delegate: 409 },
+  'captain-tab': { about: 'A helper opens as a tab: the request names the job, and a refusal shows', landmark: '.cap-pd >> text=A helper changed agent settings', prepare, expect: { delegate: 409 },
     open: async (page, ctx) => {
-      const own = await page.evaluate(() => fetch('/mobile/api/sessions').then(answer => answer.json())).then(data => data.sessions[0].tmux_session)
-      await page.route('**/mobile/api/projects/marks', route => route.fulfill({ json: { [own]: { project: P, revision: 1, context: false, stale: [] } } }))
-      await page.reload()
       const bodies = []
       await page.route('**/mobile/api/delegate', route => { bodies.push(route.request().postDataJSON()); return route.fulfill({ status: 409, json: { error: 'A helper changed agent settings in this job.' } }) })
-      await open(page, ctx)
-      await page.locator('.cap-job').first().click()
-      await page.getByRole('button', { name: 'Open as a tab' }).click()
+      await openJob(page, ctx, 'Pin and Settings')
+      await page.getByRole('button', { name: 'More for this helper' }).click(); await page.getByRole('menuitem', { name: /^Open as a tab/ }).click()
       await page.locator('.cap-panel').getByText('A helper changed agent settings').waitFor()
-      if (bodies.length !== 1 || bodies[0].captain_job !== 1 || 'message' in bodies[0] || 'cwd' in bodies[0]) throw new Error('Wrong request: ' + JSON.stringify(bodies))
+      if (bodies.length !== 1 || bodies[0].captain_job !== 2 || 'message' in bodies[0] || 'cwd' in bodies[0]) throw new Error('Wrong request: ' + JSON.stringify(bodies))
     } },
   'project-captain': { about: 'Captain in the settings of one project: two repositories and the workflows', landmark: '.project-menu[open] .pm-parts >> text=Workflows',
     prepare: page => page.route('**/mobile/api/captain', route => route.fulfill({ json: { ...state, projects: { ...state.projects, [OTHER]: { ...state.projects[P], name: 'Garden', off: ['review'],
@@ -250,27 +306,33 @@ module.exports = {
       await menu.getByRole('button', { name: /^garden-api/ }).click()
       await menu.locator('.pm-parts').evaluate(node => node.scrollIntoView({ block: 'start' }))
     } },
-  'captain-job': { about: 'One working job, with the live steps of its helper', prepare, landmark: '.captain-page[open] .cap-live',
-    open: async (page, ctx) => { await open(page, ctx); await page.locator('.cap-job').nth(1).click() } },
-  'captain-list': { about: 'The list of projects and jobs', prepare, landmark: '.captain-page[open] .cap-side .cap-row.kid >> nth=0',
-    open: async (page, ctx) => { await open(page, ctx); if (ctx.phone) await page.locator('.cap-menu').click() } },
-  'captain-send': { about: 'Send to Captain in the + menu of a normal tab', prepare, expect: { captain: 409 }, landmark: '.attach-menu >> text=Send to Captain',
+  'captain-list': { about: 'Captain and All helpers beside the tabs; the Captain tab itself is not repeated below them', prepare, landmark: '.captain-tabs >> visible=true',
+    open: async (page, ctx) => {
+      await arrange(page)
+      if (ctx.phone) await page.getByRole('button', { name: /^(Open sessions(?:\.|$)|(?:Sessions|Menu|Open menu|Home)$)/ }).first().click()
+      await row(page, ctx, /^All helpers/).waitFor()
+      const nav = page.locator('nav.session-groups').filter({ visible: true }).first()
+      await page.getByRole('button', { name: 'Sessions', exact: true }).filter({ visible: true }).last().click()
+      await nav.getByText('Release notes').first().waitFor()
+      if (await nav.getByText('Captain', { exact: true }).count()) throw new Error('The Captain tab shows twice')
+    } },
+  'captain-send': { about: 'Send to Captain in the + menu of a normal tab', prepare, expect: { message: 409 }, landmark: '.attach-menu >> text=Send to Captain',
     ready: async page => { // Two sends: a refusal keeps the text, a success clears it.
       const box = page.locator('.composer textarea').first(), item = page.getByRole('menuitem', { name: 'Send to Captain', exact: true })
       if (await box.inputValue() !== 'Fix the slow export') throw new Error('The task is not in the box')
       await item.waitFor()
     },
     open: async page => {
+      await arrange(page)
       const box = page.locator('.composer textarea').first(), plus = page.getByRole('button', { name: 'Add photos and files' }).first()
       const item = page.getByRole('menuitem', { name: 'Send to Captain', exact: true }), bodies = []
       let refuse = true
       // The run at the other width left its text as a saved draft. Wait for it, or it loads while this run types.
       const saved = await page.evaluate(() => fetch('/mobile/api/prefs').then(answer => answer.json()).then(data => Object.keys(data.prefs.drafts ?? {}).length))
       if (saved) await page.waitForFunction(() => document.querySelector('.composer textarea')?.value)
-      await page.route('**/mobile/api/captain', route => {
-        if (route.request().method() !== 'POST') return route.fallback()
+      await page.route('**/mobile/api/message', route => {
         bodies.push(route.request().postDataJSON())
-        return refuse ? route.fulfill({ status: 409, json: { error: 'Captain has no project for this tab’s folder. Nothing was sent.' } }) : route.fallback()
+        return refuse ? route.fulfill({ status: 409, json: { error: 'Captain waits for an answer first. Nothing was sent.' } }) : route.fulfill({ json: { ok: true, delivery: 'submitted' } })
       })
       const send = async () => { await box.fill('Fix the slow export'); await plus.click(); await item.click() }
       await send()
@@ -280,10 +342,10 @@ module.exports = {
       await send()
       await page.getByText('Sent to Captain.').first().waitFor()
       if (await box.inputValue()) throw new Error('A sent task stayed in the box')
-      if (bodies.length !== 2 || bodies.some(body => body.action !== 'send' || body.text !== 'Fix the slow export' || !body.folder)) throw new Error('Wrong request: ' + JSON.stringify(bodies))
+      if (bodies.length !== 2 || bodies.some(body => body.session !== '%991' || !body.message.startsWith('Fix the slow export\n\n(Sent from the tab “'))) throw new Error('Wrong request: ' + JSON.stringify(bodies))
       await box.fill('Fix the slow export'); await plus.click()
     } },
-  'captain-settings': { about: 'The switches in Settings', prepare, landmark: 'dialog.preferences[open] >> text=/^tether$/',
+  'captain-settings': { about: 'The switches in Settings', prepare, landmark: 'dialog.preferences[open] >> text=/^garden$/',
     open: async (page, ctx) => {
       if (ctx.phone) await page.getByRole('button', { name: /^(Open sessions(?:\.|$)|(?:Sessions|Menu|Open menu|Home)$)/ }).first().click()
       await page.getByRole('button', { name: 'Settings', exact: true }).first().click()

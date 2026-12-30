@@ -17,9 +17,10 @@ function harness() {
     },
     useRef(initial) { const id = cursor++; return slots[id] ??= { current: initial } },
     useId() { const id = cursor++; return slots[id] ??= `fixture-${id}` },
+    useContext: () => null,
     useEffect(fn, deps) {
       const id = cursor++, old = slots[id]
-      if (!old || deps.some((dep, at) => dep !== old.deps[at])) pending.push(() => { old?.cleanup?.(); slots[id] = { deps, cleanup: fn() } })
+      if (!old || !deps || deps.some((dep, at) => dep !== old.deps[at])) pending.push(() => { old?.cleanup?.(); slots[id] = { deps, cleanup: fn() } })
     },
     useCallback(fn, deps) {
       const id = cursor++, old = slots[id]
