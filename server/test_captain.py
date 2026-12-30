@@ -480,6 +480,51 @@ class FlowTests(CaptainBase):
                 captain.git(job['folder'], 'commit', '-qm', 'no link')
                 job['base'] = captain.git(job['folder'], 'rev-parse', 'HEAD').strip()
 
+    def test_agent_settings_that_git_does_not_list_open_no_tab(self):
+        sha = self.git('rev-parse', 'HEAD').strip()
+        for name in ('.gemini', 'vendor/x'):  # submodules without content
+            self.git('update-index', '--add', '--cacheinfo', f'160000,{sha},{name}')
+        latin = os.fsencode(self.repo) + b'/caf\xe9'
+        with open(latin, 'w'):
+            pass
+        self.git('add', os.fsdecode(b'caf\xe9'))
+        (self.repo / '.claude').mkdir()
+        (self.repo / '.claude' / 'rule.md').write_text('a')
+        self.git('add', '.claude')
+        self.git('commit', '-qm', 'more')
+        self.begin()
+        folder = Path(self.captain.data['jobs'][0]['folder'])
+
+        def refused(why):
+            with self.assertRaisesRegex(captain.CaptainError, why):
+                self.captain.handoff(1)
+        self.assertEqual(self.captain.handoff(1)[0], str(folder))
+        for name in ('.gemini/settings.json', 'vendor/x/.claude/settings.json', '.claude/settings.local.json'):
+            with self.subTest(name=name):
+                (folder / name).parent.mkdir(parents=True, exist_ok=True)
+                (folder / name).write_text('{}')
+                refused('agent settings')
+                (folder / name).unlink()
+        for path in (folder / '.claude', folder / 'vendor'):  # the agent can still open a file there by its name
+            path.chmod(0o311)
+            try:
+                refused('could not check')
+            finally:
+                path.chmod(0o755)
+        self.assertEqual(self.captain.handoff(1)[0], str(folder))
+        git, link = folder / '.git', (folder / '.git').read_text()
+        git.write_text('gitdir: /elsewhere')
+        refused('could not check')
+        git.write_text(link)
+        (folder / 'vendor' / '.git').mkdir()
+        refused('could not check')
+        (folder / 'vendor' / '.git').rmdir()
+        self.assertEqual(self.captain.handoff(1)[0], str(folder))
+        (folder / '.claude' / 'rule.md').unlink()
+        refused('agent settings')
+        os.mkfifo(folder / '.claude' / 'rule.md')
+        refused('agent settings')
+
     def test_no_tab_opens_when_a_helper_changed_a_script_that_a_setting_runs(self):
         (self.repo / '.claude').mkdir()
         (self.repo / '.claude' / 'settings.json').write_text('{"hooks": "sh ./a.py"}')

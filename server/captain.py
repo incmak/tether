@@ -12,6 +12,7 @@ At most LIMIT helpers or test runs work at once; other jobs wait in a queue. A j
 process. State is one JSON file; a restart puts a job that was working back in the queue at the same step.
 """
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -20,6 +21,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -49,7 +51,7 @@ FLOWS = {
     'review': {'name': 'Review a pull request', 'about': 'A list of problems. Nothing goes to GitHub.', 'steps': ('review',)},
 }
 HELPER = {'plan': 'Builder', 'look': 'Builder', 'build': 'Builder', 'test': 'Tests', 'check': 'Checker', 'review': 'Checker', 'ship': 'Tether'}
-AGENT_FILES = {'.claude', '.codex', '.gemini', '.mcp.json', '.envrc'}  # files that can start a command in a tab
+AGENT_FILES = {'.claude', '.codex', '.gemini', '.agents', '.mcp.json', '.envrc'}  # files that can start a command in a tab
 AGENT_SETTINGS = ('.claude/settings.json', '.claude/settings.local.json', '.mcp.json', '.envrc')
 READ_ONLY = ('plan', 'look')  # steps where the Builder may not write
 LOG = logging.getLogger(__name__)
@@ -159,6 +161,10 @@ def git(folder, *args, timeout=60, errors=None):
     return done.stdout
 
 
+def _unreadable(error):
+    raise RuntimeError(f'Tether cannot read {error.filename}.')
+
+
 def job_git(repo, folder, *args, timeout=60, errors=None):
     """Git in a folder that a helper wrote. Git must read no settings from there: a setting can name a command to run.
     So the folder's .git must still be the link that Tether made, and no other repository may be inside."""
@@ -172,11 +178,55 @@ def job_git(repo, folder, *args, timeout=60, errors=None):
             raise ValueError
     except (OSError, ValueError):
         raise RuntimeError('The job’s folder is no longer its Git worktree.') from None
-    for place, folders, files in os.walk(folder):
+    for place, folders, files in os.walk(folder, onerror=_unreadable):
         if place != str(folder) and '.git' in (*folders, *files):
             raise RuntimeError(f'The job made another Git repository in {os.path.relpath(place, folder)}. Remove it first.')
     return git(folder, '--git-dir', str(target), '--work-tree', str(folder), '-c', 'core.fsmonitor=false',
                '-c', 'core.hooksPath=/dev/null', *args, timeout=timeout, errors=errors)
+
+
+def check_agent_settings(repo, folder, base):
+    """Raise when an agent that starts in this folder could run something that a helper put there.
+
+    A helper controls the whole folder, so Git's list of changes there does not count: it leaves out folders that it cannot
+    read and files in submodules. Tether reads the folder itself. Each file of the agent settings, and each file that they
+    name, must be the one from the base commit."""
+    before = {}
+    for row in git(repo, 'ls-tree', '-r', '-z', base, errors='surrogateescape').split('\0'):
+        if row:
+            about, name = row.split('\t', 1)
+            if about.split()[1] == 'blob':  # not a submodule: a job gets it empty, so each file in it is new
+                before[name] = about.split()[2]
+    found, links = set(), set()
+    for place, folders, files in os.walk(folder, onerror=_unreadable):
+        for name in folders + files:
+            path = os.path.join(place, name)
+            if os.path.islink(path):
+                links.add(os.path.relpath(path, folder))
+            elif name in files:
+                found.add(os.path.relpath(path, folder))
+    settings = {name for name in found | set(before) if _agent_file(name)}
+
+    def same(name):
+        path = os.path.join(folder, name)
+        if name not in before or name not in found or not stat.S_ISREG(os.lstat(path).st_mode):
+            return False
+        data = Path(path).read_bytes()
+        return hashlib.new('sha1' if len(before[name]) == 40 else 'sha256', b'blob %d\0' % len(data) + data).hexdigest() == before[name]
+
+    # A link can lead through others to any file, so Tether does not follow them.
+    if any(map(_agent_file, links)):
+        raise CaptainError(f'The agent settings in this job contain links, so Tether cannot check them. Read {folder} '
+                           'before you start a tab there.', 409)
+    changed = not all(map(same, settings))
+    if not changed:
+        text = '\n'.join((Path(folder) / name).read_text(errors='replace') for name in AGENT_SETTINGS if name in settings)
+
+        def named(name):
+            return name in text and re.search(rf'(?<![\w.-]){re.escape(name)}(?![\w-])', text)
+        changed = any(named(name) and (name in links or not same(name)) for name in found | links | set(before))
+    if changed:
+        raise CaptainError(f'A helper changed agent settings in this job. Read {folder} before you start a tab there.', 409)
 
 
 def origin_of(repo):
@@ -472,22 +522,10 @@ class Captain:
             raise CaptainError('This job has no folder yet. Continue it, or start a tab yourself.', 409)
         # A tab runs outside the box. An agent loads these files when it starts, and they can name commands to run.
         try:
-            touched = [name for args in (('diff', '--name-only', '--no-renames', '-z', job['base']), ('ls-files', '-o', '-z'))
-                       for name in self._git(job, *args).split('\0')]
-            links = [row.partition('\t')[2] for row in self._git(job, 'ls-files', '-s', '-z').split('\0') if row.startswith('120000')]
+            self._git(job, 'rev-parse', 'HEAD')  # refuses another .git: its settings can name commands too
+            check_agent_settings(job['repo'], job['folder'], job['base'])
         except (OSError, RuntimeError, subprocess.SubprocessError):
             raise CaptainError('Tether could not check this job’s folder, so it opens no tab there.', 409) from None
-        # A link can lead through others to any file that a helper changed. A link that a helper made is in `touched`.
-        if any(set(name.split('/')) & AGENT_FILES for name in links):
-            raise CaptainError(f'The agent settings in this repository contain links, so Tether cannot check them. Read {job["folder"]} '
-                               'before you start a tab there.', 409)
-        named = ''  # a setting that was there before can name a script that the helper changed
-        for name in AGENT_SETTINGS:
-            with contextlib.suppress(OSError):
-                named += (Path(job['folder']) / name).read_text(errors='replace')
-        if any(_agent_file(name) for name in touched) or \
-                any(name and name in named and re.search(rf'(?<![\w.-]){re.escape(name)}(?![\w/-])', named) for name in touched):
-            raise CaptainError(f'A helper changed agent settings in this job. Read {job["folder"]} before you start a tab there.', 409)
         done = '\n'.join(f'- {row["who"]}: {row["text"]}' for row in job['events'][-12:])
         parts = [f'Go on with this job. A Captain helper worked on it in this folder, on the branch {job["branch"]}. '
                  'Captain does not work on it any more. Read the changes first: some can be uncommitted.',
