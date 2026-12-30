@@ -63,7 +63,7 @@ import type { SlotControls } from './Chat'
 import { RecentStrip, SlotPicker, Workspace } from './Workspace'
 import { RecentTabs } from './RecentTabs'
 import { RecentChooser } from './RecentChooser'
-import { dismissRecent, recordRecent, removeRecent, reorderRecent, shownRecent, syncRecentOrder, undismissRecent } from './recentTabs'
+import { dismissRecent, dropClosed, recordRecent, removeRecent, reorderRecent, shownRecent, syncRecentOrder, undismissRecent } from './recentTabs'
 import { Inbox } from './Inbox'
 import { inboxItems } from './needs'
 import { AskChips, OldestButton, WaitingBox } from './Attention'
@@ -591,7 +591,6 @@ function App() {
   const view = wide ? deskView : null
   const savedLayouts = useSavedLayouts(api, !!view)
   const shownPaneId = openId
-  const dataLoaded = !!data
   const desked = !!view
   const tabPickControls = useMemo<TabPickControls>(() => ({
     picked: new Set(tabPick.ids), choosing,
@@ -1532,15 +1531,19 @@ function App() {
     const archivedSessions = new Set(sessions.filter(session => isArchived(session, prefs.archived)).map(session => session.id))
     return orderedSessions.flatMap(session => session.panes).filter(item => item.id === shownPaneId || !archivedSessions.has(item.tmux_session))
   }, [orderedSessions, sessions, prefs.archived, shownPaneId])
+  const knownTabs = useRef<ReadonlyMap<string, string | null>>(undefined)
   useEffect(() => {
-    if (!compactChrome || !dataLoaded) return
+    if (!compactChrome || !paneThreads.size) return
+    const known = knownTabs.current
+    knownTabs.current = paneThreads
     update(current => {
-      const recentDismissed = shownPaneId ? undismissRecent(current.recentDismissed, shownPaneId, paneThreadsRef.current) : current.recentDismissed
-      let recentTabs = openRecentPanes.length ? syncRecentOrder(current.recentTabs, openRecentPanes, recentDismissed) : current.recentTabs
-      if (shownPaneId) recentTabs = recordRecent(recentTabs, shownPaneId, paneThreadsRef.current)
+      let recentDismissed = dropClosed(current.recentDismissed, paneThreads, known)
+      if (shownPaneId) recentDismissed = undismissRecent(recentDismissed, shownPaneId)
+      let recentTabs = syncRecentOrder(dropClosed(current.recentTabs, paneThreads, known), openRecentPanes, recentDismissed)
+      if (shownPaneId) recentTabs = recordRecent(recentTabs, shownPaneId)
       return recentTabs === current.recentTabs && recentDismissed === current.recentDismissed ? {} : { recentTabs, recentDismissed }
     })
-  }, [compactChrome, dataLoaded, openRecentPanes, shownPaneId, update])
+  }, [compactChrome, openRecentPanes, paneThreads, shownPaneId, update])
   const recentTabs = sharedTabs || (view && recentOpen) ? {
     panes: shownRecent(prefs.recentTabs, scopeId ? openRecentPanes.filter(item => scopeId.has(item.tmux_session)) : openRecentPanes, prefs.archivedTabs, shownPaneId, prefs.recentDismissed), selected: shownPaneId, sessions,
     onOpen: openPane, onRemove: askRemoveRecent, source: paneSource,
@@ -1553,7 +1556,7 @@ function App() {
     const nextId = idx >= 0 ? (list[idx + 1] ?? list[idx - 1]) : undefined
     update(current => ({
       recentTabs: removeRecent(current.recentTabs, id),
-      recentDismissed: dismissRecent(current.recentDismissed, id, paneThreads),
+      recentDismissed: dismissRecent(current.recentDismissed, id),
     }))
     requestAnimationFrame(() => {
       const stripEl = recentStrip()

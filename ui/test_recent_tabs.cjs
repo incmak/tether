@@ -11,23 +11,26 @@ function load(name, deps = {}) {
   }).outputText, { exports, require: source => deps[source] })
   return exports
 }
-const { RECENT_MAX, dismissRecent, paneOrderNumber, recordRecent, removeRecent, reorderRecent, shownRecent, syncRecentOrder, undismissRecent } = load('recentTabs', { './tabArchive': load('tabArchive') })
+const { RECENT_MAX, dismissRecent, dropClosed, paneOrderNumber, recordRecent, removeRecent, reorderRecent, shownRecent, syncRecentOrder, undismissRecent } = load('recentTabs', { './tabArchive': load('tabArchive') })
 
 const list = ['a', 'gone', 'b']
 const live = new Set(['a', 'b', 'c'])
-assert.deepEqual([...recordRecent(list, 'c', live)], ['c', 'a', 'b'], 'new id first, gone id dropped')
-assert.equal(recordRecent(list, 'b', live), list, 'reopening a listed id preserves the list and its reference')
+assert.deepEqual([...recordRecent(list, 'c')], ['c', 'a', 'gone', 'b'], 'new id first, saved ids stay')
+assert.equal(recordRecent(list, 'b'), list, 'reopening a listed id preserves the list and its reference')
 assert.deepEqual([...removeRecent(list, 'a')], ['gone', 'b'])
 assert.deepEqual([...removeRecent(list, 'absent')], list)
 assert.deepEqual([...removeRecent(['a', 'a'], 'a')], [])
-assert.deepEqual([...dismissRecent(['gone', 'a'], 'b', live)], ['a', 'b'], 'dismiss prunes gone ids and appends id')
-assert.deepEqual([...undismissRecent(['a', 'b'], 'a', live)], ['b'], 'undismiss removes id')
+assert.deepEqual([...dismissRecent(['b', 'other', 'a'], 'b')], ['other', 'a', 'b'], 'dismiss keeps other ids and appends id once')
+assert.deepEqual([...undismissRecent(['a', 'b'], 'a')], ['b'], 'undismiss removes id')
 const stableDismissed = ['a']
-assert.equal(undismissRecent(stableDismissed, 'b', live), stableDismissed, 'undismiss returns same reference when unchanged')
+assert.equal(undismissRecent(stableDismissed, 'b'), stableDismissed, 'undismiss returns same reference when unchanged')
+assert.deepEqual([...dropClosed(list, live)], ['a', 'b'], 'the first look drops every closed tab')
+assert.deepEqual([...dropClosed(list, live, new Set(['a', 'gone']))], ['a', 'b'], 'a tab this window saw close is dropped')
+assert.equal(dropClosed(list, live, new Set(['a', 'b'])), list, 'a tab this window never knew stays')
 assert.equal(RECENT_MAX, 30)
 assert.equal(paneOrderNumber('%2108'), 2108)
 assert.equal(paneOrderNumber('other'), -1)
-assert.deepEqual([...recordRecent([], 'first', new Set(['first']))], ['first'])
+assert.deepEqual([...recordRecent([], 'first')], ['first'])
 
 const pane = (id, extra = {}) => ({ id, dir: '/fixture', thread: id, ...extra })
 const openPanes = [pane('%10'), pane('%25'), pane('%3'), pane('%99', { task: '%10' })]
@@ -36,6 +39,19 @@ const seeded = ['%25', '%10', '%3']
 assert.equal(syncRecentOrder(seeded, openPanes), seeded, 'sync returns same reference when unchanged')
 assert.deepEqual([...syncRecentOrder(seeded, [...openPanes, pane('%40')])], ['%40', '%25', '%10', '%3'], 'new pane prepends without shifting existing order')
 assert.deepEqual([...syncRecentOrder(seeded, openPanes, ['%10'])], ['%25', '%3'], 'sync drops dismissed panes')
+// B1994: windows that know different tabs share one list. It must settle, whichever window looks first.
+for (const views of [[[1, 2, 3], [1, 2]], [[1, 2], [1, 2, 3]], [[1, 2, 4], [1, 3, 5], [6]]]) {
+  const windows = views.map(ids => ({ panes: ids.map(id => pane('%' + id)), known: undefined }))
+  let shared = [], writes = 0
+  for (let round = 0; round < 50; round++) for (const window of windows) {
+    const now = new Set(window.panes.map(item => item.id))
+    const next = syncRecentOrder(dropClosed(shared, now, window.known), window.panes)
+    window.known = now
+    if (next !== shared) { shared = next; writes++ }
+  }
+  assert.deepEqual([...shared].sort(), [...new Set(views.flat())].sort().map(id => '%' + id), 'every tab of every window is saved')
+  assert.ok(writes <= 2 * windows.length, 'the windows stop writing, got ' + writes)
+}
 assert.deepEqual([...reorderRecent(['%25', '%10', '%3'], ['%3', '%25', '%10'])], ['%3', '%25', '%10'], 'reorder commits drag order')
 
 const panes = [pane('a'), pane('b'), pane('c'), pane('d'), pane('child', { task: 'b' })]

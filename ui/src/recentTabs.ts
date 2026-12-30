@@ -16,36 +16,45 @@ function byLastOpened(a: Pane, b: Pane): number {
   return (b.since ?? 0) - (a.since ?? 0)
 }
 
-export function recordRecent(list: string[], id: string, liveIds: { has(id: string): boolean }): string[] {
-  if (list.includes(id)) return list
-  return [id, ...list.filter(item => liveIds.has(item))]
+type Ids = { has(id: string): boolean }
+
+/**
+ * Drop the tabs that closed. All windows of a browser share the saved lists, and a hidden window can know older or
+ * newer tabs than this one. So a tab this window never knew stays; `known` is what it knew before, or undefined on
+ * its first look, when its tab list is fresh.
+ */
+export function dropClosed(list: string[], live: Ids, known?: Ids): string[] {
+  const next = list.filter(id => live.has(id) || (known !== undefined && !known.has(id)))
+  return next.length === list.length ? list : next
+}
+
+export function recordRecent(list: string[], id: string): string[] {
+  return list.includes(id) ? list : [id, ...list]
 }
 
 export function removeRecent(list: string[], id: string): string[] {
   return list.filter(item => item !== id)
 }
 
-export function dismissRecent(list: string[], id: string, liveIds?: { has(id: string): boolean }): string[] {
-  const kept = liveIds ? list.filter(item => item !== id && liveIds.has(item)) : list.filter(item => item !== id)
-  return [...kept, id]
+export function dismissRecent(list: string[], id: string): string[] {
+  return [...list.filter(item => item !== id), id]
 }
 
-export function undismissRecent(list: string[], id: string, liveIds?: { has(id: string): boolean }): string[] {
-  if (!list.includes(id) && (!liveIds || list.every(item => liveIds.has(item)))) return list
-  return list.filter(item => item !== id && (!liveIds || liveIds.has(item)))
+export function undismissRecent(list: string[], id: string): string[] {
+  return list.includes(id) ? list.filter(item => item !== id) : list
 }
 
 /**
  * Keep the user's saved tab order stable while seeding/prepending genuinely new open tabs
- * in last-opened order. Clicking an already-open tab never moves it.
+ * in last-opened order. Clicking an already-open tab never moves it. It keeps saved tabs that `panes` does not have:
+ * if each window removed them, two windows with different tabs would rewrite the shared list without end (B1994).
  */
 export function syncRecentOrder(list: string[], panes: Pane[], dismissed: string[] = []): string[] {
-  const live = new Set(panes.map(pane => pane.id))
   const hidden = new Set(dismissed)
   const kept: string[] = []
   const seen = new Set<string>()
   for (const id of list) {
-    if (!seen.has(id) && live.has(id) && !hidden.has(id)) {
+    if (!seen.has(id) && !hidden.has(id)) {
       seen.add(id)
       kept.push(id)
     }
