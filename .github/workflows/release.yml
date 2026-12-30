@@ -39,6 +39,9 @@ jobs:
           (cd artifacts && sha256sum "tether-$version.tar.gz" > SHA256SUMS)
           if [ -f "docs/releases/$GITHUB_REF_NAME.md" ]; then
             cp "docs/releases/$GITHUB_REF_NAME.md" artifacts/release-notes.md
+          elif [[ "$GITHUB_REF_NAME" != *-rc* ]]; then
+            echo "docs/releases/$GITHUB_REF_NAME.md is missing: a stable release needs written notes" >&2
+            exit 1
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

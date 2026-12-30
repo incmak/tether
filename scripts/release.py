@@ -122,6 +122,19 @@ def resolve_commit(root, ref):
                root, capture=True)
 
 
+def notes_problem(root, sha, version):
+    """Why the notes stop this release, or '' when they do not. A prerelease needs no written notes."""
+    path = f'docs/releases/v{version}.md'
+    if '-rc' in version:
+        return ''
+    if subprocess.run(['git', 'cat-file', '-e', f'{sha}^{{commit}}'], cwd=root, capture_output=True).returncode:
+        return f'not checked: commit {sha[:7]} is not in this repository; run: git fetch origin'
+    shown = subprocess.run(['git', 'show', f'{sha}:{path}'], cwd=root, text=True, capture_output=True)
+    if shown.returncode or not shown.stdout.strip():
+        return f'{path} is missing at {sha[:7]}; write what changed for users, as in the earlier files there, and push it'
+    return ''
+
+
 def check_release(root, args, tag):
     """Read the current origin branch and tag without updating local refs."""
     local_tag = run(['git', 'tag', '--list', tag], root, capture=True)
@@ -153,6 +166,10 @@ def check_release(root, args, tag):
         print('CI: not checked')
         return 1
     print(f'Base: {sha}')
+    notes = notes_problem(root, sha, args.version)
+    print(f"Notes: {notes or 'ready'}")
+    if notes and not notes.startswith('not checked'):
+        free = False
     if args.local_checks:
         print('CI: not required with --local-checks')
     else:
@@ -283,6 +300,9 @@ def main():
             if run(['git', 'tag', '--list', tag], root, capture=True):
                 raise RuntimeError(f'tag {tag} already exists locally')
             sha = resolve_commit(root, args.ref)
+            notes = notes_problem(root, sha, args.version)
+            if notes:
+                raise RuntimeError(f'release notes: {notes}')
         verified = VERIFIED
         if not args.local_checks:
             with phase(timings, 'CI check'):

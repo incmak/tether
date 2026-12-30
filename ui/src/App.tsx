@@ -10,7 +10,7 @@ import { takeBootSessions } from './boot'
 import type { Api, Pane, PastChat, SessionsData } from './api'
 import { AutoResumeNotice } from './AutoResumeNotice'
 import { ReleaseNotesDialog, UpdateReadyBanner } from './ReleaseNotes'
-import { bareVersion, displayVersion, fetchReleaseNotes, findRelease, parseReleaseMarkdown, type ReleaseEntry } from './releaseNotes'
+import { bareVersion, displayVersion, fetchReleaseNotes, fetchUpdates, findRelease, newUpdates, parseReleaseMarkdown, type ReleaseEntry, type UpdateItem } from './releaseNotes'
 import { anchorOf, useModal, usePolling } from './hooks'
 import { startTrial } from './lookTrial'
 import { TrialBar } from './TrialBar'
@@ -370,6 +370,7 @@ function App() {
   const [updateDismissed, setUpdateDismissed] = useState(false)
   const [updateVersion, setUpdateVersion] = useState('')
   const [updateRelease, setUpdateRelease] = useState<ReleaseEntry | null>(null)
+  const [updateItems, setUpdateItems] = useState<UpdateItem[] | null>(null)
   const [updateReleaseLoading, setUpdateReleaseLoading] = useState(false)
   const [releaseNotesOpen, setReleaseNotesOpen] = useState(false)
   const latestAssetRef = useRef<string | null>(null)
@@ -384,7 +385,9 @@ function App() {
     void Promise.all([
       request<{ current?: string; latest?: string | null; url?: string; notes?: string }>('update').catch(() => null),
       fetchReleaseNotes(),
-    ]).then(([info, manifest]) => {
+      fetchUpdates(),
+    ]).then(([info, manifest, changes]) => {
+      setUpdateItems(newUpdates(changes))
       const serverVersion = bareVersion(info?.current)
       const changedVersion = Boolean(serverVersion && bootVersionRef.current && serverVersion !== bootVersionRef.current)
       const matched = serverVersion ? findRelease(manifest, serverVersion) : null
@@ -1939,13 +1942,16 @@ function App() {
     {agentsPage && <AgentsPage api={api} sessions={agentsPage === 'message' ? sessions : scopedSessions} seen={prefs.seen} selected={readingId} onOpen={openPane} onMarkRead={markRead} startMessaging={agentsPage === 'message'} onClose={() => setAgentsPage(false)} />}
     {updated && !updateDismissed && <UpdateReadyBanner
       release={updateVersion ? updateRelease : null}
+      updates={updateItems}
       versionLabel={updateVersion}
-      onDetails={() => { if (!updateRelease && !updateReleaseLoading) loadUpdateRelease(); setReleaseNotesOpen(true) }}
+      onDetails={() => { if ((!updateRelease || !updateItems) && !updateReleaseLoading) loadUpdateRelease(); setReleaseNotesOpen(true) }}
       onReload={reload}
       onDismiss={() => setUpdateDismissed(true)} />}
     {releaseNotesOpen && <ReleaseNotesDialog
       open={releaseNotesOpen}
-      release={updateRelease}
+      release={updateVersion ? updateRelease : null}
+      updates={{ title: 'Changes in this update', items: (updateItems ?? []).filter(item => !updateVersion || !item.released) }}
+      emptyText={updateVersion ? undefined : updateItems ? 'This update has internal changes only. It lists nothing that you would notice.' : 'The list of changes did not load. Close this and open Details again.'}
       loading={updateReleaseLoading}
       actionLabel="Reload now"
       onAction={reload}

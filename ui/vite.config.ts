@@ -43,6 +43,38 @@ const commitStamp: Plugin = {
   writeBundle(options) { if (options.dir && stamp) writeFileSync(resolve(options.dir, '.build-commit'), JSON.stringify(stamp) + '\n') },
 }
 
+// B1978: what each update changes, in plain words. A commit that changes something a user can notice has a line
+// "What's new: SENTENCE" for each change (AGENTS.md). The build writes the newest ones to updates.json, with the notes of
+// the release that it contains (docs/releases/). The page also holds the ids (src/releaseNotes.ts), so an open page
+// can tell which changes are new to it. `released`: the last version already has the change.
+const UPDATES_KEPT = 60
+export function updateNotes(root: string, git: Git = args => execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })) {
+  const read = (file: string) => { try { return readFileSync(resolve(root, '..', file), 'utf8') } catch { return '' } }
+  const version = read('VERSION').trim()
+  let date = ''
+  let updates: { id: string; date: string; text: string; released: boolean }[] | null = null
+  try {
+    const [bump, bumped] = git(['log', '-1', '--format=%H %cs', '--', ':/VERSION']).trim().split(' ')
+    const log = (range: string) => git(['log', `-${UPDATES_KEPT}`, "--grep=^What's new: ", '--format=%h%x1f%cs%x1f%B%x1e', '--abbrev=12', range])
+      .split('\x1e').map(record => record.trim().split('\x1f')).filter(parts => parts.length === 3)
+    const since = new Set(log(bump ? `${bump}..HEAD` : 'HEAD').map(([id]) => id))
+    updates = log('HEAD').flatMap(([id, day, message]) => [...message.matchAll(/^What's new: +(.+)$/gm)]
+      .map(line => ({ id, date: day, text: line[1].trim(), released: !since.has(id) }))).slice(0, UPDATES_KEPT)
+    date = bumped ?? ''
+  } catch { /* Not a git checkout: the page says that the list is not available. */ }
+  return { release: version ? { version, date, notes: read(`docs/releases/v${version}.md`) } : null, updates }
+}
+const whatsNew: Plugin = {
+  name: 'whats-new',
+  config(config) {
+    const notes = updateNotes(resolve(config.root ?? '.'))
+    updatesJson = JSON.stringify(notes)
+    return { define: { __TETHER_UPDATES__: JSON.stringify([...new Set(notes.updates?.map(item => item.id))]) } }
+  },
+  generateBundle() { this.emitFile({ type: 'asset', fileName: 'updates.json', source: updatesJson }) },
+}
+let updatesJson = ''
+
 // B1765: `pnpm store status` reads and hashes every installed package file, about 1 GB here. With a cold disk cache it
 // takes 9 s on an idle disk and more when other work reads the disk, so this limit only stops a hung pnpm.
 const PNPM_LIMIT_S = 120
@@ -250,7 +282,7 @@ const usageWords: Plugin = {
 
 export default defineConfig({
   base: '/chat/',
-  plugins: [liveGuard, commitStamp, depsVerified, uiNames(), react(), tailwindcss(), vadAssets, bodyStylesheet, panelManifest, shellManifest, brotliAssets, usageWords],
+  plugins: [liveGuard, commitStamp, whatsNew, depsVerified, uiNames(), react(), tailwindcss(), vadAssets, bodyStylesheet, panelManifest, shellManifest, brotliAssets, usageWords],
   build: {
     rollupOptions: { output: { manualChunks: (id, { getModuleInfo }) => vendorChunk(id, getModuleInfo, vendorSeen) } },
   },

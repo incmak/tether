@@ -159,15 +159,60 @@ export function findRelease(manifest: ReleaseNotesManifest | null, version?: str
   return manifest.releases.find(entry => bareVersion(entry.version) === latest) ?? manifest.releases[0]
 }
 
-export async function fetchReleaseNotes(signal?: AbortSignal): Promise<ReleaseNotesManifest | null> {
+async function fetchJson(url: string, signal?: AbortSignal): Promise<unknown> {
   try {
-    const response = await fetch('/chat/release-notes.json', { cache: 'no-store', signal })
-    if (!response.ok) return null
-    const data: unknown = await response.json()
-    return normalizeManifest(data)
+    const response = await fetch(url, { cache: 'no-store', signal })
+    return response.ok ? await response.json() : null
   } catch {
     return null
   }
+}
+
+/** The bundled notes, plus the notes of the release that the build contains (docs/releases/) when the bundle has none. */
+export async function fetchReleaseNotes(signal?: AbortSignal): Promise<ReleaseNotesManifest | null> {
+  const [bundled, build] = await Promise.all([fetchJson('/chat/release-notes.json', signal), fetchJson('/chat/updates.json', signal)])
+  return withBuildRelease(normalizeManifest(bundled), build)
+}
+
+export function withBuildRelease(manifest: ReleaseNotesManifest | null, build: unknown): ReleaseNotesManifest | null {
+  const release = (build as { release?: Record<string, unknown> } | null)?.release
+  const version = typeof release?.version === 'string' ? bareVersion(release.version) : ''
+  const notes = typeof release?.notes === 'string' ? release.notes : ''
+  if (!version || !notes.trim() || (manifest && findRelease(manifest, version))) return manifest
+  const entry = parseReleaseMarkdown(version, notes, `https://github.com/incmak/tether/releases/tag/v${version}`)
+  if (typeof release?.date === 'string' && release.date) entry.date = release.date
+  return { latest: entry.version, releases: [entry, ...(manifest?.releases ?? [])] }
+}
+
+/** One change that a user can notice, from a "What's new:" line in a commit. */
+export interface UpdateItem {
+  id: string
+  date: string
+  text: string
+  released: boolean
+}
+
+export function normalizeUpdates(raw: unknown): UpdateItem[] | null {
+  const list = (raw as { updates?: unknown } | null)?.updates
+  if (!Array.isArray(list)) return null
+  return list.filter((item: Partial<UpdateItem> | null): item is UpdateItem =>
+    typeof item?.id === 'string' && typeof item.date === 'string' && typeof item.text === 'string' && item.text.trim() !== '')
+}
+
+/** The changes in the build on the server, newest first. null: the list is not available. */
+export async function fetchUpdates(): Promise<UpdateItem[] | null> {
+  return normalizeUpdates(await fetchJson('/chat/updates.json'))
+}
+
+/** The changes that the open page does not contain. Compares ids, because a merge can add a commit with an older date. */
+export function newUpdates(updates: UpdateItem[] | null, have: string[] = __TETHER_UPDATES__): UpdateItem[] | null {
+  return updates && updates.filter(item => !have.includes(item.id))
+}
+
+export function updatesByDate(updates: UpdateItem[]): { date: string; items: string[] }[] {
+  const days = new Map<string, string[]>()
+  for (const { date, text } of updates) days.set(date, [...(days.get(date) ?? []), text])
+  return [...days].sort(([a], [b]) => b.localeCompare(a)).map(([date, items]) => ({ date, items }))
 }
 
 /** Parse simple inline **bold** and `code` spans safely into structured runs (no HTML injection). */

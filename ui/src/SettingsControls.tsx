@@ -8,7 +8,7 @@ import { ExternalLink } from 'lucide-react'
 import { framed } from './HostView'
 import { useHost } from './host'
 import { ReleaseNotesDialog } from './ReleaseNotes'
-import { fetchReleaseNotes, findRelease, parseReleaseMarkdown, type ReleaseEntry } from './releaseNotes'
+import { fetchReleaseNotes, fetchUpdates, findRelease, parseReleaseMarkdown, type ReleaseEntry, type UpdateItem } from './releaseNotes'
 
 type Delivery = 'sound' | 'silent' | 'off'
 type Priority = 'urgent' | 'important' | 'low'
@@ -158,6 +158,7 @@ export function SystemSettings({ api, onReload }: { api: Api; onReload: () => vo
   const [error, setError] = useState('')
   const [notesOpen, setNotesOpen] = useState(false)
   const [notesEntry, setNotesEntry] = useState<ReleaseEntry | null>(null)
+  const [notesUpdates, setNotesUpdates] = useState<UpdateItem[]>([])
   const [notesLoading, setNotesLoading] = useState(false)
   useEffect(() => {
     let live = true
@@ -166,13 +167,15 @@ export function SystemSettings({ api, onReload }: { api: Api; onReload: () => vo
   }, [api])
   const openReleaseNotes = () => {
     setNotesOpen(true)
+    setNotesUpdates([])
     if (status?.available && status.latest && status.notes?.trim()) {
       setNotesEntry(parseReleaseMarkdown(status.latest, status.notes, status.url))
       setNotesLoading(false)
       return
     }
     setNotesLoading(true)
-    void fetchReleaseNotes().then(manifest => {
+    void Promise.all([fetchReleaseNotes(), fetchUpdates()]).then(([manifest, changes]) => {
+      if (!status?.available) setNotesUpdates((changes ?? []).filter(item => !item.released))
       const target = status?.available && status.latest ? status.latest : status?.current
       const entry = target ? findRelease(manifest, target) : null
       if (entry) {
@@ -193,6 +196,6 @@ export function SystemSettings({ api, onReload }: { api: Api; onReload: () => vo
       <div className="switch-row"><span><strong>Updates</strong><small>{status ? `Version ${status.current} · ${status.mode === 'off' ? 'Checks off' : status.checking ? 'Checking…' : status.available ? `${status.latest} available` : status.latest ? 'Up to date' : 'No release data'}` : <><Bone w="12em" /><span className="sk-label" role="status">Checking the version…</span></>}</small></span><button type="button" className="secondary" aria-haspopup="dialog" onClick={openReleaseNotes}>{status?.available ? 'Release notes' : 'What’s new'}</button></div>
       <div className="switch-row"><span><strong>Reload Tether</strong><small>Unsent drafts stay.</small></span><button type="button" className="secondary" onClick={onReload}>Reload</button></div>
     </section>
-    {notesOpen && <ReleaseNotesDialog open={notesOpen} release={notesEntry} loading={notesLoading} onClose={() => setNotesOpen(false)} />}
+    {notesOpen && <ReleaseNotesDialog open={notesOpen} release={notesEntry} updates={{ title: 'Small updates since this release', items: notesUpdates }} loading={notesLoading} onClose={() => setNotesOpen(false)} />}
   </>
 }

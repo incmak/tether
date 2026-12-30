@@ -46,6 +46,8 @@ class ReleaseTest(unittest.TestCase):
         (self.repo / 'server').mkdir()
         (self.repo / 'ui/keep').write_text('')
         (self.repo / 'server/keep').write_text('')
+        (self.repo / 'docs/releases').mkdir(parents=True)
+        (self.repo / 'docs/releases/v0.0.2.md').write_text('# Tether v0.0.2\n')
         git(self.repo, 'add', '-A')
         git(self.repo, 'commit', '-q', '-m', 'start')
         git(self.repo, 'push', '-q', 'origin', 'HEAD:main')
@@ -332,13 +334,25 @@ class ReleaseTest(unittest.TestCase):
         remote_sha = git(self.origin, 'rev-parse', 'main')
         self.ci_responses = [[self.ci_run()]]
         self.assertEqual(self.release('0.0.2', '--check', fast=True), 0, self.errors)
-        self.assertEqual(self.output.splitlines()[:4], [
+        self.assertEqual(self.output.splitlines()[:5], [
             'Version: 0.0.2 valid', 'Tag: v0.0.2 free locally, free on origin', f'Base: {remote_sha}',
+            f'Notes: not checked: commit {remote_sha[:7]} is not in this repository; run: git fetch origin',
             f'CI: success {RUN_URL}',
         ])
         self.assertFalse(any(args[:2] == ('git', 'fetch') for args in self.commands))
         self.assertEqual(git(self.repo, 'rev-parse', 'origin/main'), local_sha)
         self.assert_no_release_writes()
+
+    def test_a_stable_release_without_written_notes_is_refused(self):
+        self.assertEqual(self.release('0.0.3', '--no-push'), 1)
+        self.assertIn('docs/releases/v0.0.3.md is missing', self.errors)
+        self.assert_no_release_writes()
+        self.ci_responses = [[self.ci_run()]]
+        self.assertEqual(self.release('0.0.3', '--check', fast=True), 1)
+        self.assertIn('Notes: docs/releases/v0.0.3.md is missing', self.output)
+
+    def test_a_prerelease_needs_no_written_notes(self):
+        self.assertEqual(self.release('0.0.3-rc.1', '--no-push'), 0, self.errors)
 
     def test_check_reports_running_ci_without_waiting(self):
         self.ci_responses = [[self.ci_run('in_progress', None)]]

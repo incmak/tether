@@ -202,6 +202,17 @@ dialog.release-notes-dialog::backdrop {
   color: var(--muted);
 }
 
+.rn-updates {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.rn-updates + .rn-intro {
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+
 .rn-intro {
   display: flex;
   flex-direction: column;
@@ -439,6 +450,7 @@ dialog.release-notes-dialog::backdrop {
   gap: 16px;
 }
 
+.rn-section h3,
 .rn-section h4 {
   margin: 0 0 8px;
   font-size: 12px;
@@ -451,6 +463,7 @@ dialog.release-notes-dialog::backdrop {
 .rn-section ul {
   margin: 0;
   padding-left: 18px;
+  list-style: disc;
   display: flex;
   flex-direction: column;
   gap: 7px;

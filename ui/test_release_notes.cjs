@@ -94,4 +94,25 @@ const hostile = rn.parseReleaseMarkdown(
 )
 assert.equal(hostile.highlights[0].screenshots, undefined)
 
+// 7. The build's own release fills a gap in the bundled notes, so Settings always has notes for the current version
+const buildNotes = { release: { version: '0.5.0', date: '2026-12-29', notes: fs.readFileSync(path.join(REPO, 'docs/releases/v0.5.0.md'), 'utf8') } }
+const filled = rn.withBuildRelease(manifest, buildNotes)
+assert.equal(rn.findRelease(filled, '0.5.0').highlights.length, 2)
+assert.equal(rn.findRelease(filled, '0.5.0').date, '2026-12-29')
+assert.equal(rn.withBuildRelease(manifest, { release: { version: '0.4.0', notes: '# Other' } }), manifest)
+assert.equal(rn.withBuildRelease(manifest, null), manifest)
+assert.equal(rn.withBuildRelease(null, buildNotes).latest, 'v0.5.0')
+
+// 8. Small updates: only changes that the open page does not have, also when a merge puts one below a known change
+const plain = value => JSON.parse(JSON.stringify(value))
+const list = rn.normalizeUpdates({ updates: [
+  { id: 'c', date: '2026-12-30', text: 'C', released: false }, { id: 'b', date: '2026-12-29', text: 'B', released: false },
+  { id: 'a', date: '2026-12-30', text: 'A', released: false }, { id: 'x', date: 5 }, null] })
+assert.equal(list.length, 3)
+assert.deepEqual(plain(rn.newUpdates(list, ['b']).map(item => item.id)), ['c', 'a'])
+assert.deepEqual(plain(rn.newUpdates(list, ['a', 'b', 'c'])), [])
+assert.equal(rn.newUpdates(null, []), null)
+assert.equal(rn.normalizeUpdates({ updates: null }), null)
+assert.deepEqual(plain(rn.updatesByDate(list)), [{ date: '2026-12-30', items: ['C', 'A'] }, { date: '2026-12-29', items: ['B'] }])
+
 console.log('ok test_release_notes')

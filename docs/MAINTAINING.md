@@ -71,6 +71,10 @@ See the official [Actions settings guide](https://docs.github.com/en/repositorie
 
 Only the maintainer creates release tags. A push to `main` does not release software to users.
 
+First write `docs/releases/vX.Y.Z.md` for users, in the format of the earlier files there, and push it to `main`.
+Start from the `What's new:` lines: `git log vLAST..origin/main --grep="^What's new: "`.
+The script and the release workflow refuse a stable release without this file. A prerelease does not need it.
+
 Run `python3 scripts/release.py X.Y.Z` from any checkout.
 
 - The script fetches `origin/main` and pins its commit. A passing GitHub `tests` run for that commit lets it skip the local checks.
@@ -87,7 +91,7 @@ The release workflow builds the UI, packages the release, and publishes it.
 It creates `tether-<version>.tar.gz` with the tracked tree and `ui/dist`, plus `SHA256SUMS`.
 The archive excludes git metadata, dependencies, and untracked test data.
 Only the publication job has `contents: write` permission.
-It uses `gh release create` with `GITHUB_TOKEN`, tag verification, and generated release notes.
+It uses `gh release create` with `GITHUB_TOKEN`, tag verification, and the notes from `docs/releases/`. Only a prerelease without notes gets GitHub's generated list.
 Tags with `-rc` produce prereleases. Daily stable checks use the latest stable release endpoint.
 
 The first-install bootstrap lives in `integrations/claude/tether/skills/setup/bootstrap.py`.

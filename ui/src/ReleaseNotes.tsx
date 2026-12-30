@@ -7,8 +7,10 @@ import {
   formatReleaseDate,
   parseInlineRuns,
   safeReleaseUrl,
+  updatesByDate,
   type ReleaseEntry,
   type ReleaseShot,
+  type UpdateItem,
 } from './releaseNotes'
 import './ReleaseNotes.css'
 
@@ -42,6 +44,8 @@ function ShotPreview({ shot, onOpen }: { shot: ReleaseShot; onOpen: () => void }
 
 export interface UpdateReadyBannerProps {
   release: ReleaseEntry | null
+  /** The changes that are new to this page. null: not known. */
+  updates: UpdateItem[] | null
   versionLabel?: string
   onDetails: () => void
   onReload: () => void
@@ -49,9 +53,11 @@ export interface UpdateReadyBannerProps {
 }
 
 /** Floating top bar shown when a newer UI build is ready on the server. */
-export function UpdateReadyBanner({ release, versionLabel, onDetails, onReload, onDismiss }: UpdateReadyBannerProps) {
+export function UpdateReadyBanner({ release, updates, versionLabel, onDetails, onReload, onDismiss }: UpdateReadyBannerProps) {
   const version = versionLabel || release?.version
-  const subtitle = release?.title || 'Reload to apply the latest changes.'
+  const subtitle = release?.title || (updates?.length
+    ? (updates.length > 1 ? `${updates.length} changes. ` : '') + updates[0].text
+    : 'Reload to apply the latest changes.')
   return <div className="update-banner" role="status" aria-live="polite">
     <div className="update-banner-main">
       <span className="update-banner-icon" aria-hidden="true"><PackageCheck size={15} /></span>
@@ -59,7 +65,7 @@ export function UpdateReadyBanner({ release, versionLabel, onDetails, onReload, 
         <strong className="update-banner-title">
           {version ? `Tether ${version} is ready` : 'A new version of Tether is ready'}
         </strong>
-        <span className="update-banner-sub">{subtitle}</span>
+        <span className="update-banner-sub"><InlineText text={subtitle} /></span>
       </span>
       <button type="button" className="icon-button sm update-banner-dismiss update-banner-dismiss-mobile"
         aria-label="Dismiss update notice" onClick={onDismiss}>
@@ -85,6 +91,10 @@ export function UpdateReadyBanner({ release, versionLabel, onDetails, onReload, 
 export interface ReleaseNotesDialogProps {
   open: boolean
   release: ReleaseEntry | null
+  /** Small updates, shown above the release. */
+  updates?: { title: string; items: UpdateItem[] }
+  /** Replaces the text for a release without notes. */
+  emptyText?: string
   loading?: boolean
   actionLabel?: string
   onAction?: () => void
@@ -95,6 +105,8 @@ export interface ReleaseNotesDialogProps {
 export function ReleaseNotesDialog({
   open,
   release,
+  updates,
+  emptyText,
   loading = false,
   actionLabel,
   onAction,
@@ -117,7 +129,9 @@ export function ReleaseNotesDialog({
 
   const externalUrl = safeReleaseUrl(release?.url)
   const formattedDate = formatReleaseDate(release?.date)
-  const hasContent = Boolean(release?.summary || release?.highlights?.length || release?.sections?.length)
+  const days = updatesByDate(updates?.items ?? [])
+  const showRelease = !!release || !days.length
+  const hasContent = Boolean(days.length || release?.summary || release?.highlights?.length || release?.sections?.length)
 
   return <>
     <dialog {...modal} className="release-notes-dialog" aria-labelledby={titleId}>
@@ -133,12 +147,22 @@ export function ReleaseNotesDialog({
       </header>
 
       <div className="rn-body">
-        <div className="rn-intro">
+        {!!days.length && <div className="rn-updates">
+          <h2 id={showRelease ? undefined : titleId} className="rn-title">{updates?.title}</h2>
+          <div className="rn-sections">
+            {days.map(day => <section key={day.date} className="rn-section">
+              <h3>{formatReleaseDate(day.date)}</h3>
+              <ul>{day.items.map((item, index) => <li key={index}><InlineText text={item} /></li>)}</ul>
+            </section>)}
+          </div>
+        </div>}
+
+        {showRelease && <div className="rn-intro">
           <h2 id={titleId} className="rn-title">
-            {release?.title || (release?.version ? `Tether ${release.version}` : 'Release details')}
+            {release?.title || (release?.version ? `Tether ${release.version}` : updates?.title ?? 'Release details')}
           </h2>
           {release?.summary && <p className="rn-summary"><InlineText text={release.summary} /></p>}
-        </div>
+        </div>}
 
         {loading && !release && <div className="rn-loading" role="status" aria-label="Loading release details">
           <Bone w="40%" h="14px" />
@@ -148,7 +172,7 @@ export function ReleaseNotesDialog({
         </div>}
 
         {!loading && !hasContent && <div className="rn-empty">
-          <p>Detailed release notes are not bundled for this version yet.</p>
+          <p>{emptyText ?? 'Detailed release notes are not bundled for this version yet.'}</p>
           {externalUrl && <p>You can inspect the full history on GitHub.</p>}
         </div>}
 

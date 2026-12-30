@@ -101,6 +101,7 @@ Claude Code, Codex and Antigravity redraw their screens between versions. Code t
 - Preserve unrelated work. Build the UI from the selected commit in a clean checkout, then install the output atomically.
 - Before committing, reviewing, pushing or deploying, read [Commit, review and deploy](AGENT_OPERATIONS.md#commit-review-and-deploy).
   Run the checklist before review. Use the exact reviewed commit and preserve the review and verification gates.
+  Add a `What's new: SENTENCE` line to the commit for each change that a user can notice.
   End each commit and deploy record with a Verified line. Use the atomic UI installer. Coordinate backend
   restarts and check the served page and live behavior after deployment.
 - A public release publishes an update to all users. Publish release tags, packages, or update channels only when Mak explicitly requests a release.
