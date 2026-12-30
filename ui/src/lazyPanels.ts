@@ -27,7 +27,6 @@ export const ExplorerPhone = lazy(() => loadLazyModule(loaders.explorerPhone()).
 export const Share = lazy(() => loadLazyModule(loaders.share()).then(module => ({ default: module.Share })))
 export const Live = lazy(() => loadLazyModule(loaders.live()).then(module => ({ default: module.Live })))
 export const FridayPage = lazy(() => loadLazyModule(loaders.fridayPage()).then(module => ({ default: module.FridayPage })))
-export const CaptainRows = lazy(() => loadLazyModule(loaders.captain()).then(module => ({ default: module.CaptainRows })))
 export const CaptainDock = lazy(() => loadLazyModule(loaders.captain()).then(module => ({ default: module.CaptainDock })))
 export const CaptainAll = lazy(() => loadLazyModule(loaders.captain()).then(module => ({ default: module.CaptainAll })))
 export const CaptainPanel = lazy(() => loadLazyModule(loaders.captain()).then(module => ({ default: module.CaptainPanel })))

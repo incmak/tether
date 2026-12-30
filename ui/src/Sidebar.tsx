@@ -22,7 +22,7 @@ import { KeepChoice, keepNeeded } from './Project'
 import { FolderMenu } from './SelectMenu'
 import type { Keep, ProjectMark, ProjectMarks } from './Project'
 import type { Agent, Api, BrokenOutcome, ChatAgent, CollisionGroup, GroupInfo, Pane, PastChat, UsageData, UsageReport, UsageWindow } from './api'
-import { SESSION_NAME, SESSION_NAME_HELP, cronSummary, errorText } from './api'
+import { chatTitle, SESSION_NAME, SESSION_NAME_HELP, cronSummary, errorText } from './api'
 import { anchorOf, clipTitle, useModal } from './hooks'
 import type { Anchor } from './hooks'
 import { AccountLogin } from './AccountLogin'
@@ -113,9 +113,7 @@ export function AgentIcon({ agent, icon, size = 16 }: { agent: Agent; icon?: str
   return <Own size={size} aria-hidden="true" />
 }
 
-// The name a chat shows everywhere (tab, header, message box): the pane's own name, the agent's /rename name,
-// then the tmux session's name. The same order as paneTitle, but a session name beats the generic "Claude".
-export const chatTitle = (pane: Pane, session?: { name: string }) => pane.pane_name || pane.agent_name || session?.name || pane.label
+export { chatTitle }
 
 // One tmux session with all its panes. "ESEF:0.1" is session ESEF, window 0, pane 1.
 export interface Session { id: string; name: string; panes: Pane[]; agent: Agent; state: string; dir: string; groups?: GroupInfo[]; unstackedAt?: number }

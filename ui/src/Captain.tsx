@@ -4,9 +4,8 @@ import { useContext, useEffect, useRef, useState, type CSSProperties, type FormE
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { ArrowLeft, ArrowUp, ArrowUpToLine, Check, CircleAlert, Clock, Ellipsis, ExternalLink, Eye, GitMerge, GitPullRequest, LoaderCircle, MessageSquare, Pause, Play, RotateCw, Search, Square, SquareArrowOutUpRight, Users, X } from 'lucide-react'
-import { errorText, type Pane } from './api'
+import { chatTitle, errorText, type Pane } from './api'
 import { age, CaptainContext, CaptainSay, jobAge, jobGroup, jobLine, jobName, jobPercent, jobSteps, onHold, type CaptainDetail, type CaptainJob, type CaptainView, type JobGroup } from './captainState'
-import { chatTitle } from './Sidebar'
 import './Captain.css'
 
 const part = (job: CaptainJob) => ({ '--cap-p': `${jobPercent(job)}%` }) as CSSProperties
