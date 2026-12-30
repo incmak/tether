@@ -969,3 +969,7 @@ export interface ModelOptions { agent: string; models: { id: string; label: stri
  * Tether keeps no queue. handed_off: in the Claude master's target list. */
 export interface BroadcastRow { pane: string; name: string; agent: Agent | null; result: 'sent' | 'sent_busy' | 'skipped' | 'failed' | 'handed_off'; reason?: string }
 export interface BroadcastResult { via: 'direct' | 'claude'; results: BroadcastRow[]; master?: BroadcastRow }
+
+// The name a chat shows everywhere (tab, header, message box): the pane's own name, the agent's /rename name,
+// then the tmux session's name. The same order as paneTitle, but a session name beats the generic "Claude".
+export const chatTitle = (pane: Pane, session?: { name: string }) => pane.pane_name || pane.agent_name || session?.name || pane.label

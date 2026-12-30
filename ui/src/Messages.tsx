@@ -7,9 +7,9 @@ import { NeedsYouCard, type PrefillDraft } from './NeedsYouCard'
 import { COORDINATOR_RULES, INTERRUPTED } from './injectedPrompt'
 import { hasShellMode, shellCommand } from './shellCommand'
 import { copyText } from './clipboard'
-import { createContext, Suspense, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createContext, lazy, Suspense, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { CaptainRows } from './lazyPanels'
+import { loadLazyModule } from './staleChunk'
 import { Blocks, CalendarClock, RefreshCw, Clock3, Layers, Check, Copy, Share, ChevronRight, X, MessageSquare, MessageSquareReply, MessageCircleQuestion, Info, ShieldAlert, Square, Play, Eye, ClipboardPlus, Radio, TriangleAlert } from 'lucide-react'
 import { MessagePrimitive } from '@assistant-ui/react'
 import type { ThreadMessageLike } from '@assistant-ui/react'
@@ -387,6 +387,8 @@ function NotCheckedNote({ className, children, ...props }: React.ComponentProps<
     <div ref={body} className="not-checked-body">{children}</div>
     {prefill && <button type="button" className="not-checked-ask" onClick={ask}>Ask to check</button>}</aside>
 }
+// Not from lazyPanels: that list leads to every panel, and this file is also used without them.
+const CaptainRows = lazy(() => loadLazyModule(import('./Captain')).then(module => ({ default: module.CaptainRows })))
 /** The live rows of a Captain reply (Captain.tsx); plain code in every other tab. */
 const CAPTAIN_BLOCK = { captain: { CodeHeader: () => null, SyntaxHighlighter: ({ code }: { code: string }) => <Suspense fallback={null}><CaptainRows code={code} /></Suspense> } }
 export function Markdown() { return <MarkdownTextPrimitive componentsByLanguage={CAPTAIN_BLOCK} remarkPlugins={[remarkGfm, remarkNotChecked, remarkPaths, remarkTabs]} preprocess={separateNotChecked} smooth={false} components={{ CodeHeader, code: InlineCode, a: Link, blockquote: QuoteBlock, aside: NotCheckedNote }} /> }
