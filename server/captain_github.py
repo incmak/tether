@@ -15,25 +15,30 @@ def gh(repo, *args, timeout=120):
 
 
 def _check(row):
-    """(name, 'pass', 'wait' or 'fail', address, start) of one check run or commit status."""
+    """(name, 'pass', 'wait' or 'fail', address) of one check run or commit status."""
     if 'context' in row:
         state = {'SUCCESS': 'pass', 'PENDING': 'wait', 'EXPECTED': 'wait'}.get(row.get('state'), 'fail')
-        return row['context'], state, row.get('targetUrl') or '', row.get('startedAt') or ''
+        return row['context'], state, row.get('targetUrl') or ''
     state = 'wait' if row.get('status') != 'COMPLETED' else 'pass' if row.get('conclusion') in PASSED else 'fail'
-    return (' / '.join(filter(None, (row.get('workflowName'), row.get('name')))), state, row.get('detailsUrl') or '',
-            row.get('startedAt') or '')
+    return (' / '.join(filter(None, (row.get('workflowName'), row.get('name')))), state, row.get('detailsUrl') or '')
 
 
 def view(repo, origin, number):
-    """{'state', 'head', 'conflict', 'known', 'checks': [(name, state, address)]}: a check that ran again counts once."""
+    """{'state', 'head', 'conflict', 'known', 'checks': [(name, state, address)]}.
+
+    GitHub lists only the last attempt of a run, so each row counts: a push run and a pull request run can share a name.
+    A run that still works, or that never started, can have no row of its own, so the runs count too."""
     row = json.loads(gh(repo, 'pr', 'view', str(number), '-R', origin, '--json',
                         'state,headRefOid,mergeable,statusCheckRollup'))
-    latest = {}
-    for name, state, address, start in map(_check, row.get('statusCheckRollup') or []):
-        if name not in latest or start >= latest[name][2]:
-            latest[name] = (state, address, start)
+    checks = [_check(item) for item in row.get('statusCheckRollup') or []]
+    if row['state'] == 'OPEN':
+        for run in json.loads(gh(repo, 'run', 'list', '-R', origin, '--commit', row['headRefOid'], '--limit', '100', '--json',
+                                 'status,conclusion,workflowName,url')):
+            state = 'wait' if run['status'] != 'completed' else 'fail' if run['conclusion'] == 'startup_failure' else ''
+            if state and not any(item[1] == state and item[2].startswith(run['url'] + '/') for item in checks):
+                checks.append((run['workflowName'], state, run['url']))
     return {'state': row['state'], 'head': row['headRefOid'], 'conflict': row.get('mergeable') == 'CONFLICTING',
-            'known': row.get('mergeable') != 'UNKNOWN', 'checks': [(name, *rest[:2]) for name, rest in latest.items()]}
+            'known': row.get('mergeable') != 'UNKNOWN', 'checks': checks}
 
 
 def merge(repo, origin, number, head):

@@ -254,6 +254,23 @@ module.exports = {
       await tapped(page, page.capBodies, [])
     } },
   'captain-ready': { about: 'A helper whose change is ready', prepare, landmark: '.cap-panel >> text=Merge pull request 20', open: (page, ctx) => openJob(page, ctx, 'B1975') },
+  'captain-turn': { about: 'Pause that turns into Merge under the finger takes no tap at first, and one a moment later', landmark: '.app-toast >> text=Merged pull request 20',
+    prepare: page => { page.capJobs = [{ ...state.jobs[0], state: 'github', question: null }, ...state.jobs.slice(1)]; return captainOf(page.capJobs, page.capBodies = [])(page) },
+    open: async (page, ctx) => {
+      await openJob(page, ctx, 'B1975')
+      const button = page.locator('.cap-panel .cap-ctl .big')
+      await button.getByText('Pause', { exact: true }).waitFor()
+      page.capJobs[0] = state.jobs[0]
+      // The click comes from the page itself, in the moment of the change: a slow test machine cannot miss it.
+      await page.evaluate(() => new Promise(done => {
+        const look = () => { const now = document.querySelector('.cap-panel .cap-ctl .big'); if (!/Merge pull request/.test(now?.textContent ?? '')) return void requestAnimationFrame(look); now.click(); done() }
+        look()
+      }))
+      await page.waitForTimeout(700)
+      await tapped(page, page.capBodies, [])
+      await button.click()
+      await tapped(page, page.capBodies, [{ action: 'answer', job: 1, question: 'q1', text: 'Merge' }])
+    } },
   'captain-paused': { about: 'A paused helper: Continue is the one filled button', landmark: '.cap-panel .cap-bt.go2', prepare: captainOf([{ ...state.jobs[1], state: 'paused', live: [] }, ...state.jobs.slice(2)]),
     open: async (page, ctx) => { await open(page, ctx); await page.locator('.assistant-message .cap-jb', { hasText: 'Pin and Settings' }).click(); await page.locator('.cap-panel').waitFor() } },
   'captain-plan': { about: 'A plan that waits for approval', landmark: '.cap-panel .cap-report >> text=names.py >> nth=0', prepare: captainOf([PLAN, ...state.jobs.slice(1)]), open: (page, ctx) => openJob(page, ctx, 'Export fails') },

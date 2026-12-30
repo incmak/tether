@@ -680,6 +680,7 @@ class ControlTests(CaptainBase):
         job = self.captain.data['jobs'][0]
         job['pr'] = self.captain._pull(7, 'https://example.com/pull/7')
         self.captain._to_github(job)
+        job['pr']['at'] -= captain.GITHUB_GRACE + 1  # GitHub had time to list its checks
         return job
 
     def look(self, later=0):
@@ -698,6 +699,54 @@ class ControlTests(CaptainBase):
         self.assertEqual(self.asked, [('merge', 7, job['head'])])
         self.assertEqual((self.job()['state'], self.job()['result']), ('done', 'Merged'))
         self.assertFalse(Path(folder).exists())
+
+    def test_the_first_passed_check_is_not_all_checks(self):
+        job = self.shipped()
+        job['pr']['at'] = time.time()
+        self.assertEqual((self.look()['state'], self.look(200)['question']['kind']), ('github', 'merge'))
+
+    def test_merge_looks_at_github_again(self):
+        for change, state in (({'checks': [('ci', 'fail', '')]}, 'you'), ({'checks': [('ci', 'wait', '')]}, 'github'),
+                              ({'head': 'f' * 40}, 'done'), ({'state': 'CLOSED'}, 'done')):
+            with self.subTest(change=change):
+                self.captain.data['jobs'].clear()
+                self.captain.data['next'] = 1
+                self.shipped()
+                asked = self.look()['question']
+                self.github.update(change)
+                with self.assertRaisesRegex(captain.CaptainError, 'nothing was merged'):
+                    self.captain.answer(1, 'Merge', asked['id'])
+                self.assertEqual((self.asked, self.job()['state']), ([], state))
+                self.assertNotEqual((self.job()['question'] or {}).get('kind'), 'merge')
+
+    def test_a_pause_takes_the_approval_back(self):
+        self.begin()
+        until(lambda: self.job()['state'] == 'you' and not self.captain.running)
+        with mock.patch.object(captain, 'LIMIT', 0):  # both places are busy
+            self.captain.answer(1, 'Open pull request', self.job()['question']['id'])
+            self.captain.pause(1)
+        self.captain.resume(1)
+        self.assertEqual((self.job()['state'], self.job()['question']['kind']), ('you', 'ship'))
+
+    def test_a_pause_during_the_push_does_not_change_what_goes_out(self):
+        self.begin()
+        until(lambda: self.job()['state'] == 'you' and not self.captain.running)
+        job, sent, real, run = self.captain.data['jobs'][0], [], self.captain._next, captain.git
+        job.update(state='working', approved=job['head'])
+
+        def late(row, step, **fields):
+            real(row, step, **fields)
+            job['approved'] = ''
+
+        def git(repo, *more, **options):
+            if more[0] != 'push':
+                return run(repo, *more, **options)
+            sent.append(more[-1])
+            raise RuntimeError('stop')
+        with mock.patch.object(self.captain, '_next', side_effect=late), mock.patch.object(captain, 'git', side_effect=git), \
+                self.assertRaisesRegex(RuntimeError, 'stop'):
+            self.captain._ship(job)
+        self.assertEqual(sent, [f'{job["head"]}:refs/heads/{job["branch"]}'])
 
     def test_a_merge_that_github_refuses_keeps_the_card(self):
         self.shipped()
@@ -728,11 +777,10 @@ class ControlTests(CaptainBase):
 
     def test_failed_checks_go_back_to_the_builder_with_their_log(self):
         self.shipped(checks=[('ci', 'fail', 'https://github.com/o/r/actions/runs/5/job/6')])
-        self.assertEqual(self.look()['state'], 'github')  # the first seconds can show an old run
-        asked = self.look(200)['question']
+        asked = self.look()['question']
         self.assertEqual((asked['kind'], [row['label'] for row in asked['options']]), ('checks', ['Fix it', 'Run them again', 'Not yet']))
         self.captain.answer(1, 'Run them again', asked['id'])
-        self.assertEqual((self.asked[0][0], self.look()['state']), ('again', 'github'))
+        self.assertEqual((self.asked[0][0], self.look()['state']), ('again', 'github'))  # the first seconds can show the old run
         self.replies(builder=[{'status': 'done', 'summary': 'fixed', 'files': {'a.py': 'newer\n'}}])
         self.captain.answer(1, 'Fix it', self.look(200)['question']['id'])
         until(lambda: self.job()['state'] == 'you')
@@ -844,16 +892,20 @@ class ControlTests(CaptainBase):
 
 
 class GitHubTests(unittest.TestCase):
-    def test_a_check_that_ran_again_counts_once(self):
-        def run(name, start, conclusion, status='COMPLETED'):
-            return {'workflowName': 'tests', 'name': name, 'status': status, 'conclusion': conclusion, 'startedAt': start, 'detailsUrl': name}
-        rows = [run('ui', '1', 'FAILURE'), run('ui', '2', 'SUCCESS'), run('mac', '1', 'SKIPPED'), run('slow', '1', '', 'IN_PROGRESS'),
+    def test_every_check_and_every_run_counts(self):
+        def run(name, number, conclusion, status='COMPLETED'):
+            return {'workflowName': 'tests', 'name': name, 'status': status, 'conclusion': conclusion, 'detailsUrl': f'https://x/runs/{number}/job/1'}
+        rows = [run('ui', 1, 'FAILURE'), run('ui', 2, 'SUCCESS'), run('mac', 1, 'SKIPPED'), run('slow', 3, '', 'IN_PROGRESS'),
                 {'context': 'other', 'state': 'ERROR', 'targetUrl': 'x'}]
         answer = {'state': 'OPEN', 'headRefOid': 'a', 'mergeable': 'MERGEABLE', 'statusCheckRollup': rows}
-        with mock.patch.object(captain.captain_github, 'gh', return_value=json.dumps(answer)):
+        runs = [{'status': status, 'conclusion': conclusion, 'workflowName': name, 'url': f'https://x/runs/{number}'} for number, name, status, conclusion in (
+            (1, 'tests', 'completed', 'failure'), (2, 'tests', 'completed', 'success'), (3, 'tests', 'in_progress', ''),
+            (4, 'next job not listed yet', 'in_progress', ''), (5, 'broken file', 'completed', 'startup_failure'))]
+        with mock.patch.object(captain.captain_github, 'gh', side_effect=[json.dumps(answer), json.dumps(runs)]):
             seen = captain.captain_github.view('/srv/a', 'o/r', 7)
         self.assertEqual([row[:2] for row in seen['checks']],
-                         [('tests / ui', 'pass'), ('tests / mac', 'pass'), ('tests / slow', 'wait'), ('other', 'fail')])
+                         [('tests / ui', 'fail'), ('tests / ui', 'pass'), ('tests / mac', 'pass'), ('tests / slow', 'wait'), ('other', 'fail'),
+                          ('next job not listed yet', 'wait'), ('broken file', 'fail')])
 
     def test_the_builder_gets_the_lines_before_the_error(self):
         rows = ['starts', 'FAIL entry-css', '##[error]Process completed with exit code 1.', 'Post job cleanup.', 'Cleaning up']

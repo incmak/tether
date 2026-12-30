@@ -564,6 +564,7 @@ class Captain:
             repo = self._repo(job)['path']
             origin = origin_of(repo)
             if kind == 'merge':
+                self._still_ready(job, captain_github.view(repo, origin, pull['number']))
                 captain_github.merge(repo, origin, pull['number'], job['head'])
                 if captain_github.view(repo, origin, pull['number'])['state'] != 'MERGED':
                     raise RuntimeError('GitHub accepted it but has not merged it yet. Tether shows it when that is done.')
@@ -587,6 +588,18 @@ class Captain:
         if job['state'] == 'done':
             self._tidy(job)
 
+    def _still_ready(self, job, seen):
+        """The card can be old, so the tap counts only for what GitHub says now."""
+        now, pull = time.time(), job['pr']
+        if self._verdict(job, seen, now) == 'merge':
+            return
+        with self.lock:
+            self._seen(job, seen, now)
+            pull['next'] = 0
+            self._save()
+        self.look.set()
+        raise RuntimeError(f'pull request {pull["number"]} is not ready any more, so nothing was merged. Look at its new state.')
+
     def _free(self, job):
         """Refuse while something else takes the job."""
         if job['id'] in self.opening:
@@ -597,7 +610,7 @@ class Captain:
     def _pause(self, job):
         if job['state'] == 'working':
             self.stop.add(job['id'])
-        job['state'] = 'paused'
+        job.update(state='paused', approved='')  # it goes to GitHub only after a new tap
         self._event(job, 'You', 'paused it')
         self._kill(self.live.get(job['id']))
 
@@ -659,7 +672,7 @@ class Captain:
                 self._event(job, who, f'“{text}”')
                 job['notes'] = [*job['notes'][-9:], text]
                 if job['step'] in ('ship', 'merge') and job['state'] != 'working':  # the change is ready, so this starts a new round
-                    job.update(step='build', rounds=0, state='queued' if job['state'] == 'github' else job['state'])
+                    job.update(step='build', rounds=0, approved='', state='queued' if job['state'] == 'github' else job['state'])
                 self._save()
         if question:
             self.answer(ident, text, question['id'])
@@ -855,10 +868,22 @@ class Captain:
             if job['state'] == 'done':
                 self._tidy(job)
 
+    @staticmethod
+    def _verdict(job, seen, now):
+        """'merge', 'conflict', 'checks' (some failed) or '' (not known yet)."""
+        checks = seen['checks']
+        if seen['state'] != 'OPEN' or seen['head'] != job['head']:
+            return ''
+        if seen['conflict']:
+            return 'conflict'
+        # GitHub lists the checks of a new commit one after the other, so a first pass proves nothing yet.
+        if not seen['known'] or now - job['pr']['at'] < GITHUB_GRACE or any(row[1] == 'wait' for row in checks):
+            return ''
+        return 'checks' if any(row[1] == 'fail' for row in checks) else 'merge'
+
     def _seen(self, job, seen, now):
         pull, checks = job['pr'], seen['checks']
         number, failed = pull['number'], [row for row in checks if row[1] == 'fail']
-        young = now - pull['at'] < GITHUB_GRACE
         asked = (job.get('question') or {}).get('kind')
         pull['checks'] = [sum(row[1] == 'pass' for row in checks), len(checks)]
         if seen['state'] != 'OPEN':
@@ -868,19 +893,13 @@ class Captain:
             self._finish(job, 'Merged' if merged else 'Closed without a merge')
             return
         if seen['head'] != job['head']:
-            if young:
+            if now - pull['at'] < GITHUB_GRACE:
                 return  # GitHub can still show the commit from before this push
             job['question'] = None
             self._event(job, 'GitHub', f'pull request {number} has other commits than the checked ones')
             self._finish(job, f'Pull request {number} changed on GitHub')
             return
-        waits = any(row[1] == 'wait' for row in checks) or not seen['known'] or young and (failed or not checks)
-        if seen['conflict']:
-            now_is = 'conflict'
-        elif waits:
-            now_is = ''
-        else:
-            now_is = 'checks' if failed else 'merge'
+        now_is = self._verdict(job, seen, now)
         pull.update(ready=now_is == 'merge', failed=failed)
         if job['state'] == 'paused' or now_is == asked:
             return
@@ -1381,13 +1400,14 @@ class Captain:
         if not job['approved']:
             self._ready(job)
             return
-        if job['approved'] != job['head'] or job['head'] != self._git(job, 'rev-parse', 'HEAD').strip():
+        approved = job['approved']  # Pause clears it
+        if approved != job['head'] or approved != self._git(job, 'rev-parse', 'HEAD').strip():
             raise RuntimeError('The change is not the one you approved.')
         # From the project's own checkout: its hooks run their own scripts there, not the ones that a helper changed.
         settings = self._repo(job)
         repo = settings['path']
         self._next(job, 'ship')  # a Pause stops here, before anything leaves this machine
-        git(repo, 'push', '-q', 'origin', f'{job["approved"]}:refs/heads/{job["branch"]}', timeout=600)
+        git(repo, 'push', '-q', 'origin', f'{approved}:refs/heads/{job["branch"]}', timeout=600)
         self._next(job, 'ship')
         checked = 'a separate Checker found nothing to fix' if job['proof'].get('checked') else 'text only, no Checker'
         body = (f'{job.get("summary") or job["title"]}\n\nTests passed; {checked}.\n\n'

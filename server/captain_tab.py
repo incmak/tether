@@ -5,6 +5,7 @@ serve: agent_captain_cli.py runs in that tab. It reads helpers and tabs and star
 (answer, approve, merge, pause, stop) is not here: captain.post has it, behind answer_gate."""
 import hmac
 import re
+import threading
 import time
 
 import audit
@@ -59,7 +60,24 @@ def _project_of(entry, run, seen):
     return seen[session]
 
 
+STARTING = 20  # seconds until a new tab must run its agent; before that it still looks like a plain shell
+_opening, _started = threading.Lock(), {}  # project: (pane, time)
+
+
+def _starting(project, run):
+    pane, at = _started.get(project, ('', 0))
+    if not pane or time.monotonic() - at > STARTING:
+        return None
+    shown = run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_id}'], capture_output=True, text=True, timeout=5)
+    return pane if shown.stdout.strip() == pane else None
+
+
 def open_tab(body, entries, run):
+    with _opening:  # two taps open one tab
+        return _open_tab(body, entries, run)
+
+
+def _open_tab(body, entries, run):
     """{'pane', 'thread', 'new'}. text: the first message, which only a new tab gets; the page sends it to an open one."""
     project, text, near = body.get('project'), body.get('text'), body.get('near')
     if text is not None and (not isinstance(text, str) or not text.strip() or len(text) > captain.MAX_TEXT):
@@ -67,11 +85,17 @@ def open_tab(body, entries, run):
     engine = captain.get_captain()
     with engine.lock:
         folder = engine._project(project)['repos'][0]['path']
+    starting = _starting(project, run)
     for entry in entries:
         if entry.get('captain') == project:
             if entry.get('agent') in AGENTS or entry.get('sleeping'):
                 return {'pane': entry['id'], 'thread': entry.get('thread'), 'new': False}
-            _unmark(run, entry['id'])  # its agent ended, so it is a plain shell
+            if entry['id'] != starting:
+                _unmark(run, entry['id'])  # its agent ended, so it is a plain shell
+    if starting:
+        if text is not None:
+            raise captain.CaptainError('Captain is starting. Send it again in a moment.', 409)
+        return {'pane': starting, 'thread': None, 'new': True}
     seen = {}
     source = (next((entry for entry in entries if entry['id'] == near and _project_of(entry, run, seen) == project), None)
               or next((entry for entry in entries if _project_of(entry, run, seen) == project), None)
@@ -83,6 +107,7 @@ def open_tab(body, entries, run):
     _mark(run, pane, project)
     for keys in (['-l', command], ['Enter']):
         run([paths.TMUX, 'send-keys', '-t', pane, *keys], check=True, capture_output=True, text=True, timeout=5)
+    _started[project] = (pane, time.monotonic())
     return {'pane': pane, 'thread': None, 'new': True}
 
 

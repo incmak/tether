@@ -96,21 +96,25 @@ function Proof({ job }: { job: CaptainJob }) {
     {job.step === 'merge' && (total ? <span>{passed === total && <Check aria-hidden="true" />}GitHub: {passed} of {total}</span> : <span>GitHub runs no checks</span>)}</p>
 }
 
+/** A button that changes under the finger must not take the tap that was meant for the one before. So it waits a moment. */
+function useSettled(shown: string) {
+  const settled = useRef('')
+  useEffect(() => { const timer = setTimeout(() => { settled.current = shown }, 500); return () => clearTimeout(timer) }, [shown])
+  return () => settled.current === shown
+}
+
 /** Above the message box: suggestions, and the first thing that needs the person. */
 export function CaptainDock({ quiet }: { quiet: boolean }) {
   const captain = useContext(CaptainContext), say = useContext(CaptainSay)
   const { busy, problem, run } = useRun(captain)
   const [front, setFront] = useState<number>()
-  const settled = useRef('')
   const waits = captain ? waitsFirst(captain.jobs) : []
   const job = waits.find(item => item.id === front) ?? waits[0]
   // The card stays until it is answered: a question that arrives later waits behind it.
   if (job && job.id !== front) setFront(job.id)
-  const card = job ? `${job.id} ${job.question?.id ?? job.state}` : ''
-  // The next card arrives under the finger that answered the last one, so it takes taps only after a moment.
-  useEffect(() => { const timer = setTimeout(() => { settled.current = card }, 500); return () => clearTimeout(timer) }, [card])
+  const settled = useSettled(job ? `${job.id} ${job.question?.id ?? job.state}` : '')
   if (!captain || captain.all) return null
-  const tap = (body: Record<string, unknown>, name: string, said?: string) => { if (settled.current === card) void run(name, body, said) }
+  const tap = (body: Record<string, unknown>, name: string, said?: string) => { if (settled()) void run(name, body, said) }
   const first = captain.jobs.find(item => item.state === 'working')
   const question = job?.question, at = waits.indexOf(job)
   const options = question?.options.filter(option => option.label !== 'Not yet') ?? []
@@ -196,6 +200,7 @@ function Panel({ captain, job }: { captain: CaptainView; job: CaptainJob }) {
   const box = useRef<HTMLElement>(null)
   const live = job.state === 'working' || job.state === 'github', off = job.state === 'paused' || job.state === 'failed', you = job.state === 'you', done = job.state === 'done', hold = onHold(job)
   const { names, at } = jobSteps(job), kind = job.question?.kind
+  const settled = useSettled(`${job.id} ${job.state} ${hold} ${job.question?.id ?? ''} ${sure}`)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -228,7 +233,7 @@ function Panel({ captain, job }: { captain: CaptainView; job: CaptainJob }) {
   const options = job.question?.options.filter(option => option.label !== 'Not yet') ?? []
   const pop = first !== job.state ? ' pop' : ''
   const ring = (icon: ReactNode) => <span className="cap-ringi">{icon}</span>
-  const big = (look: string, icon: ReactNode, text: string, press: () => void, disabled = false) => <button type="button" className={`cap-bt big ${look}`} disabled={!!busy || disabled} onClick={press}>{icon}<span className="cap-el">{text}</span></button>
+  const big = (look: string, icon: ReactNode, text: string, press: () => void, disabled = false) => <button type="button" className={`cap-bt big ${look}`} disabled={!!busy || disabled} onClick={() => { if (settled()) press() }}>{icon}<span className="cap-el">{text}</span></button>
   const main = you ? options.length
     ? big(`p${busy === options[0].label ? ' spin' : ''}`, <MainIcon job={job} label={options[0].label} busy={busy === options[0].label} />, busy === options[0].label && kind === 'merge' ? 'Merging' : kind === 'merge' ? `Merge pull request ${job.pr?.number}` : options[0].label,
       () => void reply(options[0].label, kind === 'merge' ? `Merged pull request ${job.pr?.number}: ${jobName(job)}.` : undefined))
@@ -262,7 +267,7 @@ function Panel({ captain, job }: { captain: CaptainView; job: CaptainJob }) {
     <ol className="cap-trk" aria-label="Steps" style={{ gridTemplateColumns: `repeat(${names.length}, 1fr)` }}>{names.map((name, index) => <li key={name} className={index < at ? 'd' : index === at ? `n ${off ? 'off' : you ? 'you' : ''}` : ''} aria-current={index === at ? 'step' : undefined}><i />{name}</li>)}</ol>
     <div className="cap-pbody"><div className="cap-seg" role="group" aria-label="Show">{([['now', live ? 'Now' : 'Summary'], ['diff', count ? `Changes ${count}` : 'Changes'], ['log', 'Log']] as const).map(([id, name]) => <button type="button" key={id} aria-pressed={tab === id} onClick={() => setTab(id)}>{name}</button>)}</div>
       {tab === 'now' ? <><p key={line} className={`cap-nowl${live ? ' in' : ''}`} aria-live="polite">{line}</p>
-        {you && options.length > 1 && <div className="cap-box cap-options">{options.map(option => <button type="button" key={option.label} className="cap-jb" disabled={!!busy} onClick={() => void reply(option.label)}><span><span>{option.label}</span>{option.detail && <small>{option.detail}</small>}</span></button>)}</div>}
+        {you && options.length > 1 && <div className="cap-box cap-options">{options.map(option => <button type="button" key={option.label} className="cap-jb" disabled={!!busy} onClick={() => { if (settled()) void reply(option.label) }}><span><span>{option.label}</span>{option.detail && <small>{option.detail}</small>}</span></button>)}</div>}
         {job.report && <Report text={job.report} />}<h3>What happened</h3>{events}</>
         : tab === 'log' ? <>{events}{!!detail?.log.length && <><h3>Every action</h3><ul>{[...detail.log].reverse().map((step, index) => <li key={`${step.at}-${index}`}><span>{step.text}</span><time>{age(step.at, now)}</time></li>)}</ul></>}</>
           : detail?.files.length ? detail.files.map(file => <div key={file.name} className="cap-df"><p><span className="cap-el" title={file.name}>{file.name}</span><span>{file.plus > 0 && `+${file.plus}`}{file.minus > 0 && ` −${file.minus}`}</span></p>
@@ -271,7 +276,7 @@ function Panel({ captain, job }: { captain: CaptainView; job: CaptainJob }) {
     {/* A phone's page moves when the input loses focus, and the tap would miss its button. So a press here keeps the focus. */}
     <div className="cap-pd" style={part(job)} onMouseDown={event => { if (!(event.target as Element).closest('input')) event.preventDefault() }}>{more}{problem && <p className="cap-problem" role="alert">{problem}</p>}
       {sure ? <div className="cap-sure"><p>Stop this helper for good?</p><small>{count ? 'Its changed files are deleted.' : 'It has no changed files.'}{job.pr ? ` Pull request ${job.pr.number} stays on GitHub.` : ''} You can’t undo this.</small><div className="cap-ctl">
-        <button type="button" className="cap-bt kill" disabled={!!busy} onClick={() => void act('drop', `Stopped for good: ${jobName(job)}.`).then(ok => { if (ok) showJob(null) })}>Stop for good</button><button type="button" className="cap-bt" autoFocus onClick={() => setSure(false)}>Keep it</button></div></div>
+        <button type="button" className="cap-bt kill" disabled={!!busy} onClick={() => { if (settled()) void act('drop', `Stopped for good: ${jobName(job)}.`).then(ok => { if (ok) showJob(null) }) }}>Stop for good</button><button type="button" className="cap-bt" autoFocus onClick={() => setSure(false)}>Keep it</button></div></div>
         : <>{!done && <form className="cap-tell" onSubmit={event => void tell(event)}><input autoComplete="off" aria-label="Tell this helper something" placeholder={you && !['merge', 'ship'].includes(kind ?? '') ? 'Type your answer' : 'Tell this helper something'} value={note} onChange={event => setNote(event.target.value)} />{note && <button aria-label="Send" disabled={!!busy}><ArrowUp size={18} /></button>}</form>}
           <div className="cap-ctl">{main}{!done && <button type="button" className="cap-bt rnd" aria-label="More for this helper" aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(!menu)}><Ellipsis aria-hidden="true" /></button>}</div>
           {!done && <p className="cap-hint">{hint}</p>}</>}</div>

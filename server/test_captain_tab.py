@@ -18,6 +18,7 @@ class CaptainTabTests(CaptainBase):
     def setUp(self):
         super().setUp()
         self.keys = []
+        captain_tab._started.clear()
         for patch in (mock.patch.object(captain, 'get_captain', return_value=self.captain),
                       mock.patch.object(captain_tab, 'new_window_after', side_effect=self.window),
                       mock.patch.object(captain_tab.projects, 'session_project',
@@ -32,6 +33,8 @@ class CaptainTabTests(CaptainBase):
         return '%9'
 
     def run_tmux(self, argv, **_):
+        if argv[1] == 'display-message':
+            return subprocess.CompletedProcess(argv, 0, '%9\n', '')
         self.keys.append(argv[1:])
         return subprocess.CompletedProcess(argv, 0, '', '')
 
@@ -58,6 +61,19 @@ class CaptainTabTests(CaptainBase):
         del self.entries[-1]['sleeping']  # its agent ended
         self.assertTrue(self.open()['new'])
         self.assertIn(['set-option', '-p', '-u', '-t', '%7', '@tether_role'], self.keys)
+
+    def test_a_second_tap_uses_the_tab_that_still_starts(self):
+        first = self.open()
+        keys = len(self.keys)
+        self.assertEqual(self.open(), first)  # the list of tabs can be older than the new tab
+        self.entries.append({'id': '%9', 'tmux_session': '$1', 'agent': 'shell', 'captain': PROJECT})
+        self.assertEqual(self.open(), first)
+        with self.assertRaisesRegex(captain.CaptainError, 'starting'):
+            self.open(text='Water the plants')
+        self.assertEqual(len(self.keys), keys)
+        with mock.patch.object(captain_tab, 'STARTING', -1):  # its agent never came, so it is a plain shell
+            self.open()
+        self.assertEqual(sum(key[0] == 'window' for key in self.keys), 2)
 
     def test_a_first_message_goes_with_a_new_tab(self):
         with mock.patch.object(captain_tab.delegate, 'write_prompt', return_value='/x/p.md') as wrote:
