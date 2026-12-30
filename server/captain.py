@@ -597,6 +597,9 @@ class Captain:
             self._seen(job, seen, now)
             pull['next'] = 0
             self._save()
+        if job['state'] == 'done':
+            self._tidy(job)
+            raise RuntimeError(f'pull request {pull["number"]} changed before this tap. This job ended: {job["result"]}.')
         self.look.set()
         raise RuntimeError(f'pull request {pull["number"]} is not ready any more, so nothing was merged. Look at its new state.')
 

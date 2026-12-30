@@ -707,16 +707,17 @@ class ControlTests(CaptainBase):
 
     def test_merge_looks_at_github_again(self):
         for change, state in (({'checks': [('ci', 'fail', '')]}, 'you'), ({'checks': [('ci', 'wait', '')]}, 'github'),
-                              ({'head': 'f' * 40}, 'done'), ({'state': 'CLOSED'}, 'done')):
+                              ({'head': 'f' * 40}, 'done'), ({'state': 'CLOSED'}, 'done'), ({'state': 'MERGED'}, 'done')):
             with self.subTest(change=change):
                 self.captain.data['jobs'].clear()
                 self.captain.data['next'] = 1
-                self.shipped()
+                folder = self.shipped()['folder']
                 asked = self.look()['question']
                 self.github.update(change)
-                with self.assertRaisesRegex(captain.CaptainError, 'nothing was merged'):
+                with self.assertRaisesRegex(captain.CaptainError, 'This job ended' if state == 'done' else 'nothing was merged'):
                     self.captain.answer(1, 'Merge', asked['id'])
                 self.assertEqual((self.asked, self.job()['state']), ([], state))
+                self.assertEqual(Path(folder).exists(), state != 'done')
                 self.assertNotEqual((self.job()['question'] or {}).get('kind'), 'merge')
 
     def test_a_pause_takes_the_approval_back(self):
@@ -900,12 +901,15 @@ class GitHubTests(unittest.TestCase):
         answer = {'state': 'OPEN', 'headRefOid': 'a', 'mergeable': 'MERGEABLE', 'statusCheckRollup': rows}
         runs = [{'status': status, 'conclusion': conclusion, 'workflowName': name, 'url': f'https://x/runs/{number}'} for number, name, status, conclusion in (
             (1, 'tests', 'completed', 'failure'), (2, 'tests', 'completed', 'success'), (3, 'tests', 'in_progress', ''),
-            (4, 'next job not listed yet', 'in_progress', ''), (5, 'broken file', 'completed', 'startup_failure'))]
+            (4, 'next job not listed yet', 'in_progress', ''), (5, 'broken file', 'completed', 'startup_failure'),
+            *((6 + index, end, 'completed', end) for index, end in enumerate(('cancelled', 'action_required', 'timed_out', 'stale', ''))),
+            (20, 'nothing to do', 'completed', 'skipped'))]
         with mock.patch.object(captain.captain_github, 'gh', side_effect=[json.dumps(answer), json.dumps(runs)]):
             seen = captain.captain_github.view('/srv/a', 'o/r', 7)
         self.assertEqual([row[:2] for row in seen['checks']],
                          [('tests / ui', 'fail'), ('tests / ui', 'pass'), ('tests / mac', 'pass'), ('tests / slow', 'wait'), ('other', 'fail'),
-                          ('next job not listed yet', 'wait'), ('broken file', 'fail')])
+                          ('next job not listed yet', 'wait'), ('broken file', 'fail'),
+                          *((end, 'fail') for end in ('cancelled', 'action_required', 'timed_out', 'stale', ''))])
 
     def test_the_builder_gets_the_lines_before_the_error(self):
         rows = ['starts', 'FAIL entry-css', '##[error]Process completed with exit code 1.', 'Post job cleanup.', 'Cleaning up']
