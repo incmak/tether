@@ -74,10 +74,10 @@ class WorkedDurationTests(unittest.TestCase):
         start, done, next_start, failed = map(json.loads, fixture.read_text().splitlines())
         done['payload']['error'] = None
         self.append(entry, start, codex_text('user', 'First task'), codex_text('assistant', 'Done.'), done)
-        self.assertEqual(server.last_turn(entry), 'Done.')
+        self.assertEqual(server.last_turn(entry).get('text', ''), 'Done.')
         self.append(entry, next_start, codex_text('user', 'Second task'),
                     codex_text('assistant', 'Partial reply.', phase='final_answer'), failed)
-        self.assertEqual(server.last_turn(entry), '')
+        self.assertEqual(server.last_turn(entry).get('text', ''), '')
         self.assert_worked(entry, {'Done.': 1000, 'Partial reply.': 3796})
 
     def test_last_turn_rejects_claude_error_followed_by_duration(self):
@@ -88,7 +88,7 @@ class WorkedDurationTests(unittest.TestCase):
                 self.append(entry, claude_msg('user', 'Check this'),
                             claude_msg('assistant', 'Partial reply.'),
                             dict(type='system', subtype=subtype, message=message), claude_end(20))
-                self.assertEqual(server.last_turn(entry), '')
+                self.assertEqual(server.last_turn(entry).get('text', ''), '')
 
     def test_last_turn_accepts_claude_reply_before_trailing_system_notices(self):
         entry = dict(self.entry('claude', THREAD), registry='fixture')
@@ -97,12 +97,12 @@ class WorkedDurationTests(unittest.TestCase):
         for subtype in ('informational', 'away_summary'):
             with self.subTest(subtype=subtype):
                 self.append(entry, dict(type='system', subtype=subtype, content=f'Trailing {subtype}.'))
-                self.assertEqual(server.last_turn(entry), 'First result.')
+                self.assertEqual(server.last_turn(entry).get('text', ''), 'First result.')
 
         # A hook notice with the same text as an informational notice still blocks completion.
         self.append(entry, claude_attachment('hook_blocking_error', hookName='Stop',
                                              blockingError='Trailing away_summary.'))
-        self.assertEqual(server.last_turn(entry), '')
+        self.assertEqual(server.last_turn(entry).get('text', ''), '')
 
     def test_last_turn_rejects_native_interrupt_records(self):
         codex = dict(self.entry('codex', THREAD), codex_binding='open')
@@ -111,7 +111,7 @@ class WorkedDurationTests(unittest.TestCase):
                     codex_text('assistant', 'Partial reply.', phase='final_answer'), aborted)
         notice = server.snapshot(codex)['messages'][-1]
         self.assertEqual((notice['kind'], notice.get('title'), notice['text']), ('notice', None, 'Turn interrupted.'))
-        self.assertEqual(server.last_turn(codex), '')
+        self.assertEqual(server.last_turn(codex).get('text', ''), '')
 
         claude = dict(self.entry('claude', THREAD), registry='fixture')
         interrupted = (FAILED_TURNS / 'claude_interrupt_shell.jsonl').read_bytes().splitlines(keepends=True)[:7]
@@ -119,7 +119,7 @@ class WorkedDurationTests(unittest.TestCase):
         row = server.snapshot(claude)['messages'][-1]
         self.assertEqual((row['role'], row.get('kind'), row.get('title')), ('user', None, None))
         self.assertEqual(row['text'], '[Request interrupted by user]')
-        self.assertEqual(server.last_turn(claude), '')
+        self.assertEqual(server.last_turn(claude).get('text', ''), '')
 
     def test_normal_turn_with_tools_marks_only_the_last_reply(self):
         codex = self.entry('codex')

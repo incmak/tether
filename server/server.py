@@ -3350,15 +3350,15 @@ def reply_cut(entry, reply):
 
 
 def last_turn(entry):
-    """Return final prose only when the agent marked its turn complete and it follows a user message in the current
-    conversation."""
+    """Return the message with the final prose only when the agent marked its turn complete and it follows a user
+    message in the current conversation; else an empty one."""
     try:
         thread = helper_tabs.verified_thread(entry)
         if not thread:
-            return ''
+            return {}
         data = snapshot(entry)
         if data.get('thread') != thread:
-            return ''
+            return {}
         # worked_ms comes from the agent's own end record (Claude turn_duration, Codex task_complete). An interrupted
         # or aborted turn has none, and its notice or interrupt message comes after the prose.
         messages = (message for message in reversed(data['messages']) if message.get('phase') != 'commentary')
@@ -3372,10 +3372,10 @@ def last_turn(entry):
                 and ended and not final.get('turn_error')
                 and isinstance(text, str) and text.strip()):
             if any(message.get('role') == 'user' for message in messages):
-                return text
+                return final
     except Exception:
         pass
-    return ''
+    return {}
 
 
 def _end_review_turn(state, text='', *, interrupted=False):

@@ -159,7 +159,7 @@ class TidyTests(unittest.TestCase):
         self.web_draft = Mock(return_value='')
         self.timeline = Mock(return_value={'finished': 10})
         self.user_prompt_at = Mock(return_value=0)
-        self.last_turn = Mock(return_value='Work finished.\nNeeds you: no')
+        self.last_turn = Mock(return_value={'text': 'Work finished.\nNeeds you: no'})
         self.watching = Mock(return_value=False)
         self.real_draft = terminal_input._captured_draft
         self.draft = self.enterContext(patch.object(terminal_input, '_captured_draft', return_value=[]))
@@ -453,10 +453,35 @@ class TidyTests(unittest.TestCase):
                     self.act()
                 self.close.assert_not_called()
 
+    def test_after_a_restart_the_transcript_proves_the_finish(self):
+        # B1984: the restarted server saw the tab only as Idle, so it has no finish time.
+        self.enterContext(patch.object(server, 'TRANSITIONS', {}))
+        server.track('%2', 'Idle')
+        self.timeline.side_effect = server.timeline
+        self.last_turn.side_effect = server.last_turn
+        asked = {'role': 'user', 'text': 'Do the work', 'time': '2026-12-30T06:00:00Z'}
+        done = {'role': 'assistant', 'text': 'Work finished.\nNeeds you: no', 'time': '2026-12-30T06:10:00Z', 'worked_ms': 5}
+        ended = server.activity.stamp(done['time'])
+        refused = (('no end record', [asked, {key: done[key] for key in ('role', 'text', 'time')}], 0),
+                   ('open question', [asked, dict(done, text='Which one?\nNeeds you: yes')], 0),
+                   ('message after the reply', [asked, done, dict(asked, time='2026-12-30T06:20:00Z')], 0),
+                   ('newer user prompt', [asked, done], ended + 1),
+                   ('no reply time', [asked, dict(done, time=None)], 0))
+        with patch.object(server, 'snapshot') as snapshot:
+            for reason, messages, user_at in refused:
+                snapshot.return_value = {'thread': TARGET_THREAD, 'messages': messages}
+                self.user_prompt_at.return_value = user_at
+                with self.subTest(reason=reason), self.assertRaisesRegex(RuntimeError, 'cannot confirm that tab finished'):
+                    self.act()
+            self.close.assert_not_called()
+            snapshot.return_value = {'thread': TARGET_THREAD, 'messages': [asked, done]}
+            self.user_prompt_at.return_value = server.activity.stamp(asked['time'])
+            self.assertEqual(self.act(), {'closed': '%2'})
+
     def test_coordinator_refuses_done_mark_older_than_user_prompt(self):
         self.options.return_value = {'%2': helper_tabs.PaneOptions(record=None, done=TARGET_THREAD, done_at='12')}
         self.user_prompt_at.return_value = 13
-        self.last_turn.return_value = 'Please choose.\nNeeds you: yes'
+        self.last_turn.return_value = {'text': 'Please choose.\nNeeds you: yes'}
         with self.assertRaisesRegex(RuntimeError, 'cannot confirm that tab finished'):
             self.act()
         self.close.assert_not_called()
@@ -464,7 +489,7 @@ class TidyTests(unittest.TestCase):
     def test_coordinator_accepts_done_mark_after_user_prompt(self):
         self.options.return_value = {'%2': helper_tabs.PaneOptions(record=None, done=TARGET_THREAD, done_at='12')}
         self.user_prompt_at.return_value = 11
-        self.last_turn.return_value = 'Please choose.\nNeeds you: yes'
+        self.last_turn.return_value = {'text': 'Please choose.\nNeeds you: yes'}
         self.assertEqual(self.act(), {'closed': '%2'})
         self.assertEqual(self.user_prompt_at.call_count, 2)
 
@@ -631,7 +656,7 @@ class TidyTests(unittest.TestCase):
             ('viewed', lambda: self.watching.configure_mock(return_value=True), 'Someone views that tab'),
             ('unresolved', lambda: self.target.update(codex_unresolved=True), 'already has a conversation'),
             ('no conversation', lambda: self.target.update(thread=None), 'cannot confirm that tab'),
-            ('not finished', lambda: self.last_turn.configure_mock(return_value='Pick one?\nNeeds you: yes'),
+            ('not finished', lambda: self.last_turn.configure_mock(return_value={'text': 'Pick one?\nNeeds you: yes'}),
              'cannot confirm that tab finished'),
         )
         for name, change, message in cases:
@@ -715,7 +740,7 @@ class TidyTests(unittest.TestCase):
                                 ('10', 'Work finished.'), (10, 'Please choose.\nNeeds you: yes'), (10, '')):
             with self.subTest(finished=finished, reply=reply):
                 self.timeline.return_value = {'finished': finished}
-                self.last_turn.return_value = reply
+                self.last_turn.return_value = {'text': reply}
                 with self.assertRaisesRegex(RuntimeError, 'cannot confirm that tab finished'):
                     self.act()
         self.close.assert_not_called()
@@ -1143,7 +1168,7 @@ class AcpCloseTests(unittest.TestCase):
         import agy_acp
         with patch.object(agy_acp, 'finished_at', return_value=ended) as host:
             result = tab_tidy._finished(self.target, info or {'state': 'Idle'}, Mock(),
-                                        Mock(return_value={}), Mock(return_value=reply), Mock(return_value=user_at))
+                                        Mock(return_value={}), Mock(return_value={'text': reply}), Mock(return_value=user_at))
         return result, host
 
     def test_no_terminal_draft_is_read(self):
@@ -1176,7 +1201,7 @@ class AcpLastTurnTests(unittest.TestCase):
                 patch.object(server, 'snapshot', return_value={'thread': TARGET_THREAD, 'messages': messages}):
             for ended, expected in ((10.0, 'Checked.\nNeeds you: no'), (None, '')):
                 with self.subTest(ended=ended), patch.object(agy_acp, 'finished_at', return_value=ended):
-                    self.assertEqual(server.last_turn(entry), expected)
+                    self.assertEqual(server.last_turn(entry).get('text', ''), expected)
 
 
 class AcpFinishedAtTests(unittest.TestCase):

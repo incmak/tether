@@ -9,6 +9,7 @@ import sys
 from threading import Lock
 import time
 
+import activity
 import agents
 import agy_acp
 import attention
@@ -243,10 +244,15 @@ def _finished(target, info, run, timeline, last_turn, user_prompt_at):
             if math.isfinite(done_at) and user_at <= done_at:
                 return True
         # agy's transcript has no end-of-turn record; an ACP host knows how the last turn ended (B1477).
-        finished = agy_acp.finished_at(target) if target.get('agent_channel') == 'acp' else timeline(pane).get('finished')
+        acp = target.get('agent_channel') == 'acp'
+        finished = agy_acp.finished_at(target) if acp else timeline(pane).get('finished')
+        final = last_turn(target)
+        if finished is None and not acp:
+            # A Tether restart loses the finish time. The transcript keeps the time of the completed turn's reply (B1984).
+            finished = activity.stamp(final.get('time')) or None
         if type(finished) not in (int, float) or not (math.isfinite(finished) and user_at <= finished):
             return False
-        reply = last_turn(target)
+        reply = final.get('text') or ''
     except (injected_prompts.ReceiptsUnreadable, ValueError, TypeError, OverflowError):
         return False
     return bool(reply.strip()) and attention.reply_ask(reply)[0] != 'yes'
