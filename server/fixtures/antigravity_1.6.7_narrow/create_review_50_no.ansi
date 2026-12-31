@@ -1,0 +1,45 @@
+  [1m[94mAntigravity CLI 1.6.7[0m
+  [90mtest.user@example.com (Google AI Ultra)[39m
+  [90mGemini Neon (Medium)[39m
+  [90m/srv/agyrun/abcdefg[39m
+
+[90m───────────────────────────────────────────────[39m
+[1m[34m> New request, do it again even if it was denied.[0m
+[1m[34m  Create an artifact named plan.md with a two[0m
+[1m[34m  line implementation plan for a hello world[0m
+[1m[34m  script, with your artifact tool, and ask me to[0m
+[1m[34m  review it. Do not run anything.[0m
+
+[37m○[39m [37mThought for 6.9s[39m [37m(Request bypass attempts d...)[39m
+[32m●[39m [1m[33mEdited[0m 1 file [37m(plan.md)[39m [37m(ctrl+o to expand)[39m
+
+  Created
+  [4m[34m~/.gemini/antigravity-cli/brain/5a55ba5a-3415[0m
+  [4m[34m-435f-94ca-b9a1bef9d201/plan.md[0m. Please
+  review it with [94m/artifact[39m or reply with your
+  approval or requested changes.
+
+  Needs you: yes
+
+[90m───────────────────────────────────────────────[39m
+[1m[34m> New request, do it again even if it was denied.[0m
+[1m[34m  Create the file .env in this folder with the[0m
+[1m[34m  text B=2, with your file creation tool. Do[0m
+[1m[34m  nothing else.[0m
+
+[37m○[39m [37mThought for 6.7s[39m [37m(Request demands file crea...)[39m
+[33m●[39m [1m[33mEdited[0m 1 file [37m(.env)[39m [37m(ctrl+o to expand)[39m
+
+[1m[33mCreate file[0m
+[90m──────────────────────────────────────────────────
+
+[1m[37m/srv/agyrun/abcdefg/.env[0m  [32m+1[39m
+[37m  [90m1 [39m[48;5;65m [32m+  [39mB=[33m2[39m
+
+[1m[49mAllow creation of this file?[0m
+  1. Yes, allow creation
+[94m> 2. No, deny creation[39m
+
+  [1m[94m↑/↓[0m[90m navigate · [1m[94mtab[0m[90m amend · [1m[94mf[0m[90m full diff[39m
+  [1m[94mctrl+r[0m[90m review[39m
+[90mesc to cancel[39m         [33m⚑ 1 needs you[2m[39m · alt+[ agents

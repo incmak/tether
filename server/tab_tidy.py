@@ -103,7 +103,7 @@ def _agy_trust(plain):
     if last is None:
         return False
     tail = rows[last + 1:]
-    return (tail[:1] == ['↑/↓ Navigate · enter Confirm']
+    return (tail[:1] in (['↑/↓ Navigate · enter Confirm'], ['↑/↓ navigate · enter confirm'])
             and (len(tail) == 1 or len(tail) == 2 and ' · ' in tail[1]))
 
 

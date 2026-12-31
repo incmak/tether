@@ -70,7 +70,7 @@ class PromptDraftTest(unittest.TestCase):
                        'esc to cancel Gemini', 'Delete'):
             with self.subTest(footer=footer):
                 self.assertFalse(terminal._agy_prompt_footer(footer))
-        for hint in ('', terminal.AGY_BUSY_HINT, terminal.AGY_QUEUE_FOOTER):
+        for hint in ('', terminal.AGY_BUSY_HINT, *terminal.AGY_QUEUE_FOOTERS):
             self.assertTrue(terminal._agy_prompt_footer(hint))
             for status in terminal.AGY_MENU_STATUS:
                 if status:
@@ -154,7 +154,7 @@ class PromptDraftTest(unittest.TestCase):
     def test_a_bare_row_is_a_queue_only_on_a_narrow_pane_with_the_queue_footer(self):
         rows = [row.rstrip() for row in terminal.ANSI_SGR.sub('', screen('queue3_36x40')).splitlines()]
         start = terminal._antigravity_composer(rows)[0]
-        busy = [row.replace(terminal.AGY_QUEUE_FOOTER, terminal.AGY_BUSY_HINT) for row in rows]
+        busy = [row.replace(terminal.AGY_QUEUE_FOOTERS[0], terminal.AGY_BUSY_HINT) for row in rows]
         self.assertFalse(terminal._antigravity_has_queue_row(busy, start))
         wide = [row + '─' * 14 if row.startswith('──') else row for row in rows]
         self.assertFalse(terminal._antigravity_has_queue_row(wide, start))

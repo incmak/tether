@@ -293,7 +293,7 @@ def _antigravity_picker_status_valid(status, rows):
 
 def antigravity_picker_frame(text):
     """Identify the visible picker for Escape even when the cursor or rows cannot be read."""
-    from terminal_input import _antigravity_known_status
+    from terminal_input import _antigravity_known_status, agy_hints
 
     lines = [line.rstrip() for line in text.splitlines() if line.strip()]
     # The right-aligned mode/model status can follow the key hint. A status as wide as the pane has no padding.
@@ -308,8 +308,9 @@ def antigravity_picker_frame(text):
         return None
     shown_keys = ' '.join(' '.join(lines[hint:]).split())
     # For Escape, a changed key hint must be a single footer at the end of the panel.
-    escape_hint = hint == len(lines) - 1 and shown_keys.endswith(' esc Go Back')
-    if not escape_hint and not any(keys.startswith(shown_keys) for keys in (*AGY_KEY_HINTS, AGY_ORCHESTRATOR_HINT, AGY_LOCKED_HINT)):
+    escape_hint = hint == len(lines) - 1 and shown_keys.endswith(agy_hints(' esc Go Back'))
+    if not escape_hint and not any(keys.startswith(shown_keys)
+                                   for keys in agy_hints(*AGY_KEY_HINTS, AGY_ORCHESTRATOR_HINT, AGY_LOCKED_HINT)):
         return None
     rows = lines[heading + 2:hint]
     if rows and rows[0].startswith('  ') and RULE_LINE.match(rows[0]):
@@ -329,6 +330,8 @@ def antigravity_picker_frame(text):
 
 def antigravity_panel(text):
     """Read the model rows and the selected row's plan note from the active picker."""
+    from terminal_input import agy_hints
+
     frame = antigravity_picker_frame(text)
     if frame is None:
         return None
@@ -339,10 +342,12 @@ def antigravity_panel(text):
                   or any(line.startswith('  Effort ') for line in rows)):
         return None
     if not roles and rows and AGY_LOCK_NOTE.fullmatch(rows[-1]) and not AGY_CURRENT_CONTEXT.search(rows[-1]):
-        if not AGY_LOCKED_HINT.startswith(shown_keys) or any(line.startswith('  Effort ') for line in rows[:-1]):
+        if not any(keys.startswith(shown_keys) for keys in agy_hints(AGY_LOCKED_HINT)) or any(
+                line.startswith('  Effort ') for line in rows[:-1]):
             return None
         lock_note = rows.pop().strip()
-    elif not any(keys.startswith(shown_keys) for keys in ((AGY_ORCHESTRATOR_HINT,) if roles else AGY_KEY_HINTS)):
+    elif not any(keys.startswith(shown_keys)
+                 for keys in agy_hints(*((AGY_ORCHESTRATOR_HINT,) if roles else AGY_KEY_HINTS))):
         return None
     if sum(line.startswith('> ') for line in rows) != 1 or any(
             RULE_LINE.match(line) or (' · ' in line and not (line.count(' · ') == 1 and AGY_CURRENT_CONTEXT.search(line)))

@@ -14,10 +14,10 @@ from test_agy_file_approval import RUN_COMMANDS, ChooserHarness
 
 FOLDER = Path(__file__).with_name('fixtures') / 'antigravity_1.6.4_denied'
 STANDING = (2, 3, 5, 6)
-# The version note on a tab that runs another version, and on a tab with no known version. Both must name 1.6.4 as the
-# version Tether checked, so the tab's own version is never 1.6.4 here.
-NOTES = {'1.7.0': r'knows this question from Antigravity CLI 1\.6\.4\. This tab runs Antigravity CLI 1\.7\.0\.',
-         None: r'version of this tab is unknown\. Tether checked this question on Antigravity CLI 1\.6\.4\.'}
+# The version note on a tab that runs another version, and on a tab with no known version. Both must name 1.6.7 as the
+# version Tether checked, so the tab's own version is never 1.6.7 here.
+NOTES = {'1.7.0': r'knows this question from Antigravity CLI 1\.6\.7\. This tab runs Antigravity CLI 1\.7\.0\.',
+         None: r'version of this tab is unknown\. Tether checked this question on Antigravity CLI 1\.6\.7\.'}
 WIDTHS = (120, 50)
 DENY_HERE = "No, and always deny for commands that start with 'touch' in this conversation"
 
@@ -161,7 +161,7 @@ class DeniedCommandTests(ChooserHarness):
             terminal.respond_approval(self.entry, shown['id'], choice=4, run=run)
         self.assertEqual(self.keys, ['Down'])
 
-    def test_no_raw_key_answers_it_and_the_refusal_names_1_6_4(self):
+    def test_no_raw_key_answers_it_and_the_refusal_names_1_6_7(self):
         screens = {f'{width} row {row}': screen(width, row) for width in WIDTHS for row in range(1, 7)}
         screens.update((name, change(screen(width))) for name, (width, change) in UNKNOWN.items())
         for width in WIDTHS:  # the pane is too short: the question, or the question and row 1, scrolled off

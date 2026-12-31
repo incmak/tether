@@ -1,0 +1,45 @@
+[1m[34m  for a hello world script,[0m
+[1m[34m  with your artifact tool, and[0m
+[1m[34m  ask me to review it. Do not[0m
+[1m[34m  run anything.[0m
+
+[37m○[39m [37mThought for 6.9s[39m [37m(Request...)[39m
+[32m●[39m [1m[33mEdited[0m 1 file [37m(ctrl+o to[39m
+[37mexpand)[39m
+
+  Created
+  [4m[34m~/.gemini/antigravity-cli/b[0m
+  [4m[34mrain/5a55ba5a-3415-435f-94c[0m
+  [4m[34ma-b9a1bef9d201/plan.md[0m.
+  Please review it with
+  [94m/artifact[39m or reply with
+  your approval or requested
+  changes.
+
+  Needs you: yes
+
+[90m─────────────────────────────[39m
+[1m[34m> New request, do it again even[0m
+[1m[34m  if it was denied. Create the[0m
+[1m[34m  file .env in this folder with[0m
+[1m[34m  the text B=2, with your file[0m
+[1m[34m  creation tool. Do nothing[0m
+[1m[34m  else.[0m
+
+[37m○[39m [37mThought for 6.7s[39m [37m(Request...)[39m
+[33m●[39m [1m[33mEdited[0m 1 file [37m(ctrl+o to[39m
+[37mexpand)[39m
+
+[1m[33mCreate file[0m
+[90m────────────────────────────────
+
+[1m[37m/srv/agyrun/abcdefg/.env[0m  [32m+1[39m
+[37m  [90m1 [39m[48;5;65m [32m+  [39mB=[33m2[39m
+
+[1m[49mAllow creation of this file?[0m
+[94m> 1. Yes, allow creation[39m
+  2. No, deny creation
+
+  [1m[94m↑/↓[0m[90m navigate · [1m[94mf[0m[90m full diff[39m
+  [1m[94mctrl+r[0m[90m review[39m
+[90mes[39m  [33m⚑ 1 needs you[2m[39m · alt+[ agents

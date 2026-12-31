@@ -66,6 +66,8 @@ class StuckScreenTests(unittest.TestCase):
             ('claude', 'claude-trust', 'claude_2.1.337_trust',
              ('trust_50.txt', 'trust_50.ansi', 'trust_80.txt', 'trust_80.ansi',
               'tether_tab_120.txt', 'tether_tab_120.ansi')),
+            ('antigravity', 'agy-trust', 'antigravity_1.6.7_narrow',
+             ('trust_120.ansi', 'trust_50.ansi', 'trust_36.ansi', 'trust_120_joined.ansi')),
             ('antigravity', 'agy-trust', 'antigravity_1.6.4_trust',
              tuple(f'trust_{width}{kind}' for width in (120, 50, 36) for kind in ('.txt', '.ansi', '_joined.ansi'))),
             ('antigravity', 'agy-trust', 'antigravity_1.6.3_trust',

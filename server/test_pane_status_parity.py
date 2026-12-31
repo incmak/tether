@@ -58,6 +58,8 @@ def fingerprints():
                                                    # agy 1.6.1 (B1539) and later trust prompt captures: test_tab_tidy checks them.
                                                    'antigravity_1.6.1_trust', 'antigravity_1.6.2_trust',
                                                    'antigravity_1.6.3_trust', 'antigravity_1.6.4_trust',
+                                                   # B2000's agy 1.6.7 lower-case hints: test_agy_lower_case_hints checks them.
+                                                   'antigravity_1.6.7_narrow',
                                                    # B1180's Codex 0.170.0 review pointer captures: test_terminal_input
                                                    # checks them.
                                                    'codex_0.170.0_review_pointer',

@@ -460,7 +460,7 @@ def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
 
 
 AGY_MODES = ('auto', 'plan', 'default', 'accept-edits')
-AGY_CHECKED_MODES = '1.6.4'
+AGY_CHECKED_MODES = '1.6.7'
 
 
 def antigravity_mode_screen(styled):
@@ -470,7 +470,7 @@ def antigravity_mode_screen(styled):
     accept-edits. Default has no hint, and neither has a session that still starts, so an empty box proves no mode.
     `composer` marks a verified composer that shows no status at all: Shift+Tab can only change the mode there.
     """
-    from terminal_input import (AGY_BUSY_HINT, AGY_KNOWN_EFFORTS, AGY_ORCHESTRATOR_STATUS, AGY_QUEUE_FOOTER,
+    from terminal_input import (AGY_BUSY_HINT, AGY_KNOWN_EFFORTS, AGY_ORCHESTRATOR_STATUS, AGY_QUEUE_FOOTERS,
                                 AGY_TASKS_STATUS, _antigravity_composer, _antigravity_has_queue_row,
                                 _antigravity_working_above, antigravity_hint_mode, antigravity_input_box, approval)
 
@@ -491,10 +491,10 @@ def antigravity_mode_screen(styled):
         if working is not True or queued:
             return unread
         rest = footer_row[len(AGY_BUSY_HINT):]
-    elif footer_row.startswith(AGY_QUEUE_FOOTER):
+    elif footer_row.startswith(AGY_QUEUE_FOOTERS):
         if not queued:
             return unread
-        rest = footer_row[len(AGY_QUEUE_FOOTER):]
+        rest = next(footer_row[len(hint):] for hint in AGY_QUEUE_FOOTERS if footer_row.startswith(hint))
     elif working is not False or queued:
         return unread
     elif footer_row.startswith('? for shortcuts'):

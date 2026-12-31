@@ -687,12 +687,22 @@ AGY_COMMAND_QUESTION = 'Run this command?'
 AGY_DIFF_HEAD = re.compile(r'(?P<path>\S.*?)  (?:\+(?P<added>\d+)(?: -(?P<removed>\d+))?|-(?P<deleted>\d+))')
 # One diff row: the line number, then + or -, then the text. agy shows no context rows (live, 1.5.30).
 AGY_DIFF_ROW = re.compile(r' *\d+  ([+-])(?:  .*)?')
-AGY_DIFF_FOOTERS = tuple((f'  ↑/↓ Navigate{amend} · f full diff{review}', bool(amend))
-                         for amend in ('', ' · tab Amend') for review in ('', ' · ctrl+r Review'))
+
+
+def agy_hints(*rows):
+    """Each key-hint row in both exact spellings: agy 1.6.6 and older capitalize the action ("↑/↓ Navigate"), 1.6.7 does
+    not ("↑/↓ navigate", B2000), but keeps "Keyboard:". A row that mixes the two matches neither."""
+    return (*rows, *(row.lower().replace('keyboard: ', 'Keyboard: ') for row in rows))
+
+
+AGY_DIFF_FOOTERS = tuple((row, ' · tab ' in row) for row in agy_hints(*(
+    f'  ↑/↓ Navigate{amend} · f full diff{review}'
+    for amend in ('', ' · tab Amend') for review in ('', ' · ctrl+r Review'))))
 # With No selected, a pane too narrow for the whole footer (under 40 columns) shows it on two rows (live, 1.6.4, 34 to
 # 39 columns, fixtures/antigravity_1.6.4_narrow; B1544). _agy_unwrap_footer reads them as the one footer.
 AGY_DIFF_NO_FOOTER = '  ↑/↓ Navigate · tab Amend · f full diff'
 AGY_DIFF_NO_ROWS = ['  ↑/↓ Navigate · tab Amend', '  f full diff']
+# agy 1.6.7 instead breaks every chooser footer that is wider than the pane between two hints (_agy_wrap_footer).
 # The Antigravity choosers Tether answers, keyed by their one-line question, as captured live (B967, B1359): the
 # 1.5.25 command chooser (fixtures/antigravity_1.5.25_approval, the same in 1.5.30) and the 1.5.30 file choosers
 # (fixtures/antigravity_1.5.30_approval). A file chooser stands under its title and a rule, then a blank row and the
@@ -710,7 +720,8 @@ AGY_CHOOSERS = {
                  re.compile(r"Yes, and always allow in this conversation for commands that start with '([^'\n]+)'"),
                  re.compile(r"Yes, and always allow for commands that start with '([^'\n]+)' \(Persist to settings\.json\)"),
                  re.compile(r'No, cancel')),
-        'footers': (('  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command', None),), 'extra': None},
+        'footers': tuple((row, None) for row in agy_hints('  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command')),
+        'extra': None},
     'Allow creation of this file?': {
         'title': 'Create file', 'head': AGY_DIFF_HEAD,
         'rows': (re.compile(r'Yes, allow creation'), re.compile(r'No, deny creation')),
@@ -724,7 +735,7 @@ AGY_CHOOSERS = {
     'Allow access to this file?': {
         'title': 'File access', 'head': re.compile(r'Read: (?P<path>\S.*)'),
         'rows': (re.compile(r'Yes, allow access'), re.compile(r'No, deny access')),
-        'footers': (('  ↑/↓ Navigate', None),), 'extra': None},
+        'footers': tuple((row, None) for row in agy_hints('  ↑/↓ Navigate')), 'extra': None},
     # B1360 (fixtures/antigravity_1.5.30_mcp): agy asks before each MCP tool call. The request is the "SERVER/TOOL"
     # row, which rows 2, 3, 5 and 6 repeat in quotes (_agy_chooser checks that they name it). At 50 columns those rows
     # wrap at the left edge. The screen shows no arguments. "tab Amend" shows on every row; "ctrl+r Review" while agy
@@ -737,7 +748,8 @@ AGY_CHOOSERS = {
                  re.compile(r'No, deny tool call'),
                  re.compile(r"No, and always deny tool '([^'\n]+)' in this conversation"),
                  re.compile(r"No, and always deny tool '([^'\n]+)' \(Persist to settings\.json\)")),
-        'footers': tuple((f'  ↑/↓ Navigate · tab Amend{review}', None) for review in ('', ' · ctrl+r Review')),
+        'footers': tuple((row, None) for row in agy_hints('  ↑/↓ Navigate · tab Amend',
+                                                          '  ↑/↓ Navigate · tab Amend · ctrl+r Review')),
         'extra': None},
     # B1532 (fixtures/antigravity_1.5.32_url): agy asks before an MCP tool opens a URL. The same six-row chooser and the
     # same rules ('mcp'); the request row is the host, not the whole URL (_agy_url_has_host).
@@ -750,7 +762,8 @@ AGY_CHOOSERS = {
                  re.compile(r'No, deny access'),
                  re.compile(r"No, and always deny access to '([^'\n]+)' in this conversation"),
                  re.compile(r"No, and always deny access to '([^'\n]+)' \(Persist to settings\.json\)")),
-        'footers': tuple((f'  ↑/↓ Navigate · tab Amend{review}', None) for review in ('', ' · ctrl+r Review')),
+        'footers': tuple((row, None) for row in agy_hints('  ↑/↓ Navigate · tab Amend',
+                                                          '  ↑/↓ Navigate · tab Amend · ctrl+r Review')),
         'extra': None},
 }
 # The command chooser after the same command was denied in this conversation (B1541, fixtures/antigravity_1.6.4_denied):
@@ -800,8 +813,9 @@ AGY_SHORT_COMMAND = {
     'title': 'Command', 'head': None, 'short': True,
     'rows': (re.compile(r'Yes, run command'), re.compile(r'No, cancel')),
     # "ctrl+r Review" shows while agy has an artifact to review (live, 1.5.30).
-    'footers': tuple((f'  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command{review}', None)
-                     for review in ('', ' · ctrl+r Review')),
+    'footers': tuple((row, None) for row in agy_hints(
+        '  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command',
+        '  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command · ctrl+r Review')),
     'extra': None}
 AGY_REQUEST_HEAD = 'Requesting permission for:'
 # In a pane under 39 columns agy 1.6.4 breaks that row at the pane's edge as if its color codes took columns, so a piece
@@ -822,7 +836,7 @@ AGY_FILE_KEYS = ('Answer Antigravity\'s file question with the buttons on its ca
 # chooser (fixtures/antigravity_1.5.30_approval, antigravity_1.5.30_mcp).
 AGY_SHORT_VERSION = '1.5.30'
 AGY_HOST_VERSION = '1.5.32'  # the URL chooser (fixtures/antigravity_1.5.32_url)
-AGY_DENIED_VERSION = '1.6.4'  # AGY_DENIED_COMMAND
+AGY_DENIED_VERSION = '1.6.7'  # AGY_DENIED_COMMAND
 
 
 def agy_short_note(entry, checked=AGY_SHORT_VERSION):
@@ -1046,25 +1060,48 @@ def _agy_footer(spec, row, width):
     unknown row. The row is a known footer, or exactly what a pane of this width shows of one that is wider (live: the
     command footer at 50 columns). A cut just after a blank leaves the row one column short of the edge, because the
     capture drops that blank (live: the command footer at 36 and 48 columns, B1544). A cut row counts only when every
-    footer it can be names "tab Amend" the same way."""
+    footer it can be names "tab Amend" the same way. agy 1.6.7 wraps a footer and never cuts one (_agy_unwrap_footer), so
+    a cut row in its spelling refuses."""
     whole = {amend for text, amend in spec['footers'] if row == text}
     if whole or spec.get('mcp'):
         return whole  # the MCP chooser takes its whole footer only: a cut one can hide a hint (B1360 r1 #3)
     if width is None or len(row) < len('  ↑/↓ Navigate'):
         return set()
     cut = {amend for text, amend in spec['footers']
-           if _terminal_columns(text) > width and row == text[:width].rstrip()}
+           if text != text.lower() and _terminal_columns(text) > width and row == text[:width].rstrip()}
     return cut if len(cut) == 1 else set()
 
 
-def _agy_unwrap_footer(lines, width):
-    """The lines with a create or edit chooser's footer that agy put on two rows (AGY_DIFF_NO_ROWS) as its one row, so
-    one line fewer; the same lines when the pane is wide enough for the footer or does not show those two rows."""
-    if width is None or width >= _terminal_columns(AGY_DIFF_NO_FOOTER):
+def _agy_wrap_footer(text, width):
+    """The rows agy 1.6.7 draws for a chooser footer: it breaks between two hints, before the first hint that does not
+    fit, and starts each row with 2 blanks (live, every width from 26 to 62 columns; fixtures/antigravity_1.6.7_narrow).
+    None when one hint alone is wider than the pane: agy cuts that one, so it refuses."""
+    rows = []
+    for hint in text.strip().split(' · '):
+        if rows and _terminal_columns(f'{rows[-1]} · {hint}') <= width:
+            rows[-1] += f' · {hint}'
+        else:
+            rows.append(f'  {hint}')
+    return rows if all(_terminal_columns(row) <= width for row in rows) else None
+
+
+def _agy_unwrap_footer(lines, width, footers):
+    """The lines with a chooser footer that agy put on two or more rows as its one row, so fewer lines; the same lines
+    when the pane is wide enough or does not show exactly those rows. agy 1.6.6 and older wrap one footer only
+    (AGY_DIFF_NO_ROWS)."""
+    if width is None:
         return lines
-    at = next((i for i in range(len(lines) - 2, -1, -1)
-               if [line.rstrip() for line in lines[i:i + 2]] == AGY_DIFF_NO_ROWS), None)
-    return lines if at is None else [*lines[:at], AGY_DIFF_NO_FOOTER, *lines[at + 2:]]
+    wrapped = [(rows, text) for text, _ in footers
+               if (rows := AGY_DIFF_NO_ROWS if text == AGY_DIFF_NO_FOOTER else
+                   _agy_wrap_footer(text, width) if text == text.lower() else None)
+               and _terminal_columns(text) > width]
+    wrapped.sort(key=lambda item: len(item[0]), reverse=True)  # a footer's rows can start with a shorter footer's rows
+    shown = [line.rstrip() for line in lines]
+    for at in range(len(lines) - 1, -1, -1):
+        for rows, text in wrapped:
+            if shown[at:at + len(rows)] == rows:
+                return [*lines[:at], text, *lines[at + len(rows):]]
+    return lines
 
 
 def _agy_request(spec, request, width):
@@ -1266,8 +1303,7 @@ def _agy_chooser(spec, frame, lines, start, question_end, choices, options, sele
             and not (frame and _agy_request(spec, [line.rstrip() for line in lines[frame + 1:start]], width))):
         return False
     tail = [line.rstrip() for line in lines[last if spec.get('mcp') or spec.get('denied') else choices[-1][0] + 1:]]
-    if spec['footers'] is AGY_DIFF_FOOTERS:
-        tail = _agy_unwrap_footer(tail, width)
+    tail = _agy_unwrap_footer(tail, width, spec['footers'])
     if spec['extra'] and len(tail) > 2 and spec['extra'].fullmatch(tail[2]):
         del tail[2]
     if len(tail) < 3 or tail[0] or any(tail[3:]):
@@ -2166,7 +2202,7 @@ def agy_cursor_moved(base, screen, rows, footer=None):
     if len(old) != len(new):
         return False
     if footer is not None:
-        old, new = (_agy_unwrap_footer(lines, footer['width']) for lines in (old, new))
+        old, new = (_agy_unwrap_footer(lines, footer['width'], AGY_DIFF_FOOTERS) for lines in (old, new))
         if len(old) != len(new):
             short, long = sorted((old, new), key=len)
             full = bool(long[-1].strip())
@@ -2187,7 +2223,10 @@ def agy_cursor_moved(base, screen, rows, footer=None):
 # with No selected (fixtures/antigravity_1.5.30_approval/README.md). The access chooser, the command choosers and
 # folder trust keep one footer, so no footer change passes on them. Review r3 #6: the footers are the parser's
 # AGY_DIFF_FOOTERS, so " · ctrl+r Review" (B1359) is in them; the rule keeps that hint as drawn and changes only Amend.
-AGY_AMEND_FOOTERS = {(text.endswith(' · ctrl+r Review'), amend): text for text, amend in AGY_DIFF_FOOTERS}
+AGY_AMEND_FOOTERS = {text: {other_amend: other for other, other_amend in AGY_DIFF_FOOTERS
+                            if other.replace(' · tab Amend', '').replace(' · tab amend', '')
+                            == text.replace(' · tab Amend', '').replace(' · tab amend', '')}
+                     for text, _ in AGY_DIFF_FOOTERS}  # each footer: the pair it belongs to, by "names tab Amend"
 AGY_DIFF_QUESTIONS = ('Allow creation of this file?', 'Accept this file edit?')
 
 
@@ -2200,12 +2239,12 @@ def agy_amend_footer(card, screen):
     rows_at = card['_agy_rows_at']
     lines = [line.rstrip() for line in screen.splitlines()]
     width = _agy_pane_width(lines, rows_at[0])
-    lines = _agy_unwrap_footer(lines, width)
-    at = [i for i, line in enumerate(lines) if line in AGY_AMEND_FOOTERS.values()]
+    lines = _agy_unwrap_footer(lines, width, AGY_DIFF_FOOTERS)
+    at = [i for i, line in enumerate(lines) if line in AGY_AMEND_FOOTERS]
     if len(at) != 1:
         return None
-    review = lines[at[0]].endswith(' · ctrl+r Review')
-    by_row = {line: AGY_AMEND_FOOTERS[review, row > 0] for row, line in enumerate(rows_at)}
+    pair = AGY_AMEND_FOOTERS[lines[at[0]]]
+    by_row = {line: pair[row > 0] for row, line in enumerate(rows_at)}
     if lines[at[0]] != by_row[rows_at[card['_selected']]]:
         return None
     return {'at': at[0], 'by_row': by_row, 'width': width}
@@ -5599,7 +5638,7 @@ def codex_input_box(lines, start, end, *, slash_menu=False, width=None):
                         and not any(NUMBERED_ITEM.match(row) for row in rest[1:]))
 
 
-AGY_CHECKED_VERSION = '1.6.4'  # Stop, the composer and the model picker
+AGY_CHECKED_VERSION = '1.6.7'  # Stop, the composer and the model picker
 AGY_SCREEN_CHANGED = (f' An Antigravity update may have changed the screen. '
                       f'Tether recognizes Antigravity CLI {AGY_CHECKED_VERSION}.')
 AGY_UNVERIFIED_BOX = ('Cannot verify the Antigravity input box on screen. '
@@ -5653,62 +5692,70 @@ AGY_REFUSED_COMMANDS = {
     'voice': (f'Tether cannot run /voice on Antigravity CLI {AGY_COMMAND_VERSION} because it uses the server’s '
               'local microphone and speaker, not your device. Use the microphone button in Tether’s message box instead.'),
 }
+
+
+def _agy_hint_re(pattern):
+    """A panel's key hints in both exact spellings (agy_hints). The pattern may hold no escape that changes meaning in
+    lower case, such as \\S."""
+    return re.compile('|'.join(f'(?:{spelling})' for spelling in agy_hints(pattern)))
+
+
 # Verified Antigravity CLI 1.5.28 composer-anchored panels and pickers (server/fixtures/antigravity_1.5.28_commands).
 # (name, title, header_re, footer_re, keys, require_status)
 _AGY_EXTRA_PANELS = (
     ('context', 'Context Usage', re.compile(r'└ Context Usage'),
-     re.compile(r'↑/↓ Scroll · pgup/pgdown Page · ctrl\+end Bottom(?: · |\n)ctrl\+home Top · esc Close'),
+     _agy_hint_re(r'↑/↓ Scroll · pgup/pgdown Page · ctrl\+end Bottom(?: · |\n)ctrl\+home Top · esc Close'),
      ('Up', 'Down', 'Escape'), False),
     ('credits', 'AI Credits', re.compile(r'Antigravity CLI credits'),
-     re.compile(r'Keyboard: ↑/↓ Navigate enter Select / Toggle esc Close'),
+     _agy_hint_re(r'Keyboard: ↑/↓ Navigate enter Select / Toggle esc Close'),
      ('Up', 'Down', 'Enter', 'Escape'), True),
     ('agents', 'Agents', re.compile(r'Create New Agents'),
-     re.compile(r'Keyboard: ↑/↓ Navigate enter Select / Toggle k Kill Active Subagent esc Go Back'),
+     _agy_hint_re(r'Keyboard: ↑/↓ Navigate enter Select / Toggle k Kill Active Subagent esc Go Back'),
      ('Up', 'Down', 'Enter', 'Escape'), True),
     ('artifact', 'Artifacts', re.compile(r'Artifacts'),
-     re.compile(r'Keyboard: ↑/↓ Navigate p preview enter open ctrl\+g open in editor esc Dismiss'),
+     _agy_hint_re(r'Keyboard: ↑/↓ Navigate p preview enter open ctrl\+g open in editor esc Dismiss'),
      ('Up', 'Down', 'Enter', 'Escape'), True),
     ('tasks', 'Tasks', re.compile(r'Tasks'),
-     re.compile(r'Keyboard: ↑/↓ Navigate ←/→ Page enter View output k Kill Task x Remove Task From List'),
+     _agy_hint_re(r'Keyboard: ↑/↓ Navigate ←/→ Page enter View output k Kill Task x Remove Task From List'),
      ('Up', 'Down', 'Left', 'Right', 'Enter'), True),
     ('skills', 'Skills', re.compile(r'Skills'),
-     re.compile(r'Keyboard: ↑/↓ Navigate enter View esc Cancel'),
+     _agy_hint_re(r'Keyboard: ↑/↓ Navigate enter View esc Cancel'),
      ('Up', 'Down', 'Enter', 'Escape'), True),
     ('hooks', 'Hooks', re.compile(r'Hooks'),
-     re.compile(r'↑/↓ Navigate · enter Select'),
+     _agy_hint_re(r'↑/↓ Navigate · enter Select'),
      ('Up', 'Down', 'Enter'), True),
     ('permissions', 'Permissions', re.compile(r'Permission Config Editor'),
-     re.compile(r'Keyboard: ↑/↓ Navigate enter Save esc Close'),
+     _agy_hint_re(r'Keyboard: ↑/↓ Navigate enter Save esc Close'),
      ('Up', 'Down', 'Enter', 'Escape'), True),
     ('config', 'Settings', re.compile(r'Settings'),
-     re.compile(r'Keyboard: ↑/↓ Navigate ←/→ Change enter Select esc Clear Search/Exit'),
+     _agy_hint_re(r'Keyboard: ↑/↓ Navigate ←/→ Change enter Select esc Clear Search/Exit'),
      ('Up', 'Down', 'Left', 'Right', 'Enter', 'Escape'), True),
     ('mcp', 'MCP Servers', re.compile(r'MCP Servers'),
-     re.compile(r'Keyboard: ↑/↓ Navigate enter Actions esc Exit'),
+     _agy_hint_re(r'Keyboard: ↑/↓ Navigate enter Actions esc Exit'),
      ('Up', 'Down', 'Enter', 'Escape'), True),
     ('projects', 'Projects', re.compile(r'Projects'),
-     re.compile(r'Keyboard: ↑/↓ Navigate enter (?:New Project|Select) esc Close'),
+     _agy_hint_re(r'Keyboard: ↑/↓ Navigate enter (?:New Project|Select) esc Close'),
      ('Up', 'Down', 'Enter', 'Escape'), False),
     ('feedback', 'Submit Feedback', re.compile(r'Submit Feedback'),
-     re.compile(r'esc Cancel · 1-6 Select & Continue · enter Continue'),
+     _agy_hint_re(r'esc Cancel · 1-6 Select & Continue · enter Continue'),
      ('Up', 'Down', '1', '2', '3', '4', '5', '6', 'Enter', 'Escape'), True),
     ('theme', 'Color Scheme', re.compile(r'Color Scheme'),
-     re.compile(r'Keyboard: ↑/↓ Navigate enter Save esc Cancel'),
+     _agy_hint_re(r'Keyboard: ↑/↓ Navigate enter Save esc Cancel'),
      ('Up', 'Down', 'Enter', 'Escape'), True),
     ('effort', 'Set Effort', re.compile(r'Set Effort'),
-     re.compile(r'Keyboard: ←/→ Effort enter Select esc Go Back'),
+     _agy_hint_re(r'Keyboard: ←/→ Effort enter Select esc Go Back'),
      ('Left', 'Right', 'Enter', 'Escape'), True),
     ('resume', 'Conversations', re.compile(r'CLI Other \(tab to cycle\)'),
-     re.compile(r'Keyboard: ↑/↓ Navigate ←/→ Page ctrl\+f Grouped View enter Select f2 Rename f4 Delete tab Switch Tab esc Go back / Clear search'),
+     _agy_hint_re(r'Keyboard: ↑/↓ Navigate ←/→ Page ctrl\+f Grouped View enter Select f2 Rename f4 Delete tab Switch Tab esc Go back / Clear search'),
      ('Up', 'Down', 'Left', 'Right', 'Tab', 'Enter', 'Escape'), True),
     ('rewind', 'Rewind Conversation', re.compile(r'Rewind Conversation'),
-     re.compile(r'Keyboard: ↑/↓ Navigate enter Select esc Cancel'),
+     _agy_hint_re(r'Keyboard: ↑/↓ Navigate enter Select esc Cancel'),
      ('Up', 'Down', 'Enter', 'Escape'), True),
     ('plugin', 'Plugins', re.compile(r'Plugins'),
-     re.compile(r'Keyboard: ↑/↓ Navigate ←/→ Page tab Cycle Tabs enter Expand Details space Toggle Enable esc Exit'),
+     _agy_hint_re(r'Keyboard: ↑/↓ Navigate ←/→ Page tab Cycle Tabs enter Expand Details space Toggle Enable esc Exit'),
      ('Up', 'Down', 'Left', 'Right', 'Tab', 'Space', 'Enter', 'Escape'), True),
     ('model', 'Switch Model', re.compile(r'Switch Model'),
-     re.compile(r'Keyboard: ↑/↓ Navigate(?: ←/→ Effort)?(?: enter Select)? esc Go Back'),
+     _agy_hint_re(r'Keyboard: ↑/↓ Navigate(?: ←/→ Effort)?(?: enter Select)? esc Go Back'),
      ('Up', 'Down', 'Left', 'Right', 'Enter', 'Escape'), True),
 )
 _AGY_PANEL_TITLES = {'help': 'Help', 'usage': 'Models & Quota'}
@@ -5721,10 +5768,10 @@ def _is_antigravity_panel_header(normalized):
                 or any(spec[2].fullmatch(normalized) for spec in _AGY_EXTRA_PANELS))
 
 
-AGY_QUEUE_FOOTER = '  Press up to edit queued messages'
+AGY_QUEUE_FOOTERS = ('  Press up to edit queued messages', '  press ↑ to edit queued messages')  # to 1.6.6; 1.6.7
 # B911: the same footer as AGY_FOOTER (agy 1.5.25), with the hint captured as its own field.
-AGY_STOP_FOOTER = re.compile(r'(\? for shortcuts|' + re.escape(AGY_BUSY_HINT) + '|' + re.escape(AGY_QUEUE_FOOTER)
-                             + r')?(?: {2,}\S.*)?')
+AGY_STOP_FOOTER = re.compile(r'(\? for shortcuts|' + re.escape(AGY_BUSY_HINT) + '|'
+                             + '|'.join(map(re.escape, AGY_QUEUE_FOOTERS)) + r')?(?: {2,}\S.*)?')
 
 
 def _antigravity_composer(rows):
@@ -5780,7 +5827,7 @@ def antigravity_panel_view(rows):
         head = ' '.join(rows[first].split())
         tail_rows = [' '.join(row.split()) for row in rows[first + 1:content_end] if row]
         if (head == 'Antigravity CLI Changelog' and has_status and len(tail_rows) >= 2
-                and _AGY_CHANGELOG_COUNT.fullmatch(tail_rows[-2]) and tail_rows[-1] == '↑/↓ Navigate · esc Cancel'):
+                and _AGY_CHANGELOG_COUNT.fullmatch(tail_rows[-2]) and tail_rows[-1] in agy_hints('↑/↓ Navigate · esc Cancel')):
             return {'name': 'changelog', 'title': 'Changelog', 'keys': ('Up', 'Down', 'Escape'),
                     'lines': rows[first:content_end]}
         if (head == 'Diff (git) All Changes Per Turn Commit Tree' and tail_rows
@@ -5847,7 +5894,7 @@ def _antigravity_has_queue_row(rows, start):
     # footer then has to show the queue.
     footer = next((row for row in reversed(rows) if row), '')
     return (len(rows[start - 1]) < AGY_QUEUE_HINT_WIDTH and rows[start - 2].startswith('▸ ')
-            and _antigravity_footer_hint(footer) == AGY_QUEUE_FOOTER)
+            and _antigravity_footer_hint(footer) in AGY_QUEUE_FOOTERS)
 
 
 def _antigravity_footer_hint(footer):
@@ -5881,7 +5928,7 @@ def _antigravity_working_above(rows, start):
     # A send hint or the queue footer proves a queue. agy 1.5.25 showed one only under its status row, so without
     # that row the screen is an unverified layout, not idle (B1039 review). A bare ▸ row can be a collapsed thought.
     footer = next((row for row in reversed(rows) if row), '')
-    queued = _antigravity_footer_hint(footer) == AGY_QUEUE_FOOTER
+    queued = _antigravity_footer_hint(footer) in AGY_QUEUE_FOOTERS
     if _antigravity_has_queue_row(rows, start):
         queued = True
         index -= len(_antigravity_queue_rows(rows, start))
@@ -5924,10 +5971,10 @@ def antigravity_stop_state(plain_screen):
         return None
     # The queue hint shows exactly when a queued row sits on the composer's top rule (B738 captures).
     queued = _antigravity_has_queue_row(rows, start)
-    if queued != (hint == AGY_QUEUE_FOOTER):
+    if queued != (hint in AGY_QUEUE_FOOTERS):
         return None
     working = _antigravity_working_above(rows, start)
-    if working == (hint in (AGY_BUSY_HINT, AGY_QUEUE_FOOTER)):
+    if working == (hint in (AGY_BUSY_HINT, *AGY_QUEUE_FOOTERS)):
         return working
     return None
 
@@ -5940,7 +5987,7 @@ def antigravity_input_box(lines, *, busy_ok=False):
         working = _antigravity_working_above(rows, start)
         if working is not False and not busy_ok:
             return None
-        queue_footer = _antigravity_footer_hint(footer) == AGY_QUEUE_FOOTER
+        queue_footer = _antigravity_footer_hint(footer) in AGY_QUEUE_FOOTERS
         if queue_footer and not _antigravity_has_queue_row(rows, start):
             return None
         if working is None and not queue_footer:
@@ -5959,7 +6006,7 @@ def antigravity_input_box(lines, *, busy_ok=False):
         return None
     below = [row for row in rows[end + 1:] if row]
     if (below and below[0].startswith(('> /', '  /')) and below[-1].startswith(AGY_BUSY_HINT)
-            and any(row.startswith('  ↑/↓ Navigate · enter Select') for row in below[1:-1])):
+            and any(row.startswith(AGY_MENU_HINTS) for row in below[1:-1])):
         if (box := _antigravity_composer(rows[:end + 1])) and box[1] == end:
             if _antigravity_working_above(rows, box[0]) is False:
                 return box[:2]
@@ -7924,7 +7971,7 @@ def _antigravity_history_matches(path, mark, thread, key):
 def _agy_prompt_footer(footer):
     """The footer under a composer that holds a plain message (B1226): agy's busy or queue hint or none, then a status
     from the closed list or none. A new model or mode refuses, and the error names the version."""
-    hint = next((hint for hint in (AGY_BUSY_HINT, AGY_QUEUE_FOOTER) if footer.startswith(hint)), '')
+    hint = next((hint for hint in (AGY_BUSY_HINT, *AGY_QUEUE_FOOTERS) if footer.startswith(hint)), '')
     status = footer[len(hint):]
     return not status or status.startswith('  ') and _antigravity_known_status(status.strip())
 
@@ -8629,10 +8676,10 @@ def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_rest
         time.sleep(min(.05, remaining))
 
 
-AGY_MENU_HINT = '  ↑/↓ Navigate · enter Select'
+AGY_MENU_HINTS = agy_hints('  ↑/↓ Navigate · enter Select')
 # B878: a slash command can open a list under the composer. Enter picks the list's highlighted row, not the typed text.
 # The slash menu of agy 1.5.25: one highlighted row, other rows, "↓ N more" rows, the key legend, then the footer.
-AGY_MENU_LEGEND = AGY_MENU_HINT + ' · tab Complete'
+AGY_MENU_LEGENDS = agy_hints('  ↑/↓ Navigate · enter Select · tab Complete')
 AGY_MENU_ROW = re.compile(r'(> |  )(/\S+)(?: \(([^)]*)\))?(?: {2,}\S.*)?')
 AGY_MENU_MORE = re.compile(r'   [↑↓] \d+ more')
 # The footer under the menu: the hint alone, or the hint and agy's status column in a form the 1.5.25–1.5.28 captures
@@ -8698,9 +8745,9 @@ def _antigravity_slash_menu(rows, end, *, allow_narrow_legend=False):
     at rows[end], or None when the rows below are not exactly that menu."""
     below = [row for row in rows[end + 1:] if row]  # agy draws a blank row above the legend
     width = len(rows[end])
-    legend = (AGY_MENU_LEGEND if not allow_narrow_legend or width >= len(AGY_MENU_LEGEND)
-              else AGY_MENU_LEGEND[:width].rstrip())
-    if len(below) < 3 or len(legend) < len(AGY_MENU_HINT) or below[-2] != legend or not _antigravity_menu_footer(below[-1]):
+    legends = [legend if not allow_narrow_legend else legend[:width].rstrip() for legend in AGY_MENU_LEGENDS]
+    if len(below) < 3 or len(legends[0]) < len(AGY_MENU_HINTS[0]) or below[-2] not in legends \
+            or not _antigravity_menu_footer(below[-1]):
         return None
     names = None
     for row in below[:-2]:
@@ -8762,7 +8809,7 @@ def _antigravity_choice_list(rows, command):
         return False
     below = [row for row in rows[end + 1:] if row]
     if not (len(below) >= 3 and below[0].startswith('> ') and not below[0].startswith('> /')
-            and below[-2].startswith(AGY_MENU_HINT) and below[-1].startswith(AGY_BUSY_HINT)):
+            and below[-2].startswith(AGY_MENU_HINTS) and below[-1].startswith(AGY_BUSY_HINT)):
         return False
     box = _antigravity_composer(rows[:end + 1])
     return bool(box and box[1] == end and rows[box[0]].split()[1:2] == [command])
