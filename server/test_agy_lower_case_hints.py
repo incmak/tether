@@ -128,6 +128,69 @@ class KeyTests(ChooserHarness):
                 self.assertEqual(self.keys, ['Down'])
 
 
+class FooterPlaceTests(ChooserHarness):
+    """Review r1: only the rows right under the chooser are its footer, and each redraw is one exact screen."""
+
+    @staticmethod
+    def with_chat(text, *chat):
+        """The screen with chat lines in its first rows, so the chooser stays where it is."""
+        lines = text.splitlines()
+        lines[1:1 + len(chat)] = chat
+        return '\n'.join(lines)
+
+    def test_a_footer_in_the_chat_does_not_count(self):
+        for chat in (('  ↑/↓ navigate · tab amend', '  f full diff'), ('  ↑/↓ navigate · f full diff',)):
+            for name, choice, keys in (('create_36', 2, ['Down', 'Enter']), ('create_120', 2, ['Down', 'Enter'])):
+                with self.subTest(chat=chat, name=name):
+                    first, after = (self.with_chat(screen(n), *chat) for n in (name, f'{name}_no'))
+                    footer = terminal.agy_amend_footer(card(first), first)
+                    self.assertEqual(footer['at'], card(first)['_agy_rows_at'][-1] + 2)
+                    shown = self.show(name, first)
+                    self.frames = [first, after]
+                    terminal.respond_approval(self.entry, shown['id'], run=self.run_tmux, choice=choice)
+                    self.assertEqual(self.keys, keys)
+
+    def test_a_footer_wider_than_the_pane_is_not_agys(self):
+        for name, rows, whole in (
+                ('four_36', '  ↑/↓ navigate · tab amend\n  ctrl+g edit/expand command',
+                 '  ↑/↓ navigate · tab amend · ctrl+g edit/expand command'),
+                ('create_36_no', '  ↑/↓ navigate · tab amend\n  f full diff', '  ↑/↓ navigate · tab amend · f full diff')):
+            with self.subTest(name=name):
+                self.assertFalse(card(replaced(screen(name), rows, whole))['actionable'])
+
+    def test_a_redraw_is_one_exact_screen(self):
+        # Both ways between Yes and No, at each width where a footer takes 1 to 4 rows, in a full pane and one with
+        # blank rows below: only that screen passes, and one other line anywhere below the chooser refuses.
+        diff = ['Create file', '─' * 60, '', 'a.txt  +1', '', '  1  +  A', '', 'Allow creation of this file?']
+        yes_text, no_text = ('  ↑/↓ navigate · f full diff · ctrl+r review',
+                             '  ↑/↓ navigate · tab amend · f full diff · ctrl+r review')
+        for width in (60, 50, 36, 28, 26):
+            for full in (True, False):
+                drawn = [terminal._agy_footer_rows(text, width) for text in (yes_text, no_text)]
+                self.assertLessEqual(abs(len(drawn[0]) - len(drawn[1])), 1)
+                screens, places = [], []
+                for row, rows in enumerate(drawn):
+                    head = [f'chat {n}' for n in range(8)] + diff
+                    marks = ['> 1. Yes', '  2. No'] if row == 0 else ['  1. Yes', '> 2. No']
+                    lines = [*head, *marks, '', *rows, 'esc to cancel']
+                    lines = lines[-20:] if full else [*lines, *[''] * (30 - len(lines))]
+                    screens.append(lines)
+                    places.append([lines.index(mark) for mark in marks])
+                for a, b in ((0, 1), (1, 0)):
+                    at = places[a][-1] + 2
+                    footer = {'at': at, 'height': len(drawn[a]), 'rows': dict(zip(places[a], drawn))}
+                    base, after = ('\n'.join(lines) for lines in (screens[a], screens[b]))
+                    with self.subTest(width=width, full=full, a=a):
+                        def moved(text):
+                            return terminal.agy_cursor_moved(base, text, set(places[a]), footer)
+                        self.assertTrue(moved(base))
+                        self.assertTrue(moved(after))
+                        for line in range(places[b][0], len(screens[b])):
+                            other = [*screens[b]]
+                            other[line] = 'TAMPERED'
+                            self.assertFalse(moved('\n'.join(other)), line)
+
+
 class OtherHintTests(unittest.TestCase):
     def test_the_queue_footer(self):
         for name in ('queue_120', 'queue_36'):

@@ -1061,8 +1061,9 @@ def _agy_footer(spec, row, width):
     command footer at 50 columns). A cut just after a blank leaves the row one column short of the edge, because the
     capture drops that blank (live: the command footer at 36 and 48 columns, B1544). A cut row counts only when every
     footer it can be names "tab Amend" the same way. agy 1.6.7 wraps a footer and never cuts one (_agy_unwrap_footer), so
-    a cut row in its spelling refuses."""
-    whole = {amend for text, amend in spec['footers'] if row == text}
+    a cut row in its spelling refuses. A row wider than the pane is not agy's footer."""
+    whole = {amend for text, amend in spec['footers']
+             if row == text and (width is None or _terminal_columns(text) <= width)}
     if whole or spec.get('mcp'):
         return whole  # the MCP chooser takes its whole footer only: a cut one can hide a hint (B1360 r1 #3)
     if width is None or len(row) < len('  ↑/↓ Navigate'):
@@ -1085,23 +1086,25 @@ def _agy_wrap_footer(text, width):
     return rows if all(_terminal_columns(row) <= width for row in rows) else None
 
 
-def _agy_unwrap_footer(lines, width, footers):
-    """The lines with a chooser footer that agy put on two or more rows as its one row, so fewer lines; the same lines
-    when the pane is wide enough or does not show exactly those rows. agy 1.6.6 and older wrap one footer only
-    (AGY_DIFF_NO_ROWS)."""
-    if width is None:
-        return lines
-    wrapped = [(rows, text) for text, _ in footers
-               if (rows := AGY_DIFF_NO_ROWS if text == AGY_DIFF_NO_FOOTER else
-                   _agy_wrap_footer(text, width) if text == text.lower() else None)
-               and _terminal_columns(text) > width]
-    wrapped.sort(key=lambda item: len(item[0]), reverse=True)  # a footer's rows can start with a shorter footer's rows
+def _agy_footer_rows(text, width):
+    """The rows agy draws for this whole chooser footer in a pane of this width, or None when it cuts the footer. agy
+    1.6.6 and older wrap one footer only (AGY_DIFF_NO_ROWS)."""
+    if width is None or _terminal_columns(text) <= width:
+        return [text]
+    if text == AGY_DIFF_NO_FOOTER:
+        return AGY_DIFF_NO_ROWS
+    return _agy_wrap_footer(text, width) if text == text.lower() else None
+
+
+def _agy_unwrap_footer(lines, width, footers, at):
+    """The lines with the chooser footer that agy put on two or more rows from line `at` as its one row, so fewer
+    lines; or None when those rows are not there. Only that place counts: chat text above the chooser can show the
+    same words."""
     shown = [line.rstrip() for line in lines]
-    for at in range(len(lines) - 1, -1, -1):
-        for rows, text in wrapped:
-            if shown[at:at + len(rows)] == rows:
-                return [*lines[:at], text, *lines[at + len(rows):]]
-    return lines
+    wrapped = [(rows, text) for text, _ in footers if len(rows := _agy_footer_rows(text, width) or []) > 1]
+    wrapped.sort(key=lambda item: len(item[0]), reverse=True)  # a footer's rows can start with a shorter footer's rows
+    return next(([*lines[:at], text, *lines[at + len(rows):]] for rows, text in wrapped
+                 if shown[at:at + len(rows)] == rows), None)
 
 
 def _agy_request(spec, request, width):
@@ -1303,12 +1306,13 @@ def _agy_chooser(spec, frame, lines, start, question_end, choices, options, sele
             and not (frame and _agy_request(spec, [line.rstrip() for line in lines[frame + 1:start]], width))):
         return False
     tail = [line.rstrip() for line in lines[last if spec.get('mcp') or spec.get('denied') else choices[-1][0] + 1:]]
-    tail = _agy_unwrap_footer(tail, width, spec['footers'])
+    unwrapped = _agy_unwrap_footer(tail, width, spec['footers'], 1)
+    tail = unwrapped or tail
     if spec['extra'] and len(tail) > 2 and spec['extra'].fullmatch(tail[2]):
         del tail[2]
     if len(tail) < 3 or tail[0] or any(tail[3:]):
         return False
-    amend = _agy_footer(spec, tail[1], width)
+    amend = _agy_footer(spec, tail[1], None if unwrapped else width)
     if amend not in ({None}, {selected == len(rows) - 1}):
         return False
     # The last row: "esc to cancel" alone, or with a known status (mode, model, effort, task count) that ends at the
@@ -2195,28 +2199,35 @@ def agy_cursor_moved(base, screen, rows, footer=None):
     chooser rows that start on the given lines: every other cell is equal, each changed line swaps "> " and "  "
     at the left edge only, and exactly one of those rows has the mark (B1415: none or two is not a move). On a create
     or edit chooser (agy_amend_footer) the footer line must be the one agy draws for the row the mark is on, changed
-    or not (r2 #4). In a narrow pane that footer takes two rows with No selected and one with Yes (AGY_DIFF_NO_ROWS): the
-    rows below it move by one, or in a full pane the top row leaves the screen or comes back (live, 1.6.4, B1544).
+    or not (r2 #4). In a narrow pane that footer can take one row more with No selected than with Yes: the rows below it
+    move, or in a full pane the top rows leave the screen or come back (live, 1.6.4, B1544).
     Any other change returns False, even one that agy later reverts."""
     old, new = base.splitlines(), screen.splitlines()
     if len(old) != len(new):
         return False
     if footer is not None:
-        old, new = (_agy_unwrap_footer(lines, footer['width'], AGY_DIFF_FOOTERS) for lines in (old, new))
-        if len(old) != len(new):
-            short, long = sorted((old, new), key=len)
-            full = bool(long[-1].strip())
-            short[:] = [long[0], *short] if full else [*short, '']
-            if full and short is old:  # the base lost its top row: its rows now stand one lower
-                rows = {at + 1 for at in rows}
-                footer = {'at': footer['at'] + 1, 'by_row': {at + 1: row for at, row in footer['by_row'].items()}}
+        return any(_agy_footer_moved(old, new, rows, footer, row) for row in rows)
     marked = [at for at in rows if at < len(new) and new[at].startswith('> ')]
-    if len(marked) != 1:
+    return len(marked) == 1 and all(a == b or at in rows and a[2:] == b[2:] and {a[:2], b[:2]} == {'> ', '  '}
+                                    for at, (a, b) in enumerate(zip(old, new)))
+
+
+def _agy_footer_moved(old, new, rows, footer, row):
+    """True when `new` is exactly the screen agy draws from `old` with the cursor mark on line `row`: the mark on that
+    one of the path's rows, the footer of that row, and every other line the same."""
+    at, drawn = footer['at'], footer['rows'].get(row)
+    if drawn is None:
         return False
-    if footer is not None and new[footer['at']].rstrip() != footer['by_row'].get(marked[0]):
-        return False
-    return all(a == b or at in rows and a[2:] == b[2:] and {a[:2], b[:2]} == {'> ', '  '}
-               or footer is not None and at == footer['at'] for at, (a, b) in enumerate(zip(old, new)))
+    old, new = ([line.rstrip() for line in lines] for lines in (old, new))
+    want = [*old[:at], *drawn, *old[at + footer['height']:]]
+    for line in rows:
+        want[line] = ('> ' if line == row else '  ') + want[line][2:]
+    more = len(drawn) - footer['height']
+    if more > 0:  # a full pane loses its top rows, another one blank rows at the bottom
+        return new == want[more:] if old[-1] else not any(want[-more:]) and new == want[:-more]
+    if more < 0:  # a full pane shows rows above again, which Tether cannot compare
+        return new == want + [''] * -more or bool(old[-1]) and new[-more:] == want
+    return new == want
 
 
 # B1415 r1 #4, r2 #4: agy 1.5.30's create and edit choosers draw this footer with Yes selected and add "tab Amend · "
@@ -2231,23 +2242,24 @@ AGY_DIFF_QUESTIONS = ('Allow creation of this file?', 'Accept this file edit?')
 
 
 def agy_amend_footer(card, screen):
-    """The footer a cursor move may change on this verified agy approval: {'at': its line, 'by_row': the footer for
-    each chooser row's line, 'width': the pane's}, or None. Only a create or edit chooser whose footer is the one agy
-    draws for the selected row has one."""
+    """The footer a cursor move may change on this verified agy approval: {'at': its first line, 'height': its rows,
+    'rows': the footer rows agy draws for each chooser row's line (None: it cuts them)}, or None. Only a create or edit
+    chooser whose footer is the one agy draws for the selected row has one."""
     if card.get('_agy_question') not in AGY_DIFF_QUESTIONS:
         return None
     rows_at = card['_agy_rows_at']
     lines = [line.rstrip() for line in screen.splitlines()]
     width = _agy_pane_width(lines, rows_at[0])
-    lines = _agy_unwrap_footer(lines, width, AGY_DIFF_FOOTERS)
-    at = [i for i, line in enumerate(lines) if line in AGY_AMEND_FOOTERS]
-    if len(at) != 1:
+    at = rows_at[-1] + 2  # each row of these choosers takes one line, and one blank line follows (_agy_chooser)
+    text = (_agy_unwrap_footer(lines, width, AGY_DIFF_FOOTERS, at) or lines)[at]
+    pair = AGY_AMEND_FOOTERS.get(text)
+    selected = rows_at[card['_selected']]
+    if not pair or text != pair[selected == rows_at[-1]]:
         return None
-    pair = AGY_AMEND_FOOTERS[lines[at[0]]]
-    by_row = {line: pair[row > 0] for row, line in enumerate(rows_at)}
-    if lines[at[0]] != by_row[rows_at[card['_selected']]]:
+    rows = {line: _agy_footer_rows(pair[row > 0], width) for row, line in enumerate(rows_at)}
+    if rows[selected] is None:
         return None
-    return {'at': at[0], 'by_row': by_row, 'width': width}
+    return {'at': at, 'height': len(rows[selected]), 'rows': rows}
 
 
 class AntigravityPanelKeyRefused(ScreenPromptChanged):

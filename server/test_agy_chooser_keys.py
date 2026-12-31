@@ -843,7 +843,7 @@ class AnswerPathTests(CaptureLastTests):
         # REVIEW_SCREEN). No on such a create or edit chooser sent Down and then refused Enter.
         def hint(text):
             return re.sub(r'(?m)^(  ↑/↓ Navigate · f full diff)$', r'\1 · ctrl+r Review', text, count=1)
-        for name, text in [(name, screen(name)) for name in ('create_120', 'create_50', 'edit_50')] + [
+        for name, text in [(name, screen(name)) for name in ('create_120', 'edit_120')] + [
                 ('review screen', REVIEW_SCREEN)]:
             frames = [hint(text), after_down(hint(text))]
             self.assertIn('Navigate · tab Amend · f full diff · ctrl+r Review', frames[1])
@@ -852,6 +852,11 @@ class AnswerPathTests(CaptureLastTests):
                     self.answer(name, frames[0], frames, choice=choice)
                     self.assertEqual(self.keys, keys)
                     self.assert_capture_last()
+        for name in ('create_50', 'edit_50'):
+            # The No footer is 56 columns there: no 50-column pane shows it on one row (B2000 review r1).
+            with self.subTest(name=name):
+                after = after_down(hint(screen(name)))
+                self.assertFalse(terminal.approval(after, agent='antigravity')['actionable'])
 
     def test_trust_captures_after_observe(self):
         for width in (120, 50):
