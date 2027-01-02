@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import agy_acp
+import audit
 import claude_acp
 import cleared_chats
 import paths
@@ -87,6 +88,13 @@ class HostTests(unittest.TestCase):
             self.assertNotIn('systemPrompt', self.opened(str(file)))
         self.assertNotIn('systemPrompt', self.opened(None))
 
+    def test_the_host_keeps_the_brief_under_the_new_chats_id(self):
+        with TemporaryDirectory() as folder, patch.object(paths, 'CACHE', Path(folder)):
+            file = cleared_chats.save(cleared_chats.brief(CHAT, '/chats/old.jsonl'))
+            self.opened(str(file))
+            self.assertFalse(file.exists())
+            self.assertIn('login', cleared_chats.load(cleared_chats.path(NEW))['text'])
+
     def test_a_restart_is_one_line_and_other_refusals_are_all_logged(self):
         host = hosts.make_host()
         host.say = Mock()
@@ -111,10 +119,10 @@ class ClearTests(unittest.TestCase):
         self.current = None
         session = Mock(socket_path='/s')
         session.snapshot.side_effect = lambda **_: {'session_id': self.current, 'config_options': OPTIONS}
-        self.idle, self.rebind, self.close = Mock(), Mock(), Mock()
+        self.idle, self.rebind, self.close, self.gone = Mock(), Mock(), Mock(), Mock(return_value=True)
         for target, name, value in (
                 (paths, 'CACHE', folder), (restart_tab, '_require_idle', self.idle), (restart_tab, '_close_idle', self.close),
-                (restart_tab, 'default_shell', Mock(return_value='/bin/sh')), (restart_tab, '_host_gone', Mock(return_value=True)),
+                (restart_tab, 'default_shell', Mock(return_value='/bin/sh')), (restart_tab, '_host_gone', self.gone),
                 (restart_tab, 'respawn_resume', self.respawn), (restart_tab, '_started', lambda *a, ready, **k: ready()),
                 (restart_tab, '_folder', Mock(return_value=str(folder))), (restart_tab.helper_tabs, 'rebind', self.rebind),
                 (restart_tab.audit, 'record', Mock()), (agy_acp, 'require_trusted', Mock()),
@@ -123,8 +131,11 @@ class ClearTests(unittest.TestCase):
             self.enterContext(patch.object(target, name, value))
 
     def respawn(self, run, pane, folder, shell, thread, command, sleep):
-        self.commands.append(shlex.split(command))
+        command = shlex.split(command)
+        self.commands.append(command)
         self.current = self.opens.pop(0)
+        if self.current == NEW:  # the host does this when the chat opens
+            cleared_chats.bind(Path(command[command.index('--context') + 1]), NEW)
         return True
 
     def clear(self):
@@ -159,13 +170,45 @@ class ClearTests(unittest.TestCase):
         self.assertEqual(self.files(), [])
         self.rebind.assert_not_called()
 
+    def test_a_late_fresh_chat_that_is_idle_closes_before_the_old_one_opens(self):
+        self.opens, self.gone.return_value = [None, OLD], False
+        with self.assertRaisesRegex(restart_tab.Refused, 'opened the old one again'):
+            self.clear()
+        self.assertEqual((self.close.call_count, len(self.commands), self.files()), (2, 2, []))
+
+    def test_a_fresh_chat_that_may_still_start_keeps_its_brief_and_gets_no_second_host(self):
+        self.opens, self.gone.return_value = [None], False
+        self.close.side_effect = [None, restart_tab.Refused(409, 'The host did not answer.')]
+        with self.assertRaisesRegex(restart_tab.Refused, 'in time. The host did not answer. Open the tab') as caught:
+            self.clear()
+        self.assertEqual((caught.exception.status, len(self.commands)), (503, 1))
+        file, = self.files()
+        self.assertTrue(file.startswith('starting-'))
+
+    def test_a_refusal_before_the_start_leaves_no_brief(self):
+        self.close.side_effect = restart_tab.Refused(409, 'Claude started a turn.')
+        with self.assertRaisesRegex(restart_tab.Refused, 'started a turn'):
+            self.clear()
+        self.assertEqual((self.commands, self.files()), ([], []))
+
+    def test_failed_helper_records_do_not_hide_the_fresh_chat(self):
+        self.rebind.side_effect = RuntimeError('tmux is gone')
+        with patch('sys.stderr') as log:
+            self.assertEqual(self.clear(), NEW)
+        self.assertIn('tmux is gone', str(log.write.call_args_list))
+
+    def test_the_audit_log_knows_the_clear(self):
+        self.clear()
+        self.assertIn(restart_tab.audit.record.call_args_list[0].args[0], audit.KINDS)
+
 
 class SendTests(unittest.TestCase):
     ENTRY = {'id': '%7', 'agent': 'claude', 'agent_channel': 'acp', 'thread': OLD}
 
-    def wanted(self, message, entry=ENTRY, commands=()):
+    def wanted(self, message, entry=ENTRY, commands=(), skills=(), **failure):
         listed = [{'name': 'clear', 'kind': 'builtin', 'aliases': ['reset', 'new']}, *commands]
-        with patch.object(server.catalog, 'claude_catalog', return_value={'commands': listed}), \
+        with patch.object(server.catalog, 'claude_catalog', **(failure or {'return_value': {'commands': listed}})), \
+                patch.object(server.catalog, 'transcript_skills', return_value=dict.fromkeys(skills, '')), \
                 patch.object(server, 'agent_folder', return_value='/tmp'):
             return server._direct_clear(entry, message)
 
@@ -182,15 +225,41 @@ class SendTests(unittest.TestCase):
         with self.assertRaisesRegex(restart_tab.Refused, 'on its own'):
             self.wanted('/clear then fix it')
 
-    def test_the_send_path_clears_and_reports_delivery(self):
-        sent, typed = Mock(), Mock()
-        with patch.object(server, '_direct_clear', return_value=True), patch.object(restart_tab, 'clear') as clear, \
-                patch.object(server, '_require_writable'), patch.object(server, 'forget_sessions'), \
-                patch.object(server, 'terminal_submit', typed):
-            self.assertEqual(server.submit_locked('/clear', dict(self.ENTRY), on_sent=sent), 'submitted')
-        clear.assert_called_once()
-        sent.assert_called_once()
-        typed.assert_not_called()
+    def test_a_skill_that_only_the_chat_lists_wins_too(self):
+        self.assertFalse(self.wanted('/clear', skills=['clear']))
+        self.assertTrue(self.wanted('/clear', skills=['other']))
+
+    def test_unreadable_commands_leave_it_to_claude(self):
+        with patch('sys.stderr'):
+            self.assertFalse(self.wanted('/clear', side_effect=OSError('no access')))
+            self.assertFalse(self.wanted('/clear now', side_effect=AttributeError('odd file')))
+
+    def send(self, *, clears=None, **options):
+        with patch.object(server, '_direct_clear', return_value=True), \
+                patch.object(restart_tab, 'clear', side_effect=clears) as clear, \
+                patch.object(server, '_require_writable'), patch.object(server, 'forget_sessions') as forget, \
+                patch.object(server, 'terminal_submit', return_value='submitted') as typed:
+            try:
+                return server.send_text(dict(self.ENTRY), '/clear', {'state': 'Idle'}, **options), clear, typed
+            finally:
+                self.forgot = forget.called
+
+    def test_the_composers_clear_clears_and_reports_delivery(self):
+        for held in (False, True):
+            sent = Mock()
+            result, clear, typed = self.send(clear=True, held=held, on_sent=sent)
+            self.assertEqual((result, clear.call_count, sent.call_count, typed.call_count), ('submitted', 1, 1, 0))
+            self.assertTrue(self.forgot)
+
+    def test_a_refused_clear_forgets_the_old_rows(self):
+        with self.assertRaises(restart_tab.Refused):
+            self.send(clear=True, clears=restart_tab.Refused(503, 'Open the tab to check.'))
+        self.assertTrue(self.forgot)
+
+    def test_every_other_sender_gets_claudes_own_answer(self):
+        for options in ({}, {'held': True}, {'held': True, 'user': True}):
+            _, clear, typed = self.send(**options)
+            self.assertEqual((clear.call_count, typed.call_count), (0, 1), options)
 
 
 if __name__ == '__main__':

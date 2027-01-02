@@ -3763,11 +3763,11 @@ def friday_sweeps():
         worker.join()
 
 
-def submit(message, config=None, *, user=False, on_sent=None, hold=None, expected_restore=None):
+def submit(message, config=None, *, user=False, on_sent=None, hold=None, expected_restore=None, clear=None):
     config = config or settings()
     resume_check = _prepare_resume_message(message, preload=True)
     options = {key: value for key, value in (
-        ('on_sent', on_sent), ('hold', hold), ('expected_restore', expected_restore),
+        ('on_sent', on_sent), ('hold', hold), ('expected_restore', expected_restore), ('clear', clear),
     ) if value is not None}
     with SEND_LOCK:
         return submit_locked(message, config, user=user, resume_check=resume_check, **options)
@@ -3900,10 +3900,14 @@ def _direct_clear(config, message):
     if not command or config.get('agent') != 'claude' or config.get('agent_channel') != agy_acp.CHANNEL:
         return False
     try:
-        listed = catalog.claude_catalog(agent_folder(config), config.get('transcript'), probe=False)['commands']
-    except (OSError, ValueError, KeyError, TypeError):
-        listed = []
-    if any(item.get('name') == command[0][1:] and item.get('kind') != 'builtin' for item in listed):
+        transcript = config.get('transcript')
+        listed = catalog.claude_catalog(agent_folder(config), transcript, probe=False)['commands']
+        theirs = {item['name'] for item in listed if item.get('kind') != 'builtin'}
+        theirs.update(catalog.transcript_skills(transcript))  # the catalog hides one that has a built-in's name
+    except Exception as exc:  # it can be the user's own command: Claude decides
+        print(f"{command[0]} in {config['id']} not handled by Tether, commands unreadable: {exc!r}", file=sys.stderr, flush=True)
+        return False
+    if command[0][1:] in theirs:
         return False
     if text != command[0]:
         raise restart_tab.Refused(409, f'Send {command[0]} on its own, then send your message.')
@@ -3915,21 +3919,24 @@ def _clear_direct(config, *, hold=None, on_sent=None):
     if hold is not None:
         with hold():
             pass
-    restart_tab.clear(config, lambda: _whole_chat(config), run=subprocess.run)
+    try:
+        restart_tab.clear(config, lambda: _whole_chat(config), run=subprocess.run)
+    finally:
+        forget_sessions()  # a refused clear can have replaced the host too
     TASK_SEND_AT[config['id']] = time.monotonic()
-    forget_sessions()
     if on_sent is not None:
         on_sent()
     return 'submitted'
 
 
 def submit_locked(message, config, *, user=False, exact=False, reply_watch=None, resume_check=None,
-                  on_sent=None, hold=None, expected_restore=None, idle_only=False):
+                  on_sent=None, hold=None, expected_restore=None, idle_only=False, clear=False):
     """submit for a caller that holds SEND_LOCK already. reply_watch: the watch of the slash reply this send captures.
-    on_sent: called before the caller releases SEND_LOCK, only when the terminal proved the delivery."""
+    on_sent: called before the caller releases SEND_LOCK, only when the terminal proved the delivery.
+    clear: /clear in a direct Claude tab starts a fresh chat. It can raise restart_tab.Refused."""
     pane_transition.check(config['id'])
     _require_writable(config)
-    if not exact and _direct_clear(config, message):
+    if clear and not exact and _direct_clear(config, message):
         return _clear_direct(config, hold=hold, on_sent=on_sent)
     if resume_check is None and resume_targets(message)[0]:
         raise pane_transition.Conflict('Open the chat composer to resume a chat by id.')
@@ -4031,19 +4038,20 @@ def _claude_command(config, message):
 
 
 def send_text(config, message, state=None, *, held=False, user=False, exact=False, resume_check=None,
-              on_sent=None, hold=None, expected_restore=None):
+              on_sent=None, hold=None, expected_restore=None, clear=None):
     """The chat composer's guarded send to one pane. Returns 'submitted' on native confirmation, else 'queued' if the
     agent was working or 'submitted' if idle. Antigravity raises DeliveryUnknown if a prompt has no receipt.
     held: the caller already holds SEND_LOCK.
     exact: deliver an approved text without the composer's normalization or added context.
-    on_sent: called while SEND_LOCK is still held, only when the terminal proved the delivery."""
+    on_sent: called while SEND_LOCK is still held, only when the terminal proved the delivery.
+    clear: see submit_locked. Only the chat composer sets it, for a message from Mak."""
     if user and not held:  # outside SEND_LOCK: other tabs keep sending meanwhile
         ask_bridge.wait_applied(config, input_ready)
     if not state:
         with send_timing.phase('status'):
             state = live_status(config)['state']
     options = {key: value for key, value in (
-        ('on_sent', on_sent), ('hold', hold), ('expected_restore', expected_restore),
+        ('on_sent', on_sent), ('hold', hold), ('expected_restore', expected_restore), ('clear', clear),
     ) if value is not None}
     if not exact and config['agent'] == 'codex' and re.match(r'/ls(\s|$)', message.strip()):
         message = '!' + message.strip()[1:]   # Codex has no /ls; "!ls" runs it in the shell
@@ -7794,11 +7802,13 @@ class Handler(BaseHTTPRequestHandler):
                     # A header proves nothing: Mak-only side effects also need the socket proof. Without it the message still goes.
                     if self.path == '/mobile/api/message' and not shell_mode and is_mak and _mak_reply(self.headers, message, config['agent']):
                         resume['on_sent'] = partial(_restart_saved_review, config, self.headers)
+                    if self.path == '/mobile/api/message' and is_mak and cleared_chats.COMMAND.match(message.strip()):
+                        resume['clear'] = True
                     agy_acp.take_sent_queue_id()  # B1942: drop an id a failed earlier send left on this thread
                     try:
                         with nullcontext() if is_mak else _agent_delivery(config):
                             delivery = send_text(config, message, user=is_mak, **resume)
-                    except restart_tab.Refused as exc:  # /clear in a direct tab changed nothing
+                    except restart_tab.Refused as exc:  # no fresh chat after /clear: the text says what the tab has now
                         self.respond(exc.status, {'error': str(exc)})
                         return
                     except ConversationChanged as exc:

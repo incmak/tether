@@ -1300,6 +1300,21 @@ class ServerHttpRouteTests(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         self.assertNotIn('queue_id', payload)
 
+    def test_only_the_users_message_can_clear_a_direct_tab(self):
+        """B2011: an agent's /clear goes to the agent, which refuses it. A refused clear answers with its reason."""
+        server.write_auth.reset_state()
+        self.addCleanup(server.write_auth.reset_state)
+        body = {'session': '%42', 'thread': self.host.session_id, 'message': '/clear'}
+        for from_mak in (True, False):
+            with self.subTest(from_mak=from_mak), mock.patch.object(server, '_mak_delivery', return_value=from_mak), \
+                    mock.patch.object(server, 'send_text', return_value='submitted') as send:
+                self.assertEqual(self._post('/mobile/api/message', body)[0], 200)
+                self.assertEqual(send.call_args.kwargs.get('clear'), True if from_mak else None)
+        refused = server.restart_tab.Refused(409, 'This chat is already empty.')
+        with mock.patch.object(server, '_mak_delivery', return_value=True), \
+                mock.patch.object(server, 'send_text', side_effect=refused):
+            self.assertEqual(self._post('/mobile/api/message', body), (409, {'error': 'This chat is already empty.'}))
+
     def test_acp_ask_answer_route_and_key_refusal(self):
         self.host.pending = [{
             'kind': 'elicitation', 'approval_id': 'b' * 32, 'request_id': 'q-5', 'tool_call_id': 'tc-q',

@@ -1507,10 +1507,20 @@ class Host:
         if len(session_id) > MAX_SESSION_ID:
             raise StartError(f'{self.prog} returned a session id longer than {MAX_SESSION_ID} characters. Tether did not use it.')
         self.session_id = session_id
+        if self.context and self.resume_id is None:
+            self._keep_context()
         self.modes = result.get('modes')
         options = result.get('configOptions')
         if _complete_options(options):
             self.config_options = options
+
+    def _keep_context(self):
+        """Keep the brief under the new chat's id, so a later restart of the tab finds it, even when Tether stopped
+        waiting for this start."""
+        try:
+            self.context = str(cleared_chats.bind(Path(self.context), self.session_id))
+        except (OSError, ValueError) as exc:
+            self.say(f'could not keep what the earlier chat was about: {exc}')
 
     def _apply_config(self, wanted):
         """Set config after new or resume. agy does not keep model, effort or mode across resume (probe 1).

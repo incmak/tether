@@ -8,6 +8,7 @@ import secrets
 import shlex
 import subprocess
 from threading import Lock
+import sys
 import time
 from time import monotonic, monotonic_ns
 from uuid import uuid4
@@ -256,7 +257,8 @@ def _codex_uncertain(entry, thread):
 
 def _restart_direct(entry, run, sleep, *, why='', context=None):
     """Restart an idle direct tab's host on this server's code, with the same chat, model, effort and mode.
-    context: start a new chat with this brief instead (see clear)."""
+    context: start a new chat with this brief instead (see clear). When that start can still be going on, the reply has
+    'unsure' and the old chat stays closed: two hosts must not share the tab."""
     import agy_acp
     pane, thread, agent = entry['id'], entry['thread'], entry['agent']
     adapted = agent in ('claude', 'codex')
@@ -299,8 +301,11 @@ def _restart_direct(entry, run, sleep, *, why='', context=None):
                               agy_acp.host_command(folder, pane=pane, context=context, **choices), sleep, fresh=True)
         if reply['started']:
             return reply
-        if not _host_gone(run, pane, shell):  # it may still start, or have become ready late
-            _close_idle(pane, run=run)
+        try:
+            if not _host_gone(run, pane, shell):  # it may still start, or have become ready late
+                _close_idle(pane, run=run)
+        except Refused as exc:
+            return {**reply, 'unsure': True, 'warning': f'Claude did not confirm the fresh chat in time. {exc}'}
         why = ' after a fresh chat did not start'
     audit.record('tab.restart', f'Restarted tab {title} (acp){why}', pane=pane, channel=agy_acp.CHANNEL)
     if not adapted:
@@ -326,13 +331,19 @@ def clear(entry, messages, *, run=subprocess.run, sleep=time.sleep):
     context = cleared_chats.save(cleared_chats.brief(messages(), entry['transcript'], earlier))
     try:
         reply = _restart_direct(entry, run, sleep, context=context)
-        if reply['thread'] == thread:
-            raise Refused(503, 'Claude did not start a fresh chat, so Tether opened the old one again.' if reply['started']
-                          else 'Claude did not start a fresh chat. Open the tab to check.')
-        cleared_chats.bind(context, reply['thread'])
-    finally:
+    except Refused:  # nothing started
         context.unlink(missing_ok=True)
-    helper_tabs.rebind(pane, thread, reply['thread'], run)
+        raise
+    if reply.get('unsure'):  # the fresh host can still read the brief: it stays
+        raise Refused(503, f"{reply['warning']} Open the tab to check.")
+    context.unlink(missing_ok=True)  # the fresh chat's host moved it to the chat's id, or no fresh chat is left
+    if reply['thread'] == thread:
+        raise Refused(503, 'Claude did not start a fresh chat, so Tether opened the old one again.' if reply['started']
+                      else 'Claude did not start a fresh chat. Open the tab to check.')
+    try:
+        helper_tabs.rebind(pane, thread, reply['thread'], run)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:  # the fresh chat is open already
+        print(f'helper records not moved after /clear in {pane}: {exc!r}', file=sys.stderr, flush=True)
     return reply['thread']
 
 

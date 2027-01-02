@@ -119,7 +119,9 @@ def save(record):
 
 
 def bind(file, thread):
-    """The new chat has an id: keep its brief under that id."""
+    """The new chat has an id: keep its brief under that id. The chat's host calls this. Returns the file."""
     if not CHAT_ID.fullmatch(thread):
         raise ValueError('The new chat has no valid id.')
-    os.replace(file, folder() / f'{thread}.json')
+    kept = file.with_name(f'{thread}.json')
+    os.replace(file, kept)
+    return kept

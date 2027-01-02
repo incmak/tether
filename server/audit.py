@@ -37,7 +37,7 @@ KINDS = {
     'setting.urgent_calls_on': 'settings', 'setting.urgent_call_test': 'settings',
     'setting.urgent_calls_bot': 'settings', 'setting.urgent_calls_worker': 'settings',
     'setting.roles': 'settings', 'spend.paused': 'automation',
-    'tab.start': 'tabs', 'tab.reuse': 'tabs', 'tab.close': 'tabs', 'tab.restart': 'tabs', 'tab.channel': 'tabs', 'tab.done': 'tabs',
+    'tab.start': 'tabs', 'tab.reuse': 'tabs', 'tab.close': 'tabs', 'tab.restart': 'tabs', 'tab.channel': 'tabs', 'tab.clear': 'tabs', 'tab.done': 'tabs',
     'tab.sleep': 'tabs', 'tab.wake': 'tabs', 'tab.keep_awake': 'tabs', 'tab.tidy': 'tabs',
     'task.stop': 'tabs',
     'input_draft.send': 'tabs', 'input_draft.clear': 'tabs',
