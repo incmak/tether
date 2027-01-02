@@ -54,6 +54,14 @@ Tether runs one shared browser that the user can watch from desktop or phone.
 - Sign-ins: the test browser is headless. For a site that needs Mak's account, run ask-signed first, then use the browser tools as normal; Mak signs in through the panel.'''
 
 
+def short_note():
+    """note() for a hook output with no room for all of it: the command that prints the rest."""
+    cli = shlex.join([sys.executable, str(Path(__file__).resolve())])
+    return f'''## Tether shared browser
+Tether runs one shared browser that the user can watch. Playwright MCP already uses it. Do not launch another browser.
+Before you use a browser or ask for a sign-in, run `{cli} note` and follow the rules it prints.'''
+
+
 def agy_note():
     """note() for Antigravity. Its terminal sandbox cannot reach any port on this machine and has no setting for one
     port (agy 1.5.32: the sandbox proxy refuses 127.0.0.1), so only this command asks to run outside it (B1534)."""
@@ -201,6 +209,9 @@ def main(args=None):
     args = sys.argv[1:] if args is None else args
     if args and args[0] == 'ask-signed':
         return ask_signed(args[1:])
+    if args == ['note']:
+        print(note())
+        return 0
     if args == ['hook']:
         try:
             sys.stdin.read()
@@ -217,7 +228,7 @@ def main(args=None):
         return 1
     status = args == ['status']
     if not status and args != ['url'] and (len(args) != 2 or args[0] != 'ask' or not args[1].strip()):
-        print('Usage: tether-browser ask "<text>" | status | url | hook')
+        print('Usage: tether-browser ask "<text>" | status | url | note | hook')
         return 1
     connection, trusted, stale = resolve(cdp)
     if connection is None:

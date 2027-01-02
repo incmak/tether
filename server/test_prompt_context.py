@@ -333,6 +333,25 @@ class HookTests(OnceTests):
         self.assertIn('Choose a reviewer', printed)
         self.assertLess(len(self.autonomy(data)), 300)
 
+    def test_compact_text_stays_under_the_claude_limit_and_the_rest_goes_out_next_prompt(self):
+        data, env = {'session_id': 's1', 'prompt': 'go'}, {'TETHER_CDP_URL': 'ws://x'}
+        self.autonomy(data)
+        self.codex(data)
+        prompt_context.mark(data, 'captain', 'c' * 9000)
+        text = self.start('compact', env=env)
+        self.assertLessEqual(len(text), claude_hooks.CLAUDE_CONTEXT_LIMIT)
+        self.assertIn(autonomy.FILE_LINKS, text)
+        self.assertIn('codex-lane', text)
+        self.assertIn('agent_browser_cli.py note`', text)
+        self.assertNotIn('ccc', text)
+        self.assertEqual(set(prompt_context.saved(data)), {'autonomy', 'codex-level'}, 'the block left out is not marked')
+
+    def test_compact_text_keeps_the_whole_browser_note_when_it_fits(self):
+        self.codex({'session_id': 's1'})
+        text = self.start('compact', env={'TETHER_CDP_URL': 'ws://x'})
+        self.assertIn('ask-signed', text)
+        self.assertIn('codex-lane', text)
+
     def test_browser_note_failure_keeps_the_rules(self):
         self.autonomy({'session_id': 's1', 'prompt': 'go'})
         with mock.patch.dict('sys.modules', {'agent_browser_cli': None}):

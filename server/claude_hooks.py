@@ -1018,27 +1018,40 @@ def crons(config, now=None, *, strict=False):
         return []
 
 
+# Claude Code replaces a hook's longer output with a file path and a 2,000-character preview (its hooks reference, 2.1.358).
+CLAUDE_CONTEXT_LIMIT = 10000
+
+
 def session_start_context(data, agent, env=os.environ):
     """(SessionStart text, {kind: rules} to mark as sent once the text is printed).
 
     The prompt hooks send their rules once per conversation (prompt_context.py, B74): a new, cleared or resumed
     conversation gets them again on its next prompt. A compacted one gets them here at once, because a compaction can
-    happen in the middle of a long turn. They come from the saved records, so this stays fast."""
+    happen in the middle of a long turn. They come from the saved records, so this stays fast.
+    When the whole text is over Claude Code's limit, the browser note shrinks to its command and each block goes out
+    only if it fits. A block left out is not marked, so the next prompt sends it."""
     here = str(Path(__file__).resolve().parent)
     if here not in sys.path:
         sys.path.insert(0, here)  # python -I omits the script's folder.
     import prompt_context
     rules = prompt_context.saved(data) if data.get('source') == 'compact' else {}
     prompt_context.forget(data)
-    parts = []
+    browser = short = ''
     if agent == 'claude' and env.get('TETHER_CDP_URL'):
         try:
-            from agent_browser_cli import note
-            parts.append(note())
+            from agent_browser_cli import note, short_note
+            browser, short = note(), short_note()
         except Exception:
             pass  # the rules still go out
-    parts += rules.values()
-    return '\n\n'.join(part for part in parts if part), rules
+    text = '\n\n'.join(part for part in (browser, *rules.values()) if part)
+    if agent != 'claude' or len(text) <= CLAUDE_CONTEXT_LIMIT:
+        return text, rules
+    text, sent = short, {}
+    for kind, rule in rules.items():
+        longer = f'{text}\n\n{rule}' if text else rule
+        if len(longer) <= CLAUDE_CONTEXT_LIMIT:
+            text, sent[kind] = longer, rule
+    return text, sent
 
 
 def commit_gate_output(data):

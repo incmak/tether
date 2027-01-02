@@ -114,6 +114,9 @@ URGENT = ('When you ask the user or wait for the user (a question, a plan approv
 NOT_CHECKED = ('If a check, audit, review or test you were asked for covers only part of its scope, or you read a source only '
                'as a summary, put a line near the top that starts with "Not checked:". Name what you skipped, with "checked N '
                'of M" when you can count it. Tether shows it in red. Leave it out when you checked everything.')
+# Mak 2027-01-02: bare file names from another folder did not open. MediaLink.tsx links a path only when the server
+# finds it. Short: Codex's worst case must stay under the budget in test_autonomy.
+FILE_LINKS = 'Give the user files as [a.png](/full/path/a.png) links, not bare names or folders.'
 DECISIONS = ('The user saved answers for this project in {path}. Reuse one only when it answers the same question; '
              'if in doubt, ask.')
 LAST = 'Do not change the level. The user sets it in Tether.'
@@ -347,6 +350,7 @@ def rules(resolved, pid=None, agent='claude', prompt='', helper=False, tab_advis
     lines.append(FINAL_LINE)
     lines.append(URGENT)  # every level: Tether reads the Needs you line to notify the user
     lines.append(NOT_CHECKED)  # every level and agent: Tether marks partial coverage in red
+    lines.append(FILE_LINKS)  # every level and agent: the user opens files from the reply
     if level >= 3 and pid is not None:
         try:
             if decisions.entries(pid):

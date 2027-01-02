@@ -209,6 +209,8 @@ class Rules(Base):
             self.assertEqual('never use it for searches' in text, level >= 3)
             self.assertEqual(autonomy.PRODUCT in text, level >= 4)
             self.assertIn(autonomy.NOT_CHECKED, text)  # B1546: every level
+            for agent in ('claude', 'codex', 'antigravity'):
+                self.assertIn(autonomy.FILE_LINKS, autonomy.rules({'level': level, 'source': 'global'}, agent=agent))
             if level >= 3:
                 needles = [autonomy.RULES[level], autonomy.EVIDENCE, 'ask the advisor (', ask_rule]
                 if level >= 4:

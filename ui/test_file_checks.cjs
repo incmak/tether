@@ -252,6 +252,9 @@ function checkRendering() {
   state = 'open'
   // A file:// link to an existing file opens via FileLink (class="file-link") rather than a duplicate Tether window.
   assert.ok(render(Link, { href: '#', 'data-path': 'file:///srv/project/ReleaseNotes.tsx#L10-L20', children: 'ReleaseNotes.tsx' }).includes('class="file-link"'))
+  // The form autonomy.FILE_LINKS asks agents for: a Markdown link with the full path.
+  const shot = render(Link, { href: '/srv/project/shots/computer.png', children: 'computer.png' })
+  assert.ok(shot.includes('class="file-link"') && shot.includes('computer.png'))
   // Any URL stripped to empty string by react-markdown never renders <a href="" target="_blank">.
   assert.equal(render(Link, { href: '', children: 'stripped' }), '<span>stripped</span>')
   assert.equal(render(Link, { href: '   ', children: 'blank' }), '<span>blank</span>')
