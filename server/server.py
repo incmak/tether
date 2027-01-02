@@ -50,6 +50,7 @@ import procinfo
 import antigravity
 import agy_acp
 import claude_acp
+import cleared_chats
 import codex_acp
 import agy_sandbox_watch
 import antigravity_accounts
@@ -2225,6 +2226,13 @@ def brief_messages(entry):
     return injected_prompts.mark(entry, messages)
 
 
+def _whole_chat(entry):
+    """A Claude chat's first and latest messages. A long chat keeps its first ones packed (history.keep_tail)."""
+    data = claude_snapshot(entry, display_text)
+    first = history.unpack(data['archive'][0]) if data.get('archive') else []
+    return injected_prompts.mark(entry, [*first, *data['messages']])
+
+
 def brief_enabled():
     """Settings › Models & helpers › Main AI model = Local only keeps every chat on the server."""
     return prefs_sync.load()['prefs'].get('mainModel') != 'none'
@@ -3885,12 +3893,44 @@ def settle_op(op_id, result):
         logging.getLogger(__name__).warning('Could not save the receipt of a send: %s', error)
 
 
+def _direct_clear(config, message):
+    """True for /clear, /reset or /new in a direct Claude tab (B2011). The user's own command of that name stays theirs."""
+    text = message.strip()
+    command = cleared_chats.COMMAND.match(text)
+    if not command or config.get('agent') != 'claude' or config.get('agent_channel') != agy_acp.CHANNEL:
+        return False
+    try:
+        listed = catalog.claude_catalog(agent_folder(config), config.get('transcript'), probe=False)['commands']
+    except (OSError, ValueError, KeyError, TypeError):
+        listed = []
+    if any(item.get('name') == command[0][1:] and item.get('kind') != 'builtin' for item in listed):
+        return False
+    if text != command[0]:
+        raise restart_tab.Refused(409, f'Send {command[0]} on its own, then send your message.')
+    return True
+
+
+def _clear_direct(config, *, hold=None, on_sent=None):
+    """Start a fresh chat in this direct tab. The caller holds SEND_LOCK."""
+    if hold is not None:
+        with hold():
+            pass
+    restart_tab.clear(config, lambda: _whole_chat(config), run=subprocess.run)
+    TASK_SEND_AT[config['id']] = time.monotonic()
+    forget_sessions()
+    if on_sent is not None:
+        on_sent()
+    return 'submitted'
+
+
 def submit_locked(message, config, *, user=False, exact=False, reply_watch=None, resume_check=None,
                   on_sent=None, hold=None, expected_restore=None, idle_only=False):
     """submit for a caller that holds SEND_LOCK already. reply_watch: the watch of the slash reply this send captures.
     on_sent: called before the caller releases SEND_LOCK, only when the terminal proved the delivery."""
     pane_transition.check(config['id'])
     _require_writable(config)
+    if not exact and _direct_clear(config, message):
+        return _clear_direct(config, hold=hold, on_sent=on_sent)
     if resume_check is None and resume_targets(message)[0]:
         raise pane_transition.Conflict('Open the chat composer to resume a chat by id.')
     if resume_check is not None:
@@ -7758,6 +7798,9 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         with nullcontext() if is_mak else _agent_delivery(config):
                             delivery = send_text(config, message, user=is_mak, **resume)
+                    except restart_tab.Refused as exc:  # /clear in a direct tab changed nothing
+                        self.respond(exc.status, {'error': str(exc)})
+                        return
                     except ConversationChanged as exc:
                         if self.path != '/mobile/api/message':
                             raise

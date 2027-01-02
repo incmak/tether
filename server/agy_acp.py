@@ -34,6 +34,7 @@ import acp_jsonrpc
 import agy_acp_host
 import antigravity_provider
 import claude_acp
+import cleared_chats
 import codex_acp
 import held_messages
 import paths
@@ -2106,8 +2107,9 @@ def split_model_effort(model, effort=None):
 
 def host_command(cwd, *, pane, resume=None, model=None, effort=None, mode=None, full_auto=False,
                  credential=None, agy_binary=None, runtime_dir=None, settings=None,
-                 port=None, tether_host=None, server_script=None, agent='antigravity', plan=False):
-    """Build the shell command that launches `server/agy_acp_host.py` inside a tmux pane."""
+                 port=None, tether_host=None, server_script=None, agent='antigravity', plan=False, context=None):
+    """Build the shell command that launches `server/agy_acp_host.py` inside a tmux pane. context: the brief of the chat
+    that /clear ended; a resumed chat that started with one gets it again."""
     if credential not in (None, antigravity_provider.VERTEX):
         raise ValueError(UNSUPPORTED_CREDENTIAL)
     cfg_host, cfg_port, cfg_script = server_config()
@@ -2129,6 +2131,8 @@ def host_command(cwd, *, pane, resume=None, model=None, effort=None, mode=None, 
         argv += ['--agent', agent]
     if resume:
         argv += ['--resume', resume]
+    if agent == 'claude' and (context := context or cleared_chats.path(resume)):
+        argv += ['--context', os.fspath(context)]
     if agy_binary:
         argv += ['--agy', os.fspath(agy_binary)]
     if credential == antigravity_provider.VERTEX:

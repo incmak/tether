@@ -2269,7 +2269,7 @@ class EndToEndTest(unittest.TestCase):
         self.tether.lines.wait(lambda line: 'unlistened' in line)
         reply = self.tether.call('answer', **self.binding(snap, pending, 'allow'))
         self.assertEqual(reply['code'], 'refused')
-        self.out.wait(lambda line: 'listeners on port' in line)
+        self.out.wait(lambda line: 'Tether is restarting, reconnecting' in line)
         self.tether.lines.wait(lambda line: '"eof"' in line)
         self.assertNotIn('"selected"', self.agy_log.read_text())
 

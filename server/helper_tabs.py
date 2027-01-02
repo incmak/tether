@@ -215,7 +215,7 @@ def log_move_failure(pane, exc):
 def rebind(pane, old, new, run):
     """/clear in this pane made conversation `new` from `old`: every record that names `old` now names `new`.
 
-    Only the Claude hook calls this, with that proof (claude_hooks.link_cleared)."""
+    Only a caller with that proof calls this: the Claude hook (claude_hooks.link_cleared) and restart_tab.clear."""
     if not (PANE.fullmatch(pane) and UUID.fullmatch(old) and UUID.fullmatch(new)):
         return
     with record_lock():

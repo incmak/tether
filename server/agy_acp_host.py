@@ -64,6 +64,7 @@ import uuid
 import acp_jsonrpc
 from acp_jsonrpc import Closed, RpcError
 import claude_acp
+import cleared_chats
 import codex_acp
 import paths
 import procinfo
@@ -112,6 +113,7 @@ PYTHON = re.compile(r'python3(\.\d+t?)?')  # t: a free-threaded build, such as p
 CONTROL = re.compile(r'[\x00-\x1f\x7f-\x9f]')
 HINT = 'This tab takes input in Tether chat.'
 REFUSED = 'This socket serves Tether only.'
+NO_LISTENER = '0 listeners on port'  # how the gate's reason starts while Tether restarts
 NOT_TRUSTED = ('Antigravity does not trust {cwd}. Open the folder in an Antigravity terminal tab and trust it '
                'there first. Tether does not change folder trust.')
 CONFIG_ORDER = ('model', 'thought_level', 'effort', 'reasoning_effort', 'mode')
@@ -739,7 +741,8 @@ class Host:
     """
 
     def __init__(self, *, cwd, pane, agy_argv, gate, runtime_dir, resume=None, config=(), settings=None, out=None,
-                 stdin_fd=0, clock=time.time, monotonic=time.monotonic, exit_fn=os._exit, agent='antigravity'):
+                 stdin_fd=0, clock=time.time, monotonic=time.monotonic, exit_fn=os._exit, agent='antigravity',
+                 context=None):
         self.agent = agent  # 'antigravity', 'claude' or 'codex': the ACP program of this tab. Names below say "agy" for all.
         self.adapted = agent in ('claude', 'codex')  # an adapter runs the agent below it; both speak the same extensions
         self.name, self.prog = {'claude': ('Claude', 'Claude'), 'codex': ('Codex', 'Codex')}.get(agent, ('Antigravity', 'agy'))
@@ -749,6 +752,8 @@ class Host:
         self.gate = gate
         self.runtime_dir = Path(runtime_dir)
         self.resume_id = resume
+        self.context = context  # the brief of the chat that /clear ended (cleared_chats.py)
+        self._away = False  # True after the pane log said that Tether is restarting
         self.desired = dict(config)
         self.settings = settings
         self.out = out or sys.stdout
@@ -1122,6 +1127,15 @@ class Host:
         if self.conn is not None:
             self.conn.abort('agy exited')
 
+    def _say_refused(self, line, reason):
+        """Log a refused peer. While Tether restarts, nothing listens on its port, so each refusal until it is back is
+        one line in all (B2011). Every connection is still refused."""
+        if not reason.startswith(NO_LISTENER):
+            self.say(line)
+        elif not self._away:
+            self._away = True
+            self.say('Tether is restarting, reconnecting')
+
     def _revoke_targets(self, targets, primary=None, line=None, reason=None, pid=None):
         """Revoke all target clients in memory first (refused, unsubscribed, buffers cleared), then log, drop
         queued ops, send the refusal line, and finish each client."""
@@ -1133,7 +1147,7 @@ class Host:
             other.subscribed = False
             del other.outbuf[:]
         if reason is not None:
-            self.say(f'refused pid {pid}: {reason}')
+            self._say_refused(f'refused pid {pid}: {reason}', reason)
         for other in targets:
             self._finish_refusal(other, line if other is primary and line is not None else generic)
 
@@ -1458,6 +1472,11 @@ class Host:
         base = {'cwd': self.cwd, 'mcpServers': []}
         if self.agent == 'claude' and (meta := claude_acp.session_meta()):
             base['_meta'] = meta
+            if self.context:
+                if text := cleared_chats.load(Path(self.context)).get('text'):
+                    meta['systemPrompt'] = {'append': text}
+                else:
+                    self.say('could not read what the earlier chat was about')
         method = 'session/new'
         if self.resume_id is None:
             result = self._call(method, base, SESSION_TIMEOUT)
@@ -2701,7 +2720,7 @@ class Host:
             self._admit(sock)
 
     def _refuse(self, sock, reason):
-        self.say(f'refused a socket connection: {reason}')
+        self._say_refused(f'refused a socket connection: {reason}', reason)
         try:
             sock.setblocking(False)
             sock.send((json.dumps({'ok': False, 'code': 'refused', 'error': REFUSED}) + '\n').encode())
@@ -2722,6 +2741,7 @@ class Host:
         client = Client(sock, peer, self._drop_client)
         self.clients.add(client)
         self.sel.register(sock, selectors.EVENT_READ, ('client', client))
+        self._away = False
         self.say(f'Tether connected (pid {peer.pid})')
 
     def _read_client(self, client):
@@ -2810,7 +2830,7 @@ class Host:
             client.sock.close()
         except OSError:
             pass
-        if was:
+        if was and not self._away:
             self.say(f'Tether disconnected (pid {client.pid})')
 
     # pane ----------------------------------------------------------------------------------------------------------
@@ -3402,6 +3422,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='Host one Antigravity, Claude or Codex tab driven over ACP.')
     parser.add_argument('--cwd', required=True)
     parser.add_argument('--resume', help='ACP session id (the agy conversation id) to resume')
+    parser.add_argument('--context', help='File with the brief of the chat that /clear ended')
     parser.add_argument('--config', action='append', help='KEY=VALUE, e.g. model=gemini-4-neon; repeatable')
     parser.add_argument('--pane', default=os.environ.get('TMUX_PANE'))
     parser.add_argument('--agent', choices=('antigravity', 'claude', 'codex'), default='antigravity')
@@ -3443,7 +3464,7 @@ def main(argv=None):
     try:
         host = Host(cwd=args.cwd, pane=args.pane, agy_argv=agy_argv, gate=gate,
                     runtime_dir=args.runtime_dir or paths.acp_runtime(), resume=args.resume, config=config,
-                    settings=settings_path, agent=args.agent)
+                    settings=settings_path, agent=args.agent, context=args.context)
         host.install_signals()
         return host.run()
     except BaseException:

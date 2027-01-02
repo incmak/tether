@@ -10,13 +10,16 @@ import subprocess
 from threading import Lock
 import time
 from time import monotonic, monotonic_ns
+from uuid import uuid4
 
 import audit
 import auto_resume
+import cleared_chats
 import codex_provider
 import codex_tasks
 import delegate
 import helper_close
+import helper_tabs
 import paths
 import procinfo
 import projects
@@ -171,12 +174,14 @@ def _folder(entry, run):
     return folder
 
 
-def _start_direct(run, pane, agent, folder, shell, thread, command, sleep, *, notice=None):
-    """Respawn the pane with the direct-connection host and wait until it has the chat open."""
+def _start_direct(run, pane, agent, folder, shell, thread, command, sleep, *, notice=None, fresh=False):
+    """Respawn the pane with the direct-connection host and wait until it has the chat open. fresh: the host opens a new
+    chat instead of `thread`, and the reply names the new one."""
     import agy_acp
     reply = {'pane': pane, 'thread': thread, 'agent': agent, 'channel': agy_acp.CHANNEL, 'started': False,
              **({'launch_notice': notice} if notice else {})}
-    if not respawn_resume(run, pane, folder, shell, thread, command, sleep):
+    # A fresh start does not claim the old chat, so the old chat can open from history at once.
+    if not respawn_resume(run, pane, folder, shell, str(uuid4()) if fresh else thread, command, sleep):
         reply['warning'] = 'The tab restarted, but its shell did not start. Open the tab to check.'
         return reply
     options = [('@agent_channel', agy_acp.CHANNEL), ('@agy_launch_notice_proc', None)]
@@ -194,7 +199,9 @@ def _start_direct(run, pane, agent, folder, shell, thread, command, sleep, *, no
         if not allowed_after:
             return False
         found = agy_acp.POOL.connect(pane, allowed_pids=allowed_after, timeout=1.0)
-        if found is not None and found.snapshot().get('session_id') == thread:
+        opened = found.snapshot().get('session_id') if found is not None else None
+        if opened and (opened != thread if fresh else opened == thread):
+            reply['thread'] = opened
             ready_sess.append(found)
             return True
         return False
@@ -247,8 +254,9 @@ def _codex_uncertain(entry, thread):
     return work['uncertain']
 
 
-def _restart_direct(entry, run, sleep, *, why=''):
-    """Restart an idle direct tab's host on this server's code, with the same chat, model, effort and mode."""
+def _restart_direct(entry, run, sleep, *, why='', context=None):
+    """Restart an idle direct tab's host on this server's code, with the same chat, model, effort and mode.
+    context: start a new chat with this brief instead (see clear)."""
     import agy_acp
     pane, thread, agent = entry['id'], entry['thread'], entry['agent']
     adapted = agent in ('claude', 'codex')
@@ -277,18 +285,55 @@ def _restart_direct(entry, run, sleep, *, why=''):
         sandbox = terminal_input._sandbox_decision(entry.get('agy_credential'), want_full_auto)
         acp_full_auto = want_full_auto and sandbox['mode'] == 'auto'
         fallback_notice = antigravity_provider.default_fallback_notice(sandbox)
-    command = agy_acp.host_command(folder, pane=pane, resume=thread, model=cur_model, effort=cur_effort,
-                                   mode=cur_mode, full_auto=acp_full_auto,
-                                   credential=entry.get('agy_credential'), agent=agent,
-                                   plan=agent == 'codex' and agy_acp.in_plan(snap))
+    choices = dict(model=cur_model, effort=cur_effort, mode=cur_mode, full_auto=acp_full_auto,
+                   credential=entry.get('agy_credential'), agent=agent,
+                   plan=agent == 'codex' and agy_acp.in_plan(snap))
+    command = agy_acp.host_command(folder, pane=pane, resume=thread, **choices)
     shell = default_shell(run, pane)
     title = delegate.source_title(entry, fallback=pane)
     if adapted:
         _close_idle(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before, run=run)
+    if context:
+        audit.record('tab.clear', f'Started a fresh chat in tab {title}', pane=pane, channel=agy_acp.CHANNEL)
+        reply = _start_direct(run, pane, agent, folder, shell, thread,
+                              agy_acp.host_command(folder, pane=pane, context=context, **choices), sleep, fresh=True)
+        if reply['started']:
+            return reply
+        if not _host_gone(run, pane, shell):  # it may still start, or have become ready late
+            _close_idle(pane, run=run)
+        why = ' after a fresh chat did not start'
     audit.record('tab.restart', f'Restarted tab {title} (acp){why}', pane=pane, channel=agy_acp.CHANNEL)
     if not adapted:
         agy_acp.close_host(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before, run=run)
     return _start_direct(run, pane, agent, folder, shell, thread, command, sleep, notice=fallback_notice)
+
+
+def clear(entry, messages, *, run=subprocess.run, sleep=time.sleep):
+    """/clear in an idle direct Claude tab: start a fresh chat in the same tab that knows what the old one was about
+    (B2011). The old chat stays in history. messages() reads the old chat. Returns the new chat's id.
+
+    The adapter refuses /clear, so Tether replaces the host. A tab that is busy, or a fresh chat that does not start,
+    keeps the old chat."""
+    pane, thread = entry['id'], entry.get('thread')
+    if (entry.get('agent') != 'claude' or entry.get('agent_channel') != 'acp' or entry.get('pending_conversation')
+            or entry.get('friday_think') or entry.get('friday_ask') or entry.get('friday_draft')
+            or not isinstance(thread, str) or not terminal_input.UUID.fullmatch(thread)):
+        raise Refused(409, 'This tab cannot start a fresh chat.')
+    if not os.path.isfile(entry.get('transcript') or ''):
+        raise Refused(409, 'This chat is already empty.')
+    _require_idle(entry, run, 'clear')
+    earlier = cleared_chats.load(cleared_chats.path(thread))
+    context = cleared_chats.save(cleared_chats.brief(messages(), entry['transcript'], earlier))
+    try:
+        reply = _restart_direct(entry, run, sleep, context=context)
+        if reply['thread'] == thread:
+            raise Refused(503, 'Claude did not start a fresh chat, so Tether opened the old one again.' if reply['started']
+                          else 'Claude did not start a fresh chat. Open the tab to check.')
+        cleared_chats.bind(context, reply['thread'])
+    finally:
+        context.unlink(missing_ok=True)
+    helper_tabs.rebind(pane, thread, reply['thread'], run)
+    return reply['thread']
 
 
 def update_host(entry, entries, *, run=subprocess.run, sleep=time.sleep):
